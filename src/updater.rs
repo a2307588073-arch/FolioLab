@@ -86,7 +86,14 @@ pub(crate) fn fetch_latest_release() -> Result<ReleaseInfo, String> {
                 .find(|a| {
                     a.get("name")
                         .and_then(Value::as_str)
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
+                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
+                })
+                .or_else(|| {
+                    arr.iter().find(|a| {
+                        a.get("name")
+                            .and_then(Value::as_str)
+                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
+                    })
                 })
                 .or_else(|| arr.first())
                 .and_then(|a| a.get("browser_download_url"))

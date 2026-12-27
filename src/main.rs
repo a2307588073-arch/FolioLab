@@ -22,20 +22,8 @@ mod wallpaper;
 mod word_bridge;
 
 fn load_window_icon() -> Option<Arc<egui::IconData>> {
-    let candidates = [
-        std::path::PathBuf::from("assets/app.ico"),
-        std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("app.ico")))
-            .unwrap_or_default(),
-    ];
-    let bytes = candidates
-        .into_iter()
-        .find_map(|p| fs::read(p).ok())
-        .or_else(|| {
-            fs::read(r"C:\Users\shcool\.gemini\antigravity\brain\5469d749-51c9-4728-b861-d1ec3542e028\.user_uploaded\media_1798265520169_395bff1e.ico").ok()
-        })?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    const EMBEDDED_ICO: &[u8] = include_bytes!("../assets/app.ico");
+    let img = image::load_from_memory(EMBEDDED_ICO).ok()?.to_rgba8();
     let (width, height) = img.dimensions();
     Some(Arc::new(egui::IconData {
         rgba: img.into_raw(),

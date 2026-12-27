@@ -53,11 +53,11 @@
 
 ## 快速开始 / Quick Start
 
-### 环境要求
-- Rust 工具链（推荐 1.80+）
-- Windows x64 运行时需将 `pdfium.dll` 放置在编译生成的可执行文件同级目录下（可从 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 获取对应平台版本）。
+### 直接下载运行（Windows x64 推荐）
+前往右侧 **[Releases](https://github.com/shiscool/FolioLab/releases)** 直接下载单个 `FolioLab-vX.X.X-windows-x64.exe`（已内嵌 `pdfium.dll` 与图标，免安装、免解压，双击即可使用）。
 
 ### 从源码编译与运行
+- 环境要求：Rust 工具链（推荐 1.80+）；若需内置 PDF 渲染，可将 `pdfium.dll`（来自 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)）放在 `runtime/windows-x64/pdfium.dll` 后再编译。
 
 ```bash
 git clone https://github.com/shiscool/FolioLab.git
@@ -65,8 +65,6 @@ cd FolioLab
 cargo test
 cargo build --release
 ```
-
-编译产物位于 `target/release/local-paper-vault.exe`（确保同级目录存在 `pdfium.dll` 后直接双击运行）。
 
 ---
 

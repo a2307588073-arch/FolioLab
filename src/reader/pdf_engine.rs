@@ -13,6 +13,29 @@ use std::sync::{
 };
 use std::time::Duration;
 
+#[cfg(embedded_pdfium)]
+fn extract_embedded_pdfium() -> Option<PathBuf> {
+    const BYTES: &[u8] = include_bytes!(env!("EMBEDDED_PDFIUM_PATH"));
+    let base = dirs::data_local_dir().unwrap_or_else(std::env::temp_dir);
+    let runtime_dir = base.join("LocalPaperVault").join("runtime");
+    std::fs::create_dir_all(&runtime_dir).ok()?;
+    let target = runtime_dir.join("pdfium.dll");
+    let needs_write = std::fs::metadata(&target)
+        .map(|m| m.len() != BYTES.len() as u64)
+        .unwrap_or(true);
+    if needs_write {
+        let tmp = runtime_dir.join(format!("pdfium.{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, BYTES).is_ok() {
+            let _ = std::fs::rename(&tmp, &target);
+            let _ = std::fs::remove_file(&tmp);
+        }
+        if !target.is_file() {
+            let _ = std::fs::write(&target, BYTES);
+        }
+    }
+    target.is_file().then_some(target)
+}
+
 fn bind_pdfium() -> Result<Pdfium, String> {
     let name = Pdfium::pdfium_platform_library_name();
     let mut candidates = Vec::new();
@@ -46,6 +69,10 @@ fn bind_pdfium() -> Result<Pdfium, String> {
     #[cfg(test)]
     if let Some(path) = std::env::var_os("LPV_TEST_PDFIUM") {
         candidates.insert(0, PathBuf::from(path));
+    }
+    #[cfg(embedded_pdfium)]
+    if let Some(extracted) = extract_embedded_pdfium() {
+        candidates.push(extracted);
     }
     let path = candidates
         .into_iter()
