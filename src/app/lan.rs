@@ -1,0 +1,506 @@
+use super::*;
+use crate::collab::{
+    client::{self, CollabConnection, Incoming},
+    protocol::{DiscoveredGroup, JoinRequest, OnlineMember, SyncPayload, WsMessage},
+    server::{self, RunningHub},
+};
+use crate::database::shared;
+use crate::models::{now, GroupFolder, GroupInfo, GroupPaper};
+use std::sync::{atomic::AtomicU64, Arc};
+use uuid::Uuid;
+
+pub(in crate::app) enum Dialog {
+    Create(String),
+    Join {
+        addr: String,
+        pin: String,
+        previous: Option<String>,
+    },
+    Info(String),
+    Folder {
+        group: String,
+        id: Option<String>,
+        parent: Option<String>,
+        name: String,
+    },
+    Share {
+        paper: Box<Paper>,
+        group: String,
+        folder: Option<String>,
+    },
+    Purge(Box<GroupPaper>),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::app) enum Download {
+    Read,
+    JoinRoom,
+    External,
+    Cache,
+    Collect,
+}
+
+pub(super) enum Outcome {
+    Hosted(GroupInfo, RunningHub, bool),
+    Joined(GroupInfo),
+    Nearby(Vec<DiscoveredGroup>),
+    Uploaded(GroupPaper),
+    Received(GroupPaper, PathBuf, Download, bool),
+}
+
+pub(super) struct Job {
+    pub label: String,
+    pub progress: Arc<AtomicU64>,
+    rx: Receiver<Result<Outcome, String>>,
+    queued: Option<Box<dyn FnOnce() + Send>>,
+}
+
+#[derive(Default)]
+pub(super) struct Lan {
+    wake: client::Wakeup,
+    pub active: Option<String>,
+    pub folder: Option<String>,
+    pub trash: bool,
+    pub search: String,
+    pub folders: Vec<GroupFolder>,
+    pub papers: Vec<GroupPaper>,
+    pub dialog: Option<Dialog>,
+    pub invitations: std::collections::VecDeque<super::coreading::Invitation>,
+    pub discovered: Vec<DiscoveredGroup>,
+    pub jobs: HashMap<String, Job>,
+    order: std::collections::VecDeque<String>,
+    pub online: HashSet<String>,
+    pub members: HashMap<String, Vec<OnlineMember>>,
+    pub status: HashMap<String, String>,
+    pub connections: HashMap<String, CollabConnection>,
+    hubs: HashMap<String, RunningHub>,
+}
+
+impl Lan {
+    pub fn spawn(
+        &mut self,
+        key: String,
+        label: String,
+        job: impl FnOnce(Arc<AtomicU64>) -> Result<Outcome, String> + Send + 'static,
+    ) {
+        if self.jobs.contains_key(&key) {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let progress = Arc::new(AtomicU64::new(0));
+        let wake = self.wake.clone();
+        let worker_progress = progress.clone();
+        let queued = Box::new(move || {
+            let _ = tx.send(job(worker_progress));
+            wake.notify();
+        });
+        self.order.push_back(key.clone());
+        self.jobs.insert(
+            key,
+            Job {
+                rx,
+                label,
+                progress,
+                queued: Some(queued),
+            },
+        );
+        self.launch_queued();
+    }
+
+    // Selecting a folder of hundreds of PDFs must not start a thread per file.
+    fn launch_queued(&mut self) {
+        let running = self.jobs.len().saturating_sub(self.order.len());
+        for _ in running..4 {
+            let Some(key) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(task) = self.jobs.get_mut(&key).and_then(|job| job.queued.take()) {
+                let _ = std::thread::Builder::new()
+                    .name("vault-transfer".into())
+                    .spawn(task);
+            }
+        }
+    }
+
+    pub fn current_job(&self) -> Option<&Job> {
+        self.jobs
+            .values()
+            .filter(|job| job.queued.is_none())
+            .max_by_key(|job| job.progress.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn join_dialog(&mut self, previous: Option<&GroupInfo>) {
+        self.dialog = Some(Dialog::Join {
+            addr: previous.map(|g| g.host_addr.clone()).unwrap_or_default(),
+            pin: String::new(),
+            previous: previous.map(|g| g.id.clone()),
+        });
+        self.discovered.clear();
+        self.scan();
+    }
+
+    pub fn scan(&mut self) {
+        self.spawn(
+            "scan".into(),
+            "正在发现局域网群组…".into(),
+            |_| client::discover_lan_groups(3300).map(Outcome::Nearby),
+        );
+    }
+
+    pub fn personal(&mut self) {
+        self.active = None;
+        self.folder = None;
+        self.trash = false;
+        self.search.clear();
+    }
+
+    pub fn send(&self, group: &str, msg: &WsMessage) -> Result<(), String> {
+        self.connections.get(group).ok_or("未连接群组")?.send(msg)
+    }
+}
+
+impl PaperApp {
+    pub(super) fn resume_groups(&mut self) {
+        for g in self.groups.clone() {
+            if g.role == "host" {
+                self.start_group(g, false);
+            } else {
+                self.connect_group(g);
+            }
+        }
+    }
+
+    fn connect_group(&mut self, mut group: GroupInfo) {
+        if group.role == "host" {
+            if let Ok(addr) = group.host_addr.parse::<std::net::SocketAddr>() {
+                group.host_addr = format!("127.0.0.1:{}", addr.port());
+            }
+        }
+        self.lan.online.remove(&group.id);
+        self.lan.members.remove(&group.id);
+        self.lan.status.insert(group.id.clone(), "正在连接…".into());
+        self.lan.connections.insert(
+            group.id.clone(),
+            CollabConnection::connect(group, self.identity.clone(), self.lan.wake.clone()),
+        );
+    }
+
+    pub(super) fn apply_identity(&mut self, name: &str, color: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty()
+            || name.chars().count() > 40
+            || name.chars().any(char::is_control)
+            || !crate::models::valid_color(color)
+        {
+            return Err("请输入 1 至 40 字的昵称并选择有效颜色。".into());
+        }
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        for (k, v) in [("user_name", name), ("user_color", color)] {
+            tx.execute(
+                "INSERT OR REPLACE INTO app_prefs(key,value) VALUES(?1,?2)",
+                [k, v],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.identity.user_name = name.into();
+        self.identity.user_color = color.into();
+        self.reconnect_membership();
+        Ok(())
+    }
+
+    fn reconnect_membership(&mut self) {
+        for g in self.groups.clone() {
+            if self.lan.connections.contains_key(&g.id) {
+                self.connect_group(g);
+            }
+        }
+    }
+
+    pub(super) fn create_group(&mut self, name: &str) {
+        if name.trim().is_empty() || name.chars().count() > 80 {
+            self.set_notice(NoticeKind::Error, "请填写 1 至 80 字的群组名。");
+            return;
+        }
+        let pin = format!("{:06}", Uuid::new_v4().as_u128() % 1_000_000);
+        let info = GroupInfo {
+            id: Uuid::new_v4().to_string(),
+            name: name.trim().into(),
+            role: "host".into(),
+            host_addr: String::new(),
+            pin,
+            access_token: Uuid::new_v4().to_string(),
+            last_seq: 0,
+            created_at: now(),
+        };
+        self.start_group(info, true);
+    }
+
+    pub(super) fn start_group(&mut self, mut g: GroupInfo, show: bool) {
+        if Uuid::parse_str(&g.id).is_err() {
+            self.set_notice(NoticeKind::Error, "群组 ID 无效");
+            return;
+        }
+        let root = self.data_dir.join("hosted").join(&g.id);
+        let owner = self.identity.clone();
+        let port = g
+            .host_addr
+            .parse::<std::net::SocketAddr>()
+            .map_or(if cfg!(test) { 0 } else { 19876 }, |addr| addr.port());
+        self.lan.spawn(
+            format!("host:{}", g.id),
+            format!("正在启动「{}」", g.name),
+            move |_| {
+                let hub = server::start_hub(g.clone(), owner, root, port)?;
+                g.host_addr = hub.bind_addr.clone();
+                Ok(Outcome::Hosted(g, hub, show))
+            },
+        );
+    }
+
+    pub(super) fn join_group(
+        &mut self,
+        addr: &str,
+        pin: &str,
+        previous: Option<&str>,
+    ) -> Result<(), String> {
+        let addr = client::address(addr)?;
+        if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("请输入 6 位数字 PIN。".into());
+        }
+        let existing = self
+            .groups
+            .iter()
+            .find(|g| {
+                g.role == "member" && previous.map_or_else(|| g.host_addr == addr, |id| id == g.id)
+            })
+            .cloned();
+        let req = JoinRequest {
+            pin: pin.into(),
+            resume_token: existing.as_ref().map(|g| g.access_token.clone()),
+            user_id: self.identity.user_id.clone(),
+            user_name: self.identity.user_name.clone(),
+            user_color: self.identity.user_color.clone(),
+        };
+        self.lan
+            .spawn("join".into(), "正在加入群组…".into(), move |_| {
+                let response = client::join_group(&addr, &req)?;
+                if existing.as_ref().is_some_and(|g| g.id != response.group_id) {
+                    return Err("目标群组与原记录不符，请核对地址。".into());
+                }
+                if response.token.is_empty() || response.group_name.trim().is_empty() {
+                    return Err("无效群组响应".into());
+                }
+                Ok(Outcome::Joined(GroupInfo {
+                    id: response.group_id,
+                    name: response.group_name,
+                    role: "member".into(),
+                    host_addr: addr,
+                    pin: String::new(),
+                    access_token: response.token,
+                    last_seq: existing.as_ref().map_or(0, |g| g.last_seq),
+                    created_at: now(),
+                }))
+            });
+        Ok(())
+    }
+
+    pub(super) fn select_group(&mut self, group: &str, folder: Option<String>, trash: bool) {
+        if self.lan.active.as_deref() != Some(group) {
+            self.lan.search.clear();
+        }
+        self.lan.active = Some(group.into());
+        self.lan.folder = folder;
+        self.lan.trash = trash;
+        if let Err(e) = self.refresh_group() {
+            self.set_notice(NoticeKind::Error, e);
+        }
+    }
+
+    pub(super) fn refresh_group(&mut self) -> Result<(), String> {
+        if let Some(g) = &self.lan.active {
+            self.lan.folders = shared::folders(&self.db, g)?;
+            self.lan.papers = shared::papers(&self.db, g)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_group(&mut self, group: &str, payload: SyncPayload) -> Result<(), String> {
+        let message = shared::enqueue(&self.db, group, payload)?;
+        if self.lan.online.contains(group) {
+            self.lan.send(group, &message)?;
+        } else {
+            self.set_notice(NoticeKind::Info, "已在本机排队，将在重连后同步。");
+        }
+        Ok(())
+    }
+
+    pub(super) fn submit_notice(&mut self, group: &str, payload: SyncPayload) {
+        if let Err(e) = self.submit_group(group, payload) {
+            self.set_notice(NoticeKind::Error, e);
+        }
+    }
+
+    fn committed_event(
+        &mut self,
+        group: &str,
+        event: &crate::collab::protocol::SyncEvent,
+        changed: bool,
+    ) -> Result<bool, String> {
+        if let Some(info) = self.groups.iter_mut().find(|g| g.id == group) {
+            info.last_seq = info.last_seq.max(event.seq);
+        }
+        if let Some(conn) = self.lan.connections.get(group) {
+            conn.mark_committed(event.seq);
+        }
+        if changed {
+            self.reconcile_reading(group, &event.payload)?;
+            return Ok(self.lan.active.as_deref() == Some(group)
+                && matches!(
+                    event.payload,
+                    SyncPayload::FolderUpsert { .. }
+                        | SyncPayload::PaperUpsert { .. }
+                        | SyncPayload::PaperPurge { .. }
+                ));
+        }
+        Ok(false)
+    }
+
+    fn receive(&mut self, group: &str, event: Incoming) -> Result<bool, String> {
+        match event {
+            Incoming::Replay(events) => {
+                let changes = shared::apply_batch(&self.db, group, &events)?;
+                let mut refresh = false;
+                for (event, changed) in events.iter().zip(changes) {
+                    refresh |= self.committed_event(group, event, changed)?;
+                }
+                return Ok(refresh);
+            }
+            Incoming::Ready => {
+                self.lan.online.insert(group.to_owned());
+                self.lan.status.remove(group);
+                self.report_reading(group);
+                for pending in shared::pending(&self.db, group)? {
+                    self.lan.send(group, &pending)?;
+                }
+            }
+            Incoming::Offline(reason) => {
+                self.lan.online.remove(group);
+                self.lan.members.remove(group);
+                self.lan
+                    .status
+                    .insert(group.into(), format!("{reason}，自动重连中…"));
+            }
+            Incoming::Message(msg) => match *msg {
+                WsMessage::Event { event } => {
+                    let changed = shared::apply(&self.db, group, &event)?;
+                    return self.committed_event(group, &event, changed);
+                }
+                WsMessage::Rejected { request_id, reason } => {
+                    shared::acknowledge(&self.db, group, &request_id)?;
+                    self.set_notice(NoticeKind::Error, reason);
+                }
+                WsMessage::Presence { members } => {
+                    self.lan.members.insert(group.into(), members);
+                }
+                live => self.receive_live(group, live)?,
+            },
+        }
+        Ok(false)
+    }
+
+    fn finish_lan_job(&mut self, result: Outcome) -> Result<(), String> {
+        match result {
+            Outcome::Hosted(g, hub, show) => {
+                shared::save_group(&self.db, &g)?;
+                self.groups = database::groups(&self.db)?;
+                self.lan.hubs.insert(g.id.clone(), hub);
+                if show {
+                    self.select_group(&g.id, None, false);
+                    self.lan.dialog = Some(Dialog::Info(g.id.clone()));
+                }
+                self.connect_group(g);
+            }
+            Outcome::Joined(g) => {
+                shared::save_group(&self.db, &g)?;
+                self.groups = database::groups(&self.db)?;
+                self.lan.dialog = None;
+                self.select_group(&g.id, None, false);
+                self.connect_group(g);
+            }
+            Outcome::Nearby(groups) => {
+                self.lan.discovered = groups;
+            }
+            Outcome::Uploaded(paper) => {
+                let group = paper.group_id.clone();
+                self.submit_group(&group, SyncPayload::PaperUpsert { paper })?;
+                self.set_notice(NoticeKind::Info, "文件已上传，等待群主确认。");
+            }
+            Outcome::Received(paper, path, mode, added) => {
+                self.received_pdf(paper, path, mode, added)?
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn poll_lan(&mut self, ctx: &egui::Context) {
+        self.lan.wake.install(|| {
+            let ctx = ctx.clone();
+            Box::new(move || ctx.request_repaint())
+        });
+        let finished: Vec<_> = self
+            .lan
+            .jobs
+            .iter()
+            .filter_map(|(key, job)| match job.rx.try_recv() {
+                Ok(result) => Some((key.clone(), result)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some((key.clone(), Err("后台任务意外中断。".into())))
+                }
+                Err(mpsc::TryRecvError::Empty) => None,
+            })
+            .collect();
+        for (key, result) in finished {
+            self.lan.jobs.remove(&key);
+            if let Err(e) = result.and_then(|out| self.finish_lan_job(out)) {
+                if let Some(group) = key.strip_prefix("host:") {
+                    self.lan.status.insert(group.to_owned(), e.clone());
+                }
+                self.set_notice(NoticeKind::Error, e);
+            }
+        }
+        self.lan.launch_queued();
+        let incoming: Vec<_> = self
+            .lan
+            .connections
+            .iter()
+            .map(|(id, c)| (id.clone(), c.poll()))
+            .collect();
+        let mut refresh = false;
+        for (id, messages) in incoming {
+            if messages.len() == 96 || matches!(messages.last(), Some(Incoming::Replay(_))) {
+                ctx.request_repaint();
+            }
+            for msg in messages {
+                match self.receive(&id, msg) {
+                    Ok(changed) => refresh |= changed,
+                    Err(err) => {
+                        self.set_notice(NoticeKind::Error, err);
+                        if let Some(g) = self.groups.iter().find(|g| g.id == id).cloned() {
+                            self.connect_group(g);
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        if refresh {
+            if let Err(e) = self.refresh_group() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+        }
+        if !self.lan.jobs.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(55));
+        }
+    }
+}

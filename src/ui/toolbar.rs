@@ -1,0 +1,460 @@
+use super::*;
+
+impl PaperApp {
+    pub(super) fn toolbar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
+        // Top unified frameless titlebar + Antigravity-style icon toolbar (strict 28px alignment)
+        egui::TopBottomPanel::top("toolbar")
+            .exact_height(42.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .inner_margin(egui::Margin::symmetric(12, 7)),
+            )
+            .show(ctx, |ui| {
+                // Register background drag/double-click BEFORE child buttons so buttons always receive clicks!
+                let bar_rect = ui.max_rect().expand2(egui::vec2(12.0, 7.0));
+                crate::theme::titlebar_drag_behavior(ctx, bar_rect, ui);
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_height(28.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    // Minimal brand logo icon
+                    let (logo_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
+                    ui.painter().rect_filled(
+                        logo_rect,
+                        egui::CornerRadius::same(7),
+                        p.primary_tint,
+                    );
+                    paint_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(logo_rect.center(), egui::vec2(17.0, 17.0)),
+                        Icon::Logo,
+                        p.primary_active,
+                    );
+
+                    // Left sidebar toggle icon
+                    if icon_button(
+                        ui,
+                        Icon::PanelLeft {
+                            open: !self.sidebar_collapsed,
+                        },
+                        if self.sidebar_collapsed {
+                            p.muted
+                        } else {
+                            p.ink
+                        },
+                        p.surface_card,
+                        None,
+                        28.0,
+                    )
+                    .on_hover_text(if is_zh {
+                        if self.sidebar_collapsed {
+                            "展开左侧边栏"
+                        } else {
+                            "收起左侧边栏"
+                        }
+                    } else if self.sidebar_collapsed {
+                        "Show sidebar"
+                    } else {
+                        "Hide sidebar"
+                    })
+                    .clicked()
+                    {
+                        self.sidebar_collapsed = !self.sidebar_collapsed;
+                    }
+
+                    // Compact icon-only mode switcher pill (hover shows full label)
+                    egui::Frame::NONE
+                        .fill(p.surface_card)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(3, 1))
+                        .show(ui, |ui| {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_height(24.0);
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let cite_active = self.app_mode == AppMode::InsertCitation
+                                        && self.show_details_panel;
+                                    if icon_button(
+                                        ui,
+                                        Icon::Quote,
+                                        if cite_active { p.primary } else { p.muted },
+                                        p.surface_input,
+                                        cite_active.then_some(p.primary_tint),
+                                        24.0,
+                                    )
+                                    .on_hover_text(if is_zh {
+                                        "插入引用"
+                                    } else {
+                                        "Insert Citation"
+                                    })
+                                    .clicked()
+                                    {
+                                        self.app_mode = AppMode::InsertCitation;
+                                        self.show_details_panel = true;
+                                    }
+
+                                    let details_active = self.app_mode == AppMode::Details
+                                        && self.show_details_panel;
+                                    if icon_button(
+                                        ui,
+                                        Icon::FileText,
+                                        if details_active { p.primary } else { p.muted },
+                                        p.surface_input,
+                                        details_active.then_some(p.primary_tint),
+                                        24.0,
+                                    )
+                                    .on_hover_text(if is_zh {
+                                        "文献详情"
+                                    } else {
+                                        "Paper Details"
+                                    })
+                                    .clicked()
+                                    {
+                                        self.app_mode = AppMode::Details;
+                                        self.show_details_panel = true;
+                                    }
+
+                                    let ai_active = self.app_mode == AppMode::AskAi
+                                        && self.show_details_panel;
+                                    if icon_button(
+                                        ui,
+                                        Icon::Sparkles,
+                                        if ai_active { p.primary } else { p.muted },
+                                        p.surface_input,
+                                        ai_active.then_some(p.primary_tint),
+                                        24.0,
+                                    )
+                                    .on_hover_text("AI")
+                                    .clicked()
+                                    {
+                                        self.app_mode = AppMode::AskAi;
+                                        self.show_details_panel = true;
+                                    }
+
+                                    let open_tabs = self.reader_tab_count();
+                                    if open_tabs > 0 && self.reader_hidden {
+                                        if icon_button(
+                                            ui,
+                                            Icon::BookOpen,
+                                            p.accent_teal,
+                                            p.surface_input,
+                                            Some(p.accent_teal_tint),
+                                            24.0,
+                                        )
+                                        .on_hover_text(if is_zh {
+                                            format!("返回阅读中 ({open_tabs} 篇)")
+                                        } else {
+                                            format!("Return to open PDFs ({open_tabs})")
+                                        })
+                                        .clicked()
+                                        {
+                                            self.reader_hidden = false;
+                                        }
+                                    }
+                                },
+                            );
+                        });
+
+                    // Unified 28px search bar
+                    let search_width = (ui.available_width() - 320.0).clamp(130.0, 320.0);
+                    egui::Frame::NONE
+                        .fill(p.surface_input)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(8, 0))
+                        .show(ui, |ui| {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_height(26.0);
+                                    let (sr, _) = ui.allocate_exact_size(
+                                        egui::vec2(14.0, 14.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    paint_icon(ui.painter(), sr, Icon::Search, p.muted_soft);
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.search)
+                                            .frame(false)
+                                            .vertical_align(egui::Align::Center)
+                                            .hint_text(
+                                                egui::RichText::new(tr(self.language, "search"))
+                                                    .color(p.muted_soft),
+                                            )
+                                            .desired_width(search_width),
+                                    );
+                                },
+                            );
+                        });
+
+                    // Right-aligned icon controls + window controls (all strictly 28px high!)
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.set_height(28.0);
+                        ui.spacing_mut().item_spacing.x = 5.0;
+
+                        // Unified frameless window controls (─, □, ×)
+                        crate::theme::window_controls(ui, ctx, &p);
+                        ui.separator();
+
+                        // Right panel toggle
+                        if icon_button(
+                            ui,
+                            Icon::PanelRight {
+                                open: self.show_details_panel,
+                            },
+                            if self.show_details_panel {
+                                p.primary_active
+                            } else {
+                                p.muted
+                            },
+                            p.surface_card,
+                            self.show_details_panel.then_some(p.primary_tint),
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh {
+                            "展开 / 收起右侧工作区"
+                        } else {
+                            "Toggle right panel"
+                        })
+                        .clicked()
+                        {
+                            self.show_details_panel = !self.show_details_panel;
+                        }
+
+                        // Theme toggle (Sun / Moon)
+                        if icon_button(
+                            ui,
+                            if self.dark_mode {
+                                Icon::Sun
+                            } else {
+                                Icon::Moon
+                            },
+                            p.muted,
+                            p.surface_card,
+                            None,
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh {
+                            "切换暖纸浅色 / 暖炭深色主题"
+                        } else {
+                            "Toggle light / dark theme"
+                        })
+                        .clicked()
+                        {
+                            self.dark_mode = !self.dark_mode;
+                            self.save_prefs();
+                        }
+
+                        // Export & Backup icon menu
+                        let export_btn = icon_button(
+                            ui,
+                            Icon::Download,
+                            p.muted,
+                            p.surface_card,
+                            None,
+                            28.0,
+                        )
+                        .on_hover_text(if is_zh {
+                            "导出与备份"
+                        } else {
+                            "Export & Backup"
+                        });
+                        let export_menu_id = ui.make_persistent_id("toolbar_export_menu");
+                        if export_btn.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(export_menu_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            export_menu_id,
+                            &export_btn,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.set_min_width(175.0);
+                                if ui.button(tr(self.language, "bibtex")).clicked() {
+                                    self.export_bibliography(false);
+                                }
+                                if ui.button(tr(self.language, "ris")).clicked() {
+                                    self.export_bibliography(true);
+                                }
+                                if ui
+                                    .button(if is_zh {
+                                        "导出 CSV 表格"
+                                    } else {
+                                        "Export CSV"
+                                    })
+                                    .clicked()
+                                {
+                                    self.export_csv();
+                                }
+                                ui.separator();
+                                if ui
+                                    .button(if is_zh {
+                                        "EndNote / Sources.xml 设置…"
+                                    } else {
+                                        "EndNote / Sources.xml…"
+                                    })
+                                    .clicked()
+                                {
+                                    self.settings_tab = SettingsTab::EndNote;
+                                    self.show_settings_modal = true;
+                                }
+                                ui.separator();
+                                if ui.button(tr(self.language, "backup")).clicked() {
+                                    if let Err(error) = self.backup_library() {
+                                        self.notice = error;
+                                    }
+                                }
+                                if ui.button(tr(self.language, "restore")).clicked() {
+                                    self.restore_confirmation = true;
+                                }
+                            },
+                        );
+
+                        // New empty paper icon
+                        if icon_button(ui, Icon::Plus, p.ink, p.surface_card, None, 28.0)
+                            .on_hover_text(tr(self.language, "new"))
+                            .clicked()
+                        {
+                            if let Err(error) = self.create_empty_paper() {
+                                self.notice = error;
+                            }
+                        }
+
+                        // Import PDF primary icon button (coral accent pill)
+                        let (imp_rect, imp_resp) =
+                            ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
+                        if ui.is_rect_visible(imp_rect) {
+                            let fill = if imp_resp.is_pointer_button_down_on() {
+                                p.primary_active
+                            } else if imp_resp.hovered() {
+                                p.primary_hover
+                            } else {
+                                p.primary
+                            };
+                            ui.painter().rect_filled(
+                                imp_rect,
+                                egui::CornerRadius::same(7),
+                                fill,
+                            );
+                            paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(
+                                    imp_rect.center(),
+                                    egui::vec2(16.0, 16.0),
+                                ),
+                                Icon::Upload,
+                                p.on_primary,
+                            );
+                        }
+                        if imp_resp
+                            .on_hover_text(tr(self.language, "import"))
+                            .clicked()
+                        {
+                            self.import_pdfs();
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(super) fn status_bar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
+        // Unified bottom status / task bar (clean, non-overlapping, zero tofu glyphs)
+        egui::TopBottomPanel::bottom("status_bar")
+            .frame(
+                egui::Frame::NONE
+                    .fill(p.sidebar)
+                    .inner_margin(egui::Margin::symmetric(16, 7)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} {}",
+                            if self.lan.active.is_some() {
+                                self.lan
+                                    .papers
+                                    .iter()
+                                    .filter(|p| p.deleted_at.is_some() == self.lan.trash)
+                                    .count()
+                            } else {
+                                self.papers.len()
+                            },
+                            tr(self.language, "count")
+                        ))
+                        .size(12.0)
+                        .strong()
+                        .color(p.ink),
+                    );
+                    ui.separator();
+                    let wc_ready = wordcraft_cli_path(&self.wordcraft_dir).exists();
+                    ui.label(
+                        egui::RichText::new(if wc_ready {
+                            if is_zh {
+                                "● WordCraft 就绪"
+                            } else {
+                                "● WordCraft ready"
+                            }
+                        } else if is_zh {
+                            "○ 未检测到 WordCraft"
+                        } else {
+                            "○ WordCraft not found"
+                        })
+                        .size(12.0)
+                        .color(if wc_ready { p.success } else { p.muted }),
+                    );
+                    ui.separator();
+                    let (msg_fg, msg_bg, dot_color) = match self.notice_kind {
+                        NoticeKind::Success => (p.success, p.success_tint, p.success),
+                        NoticeKind::Error => (p.error, p.error_tint, p.error),
+                        NoticeKind::Info => (p.muted, egui::Color32::TRANSPARENT, p.muted_soft),
+                    };
+                    if self.ai.job.is_some() {
+                        self.ai_status(ui, &p, is_zh);
+                    } else if let Some(job) = self.lan.current_job() {
+                        let progress = job.progress.load(std::sync::atomic::Ordering::Relaxed);
+                        ui.spinner();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(if progress > 0 {
+                                    format!("{} · {progress}%", job.label)
+                                } else {
+                                    job.label.clone()
+                                })
+                                .size(12.)
+                                .color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                    } else if !self.notice.is_empty() {
+                        let max_msg_w = (ui.available_width() - 16.0).max(160.0);
+                        egui::Frame::NONE
+                            .fill(msg_bg)
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.set_max_width(max_msg_w);
+                                ui.horizontal(|ui| {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(7.0, 7.0),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(dot.center(), 3.0, dot_color);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.notice)
+                                                .size(12.0)
+                                                .color(msg_fg),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                            });
+                    }
+                });
+            });
+    }
+}

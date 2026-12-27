@@ -1,0 +1,691 @@
+use super::*;
+use crate::models::{now, valid_hash, PdfAnnotation};
+use crate::reader::{
+    ReaderAction, ReaderContent, ReaderLibraryEntry, ReaderState, ReaderTabInfo,
+};
+
+#[derive(Clone)]
+pub(super) enum AnnHistoryOp {
+    Created(PdfAnnotation),
+    Deleted(PdfAnnotation),
+    Edited {
+        before: PdfAnnotation,
+        after: PdfAnnotation,
+    },
+}
+
+pub(super) struct Reading {
+    pub view: ReaderState,
+    pub personal_id: Option<i64>,
+    pub annotations: Vec<PdfAnnotation>,
+    pub messages: Vec<crate::models::ChatMessage>,
+    pub undo_stack: Vec<AnnHistoryOp>,
+    pub redo_stack: Vec<AnnHistoryOp>,
+}
+
+impl PaperApp {
+    pub(super) fn open_paper(&mut self, paper: &Paper) -> Result<(), String> {
+        if paper.pdf_path.trim().is_empty() {
+            return Err("该文献尚未关联 PDF 附件。".into());
+        }
+        self.open_rx = None;
+        if valid_hash(&paper.file_hash) {
+            return self.open_private_reader(paper);
+        }
+        // Pre-V6 libraries may have attachments without a stored hash.
+        let mut paper = paper.clone();
+        let (tx, rx) = mpsc::channel();
+        self.open_rx = Some(rx);
+        self.set_notice(NoticeKind::Info, "正在识别 PDF 文件…");
+        std::thread::spawn(move || {
+            let result = pdf_tools::file_hash(Path::new(&paper.pdf_path)).map(|hash| {
+                paper.file_hash = hash;
+                paper
+            });
+            let _ = tx.send(result);
+        });
+        Ok(())
+    }
+
+    pub(super) fn poll_reader_open(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.open_rx else { return };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(30));
+                return;
+            }
+            Err(_) => Err("无法读取 PDF 文件".into()),
+        };
+        self.open_rx = None;
+        let result = result.and_then(|paper| {
+            let changed = self
+                .db
+                .execute(
+                    "UPDATE papers SET file_hash=?1 WHERE id=?2 AND pdf_path=?3",
+                    params![paper.file_hash, paper.id, paper.pdf_path],
+                )
+                .map_err(|e| e.to_string())?;
+            if changed == 0 {
+                return Err("文献记录已改变，请重新选择。".into());
+            }
+            self.open_private_reader(&paper)
+        });
+        if let Err(err) = result {
+            self.set_notice(NoticeKind::Error, err);
+        }
+    }
+
+    fn mark_read(&mut self, paper: &Paper) -> Result<(), String> {
+        self.db.execute("UPDATE papers SET last_read_at=CURRENT_TIMESTAMP, reading_status=CASE WHEN reading_status='To read' THEN 'Reading' ELSE reading_status END WHERE id=?1",[paper.id]).map_err(|e|e.to_string())?;
+        self.reload()?;
+        if let Some(selected) = self.selected.as_mut().filter(|p| p.id == paper.id) {
+            if selected.reading_status == "To read" {
+                selected.reading_status = "Reading".into();
+            }
+            selected.last_read_at = self
+                .papers
+                .iter()
+                .find(|p| p.id == paper.id)
+                .and_then(|p| p.last_read_at.clone());
+            selected.file_hash = paper.file_hash.clone();
+        }
+        Ok(())
+    }
+
+    pub(super) fn reader_tab_count(&self) -> usize {
+        self.reader_tabs_left.len()
+            + usize::from(self.reader.is_some())
+            + self.reader_tabs_right.len()
+    }
+
+    pub(super) fn switch_reader_tab(&mut self, target_idx: usize) {
+        let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
+        let keep_left_tab = self
+            .reader
+            .as_ref()
+            .map_or(crate::reader::ReaderLeftTab::Library, |r| r.view.left_tab);
+        let keep_lib_search = self
+            .reader
+            .as_ref()
+            .map(|r| r.view.library_search.clone())
+            .unwrap_or_default();
+        let mut all = std::mem::take(&mut self.reader_tabs_left);
+        if let Some(cur) = self.reader.take() {
+            all.push(cur);
+        }
+        all.extend(std::mem::take(&mut self.reader_tabs_right));
+        if target_idx >= all.len() {
+            if let Some(last) = all.pop() {
+                self.reader_tabs_left = all;
+                self.reader = Some(last);
+            }
+            return;
+        }
+        let mut right = all.split_off(target_idx + 1);
+        let mut active = all.pop();
+        if let Some(r) = active.as_mut() {
+            r.view.show_outline = keep_outline;
+            r.view.left_tab = keep_left_tab;
+            r.view.library_search = keep_lib_search;
+        }
+        self.reader_tabs_left = all;
+        self.reader = active;
+        self.reader_tabs_right.append(&mut right);
+        self.reader_hidden = false;
+    }
+
+    pub(super) fn close_reader_tab(&mut self, idx: usize) {
+        let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
+        let keep_left_tab = self
+            .reader
+            .as_ref()
+            .map_or(crate::reader::ReaderLeftTab::Library, |r| r.view.left_tab);
+        let keep_lib_search = self
+            .reader
+            .as_ref()
+            .map(|r| r.view.library_search.clone())
+            .unwrap_or_default();
+        let mut all = std::mem::take(&mut self.reader_tabs_left);
+        let active_idx = all.len();
+        if let Some(cur) = self.reader.take() {
+            all.push(cur);
+        }
+        all.extend(std::mem::take(&mut self.reader_tabs_right));
+        if idx < all.len() {
+            all.remove(idx);
+        }
+        if all.is_empty() {
+            self.reader_hidden = false;
+            return;
+        }
+        let next_idx = if idx < active_idx {
+            active_idx.saturating_sub(1)
+        } else {
+            active_idx.min(all.len() - 1)
+        };
+        let mut right = all.split_off(next_idx + 1);
+        let mut active = all.pop();
+        if let Some(r) = active.as_mut() {
+            r.view.show_outline = keep_outline;
+            r.view.left_tab = keep_left_tab;
+            r.view.library_search = keep_lib_search;
+        }
+        self.reader_tabs_left = all;
+        self.reader = active;
+        self.reader_tabs_right.append(&mut right);
+    }
+
+    fn find_open_tab_by_paper(&self, paper_id: i64, sha256: &str) -> Option<usize> {
+        let matches = |r: &Reading| {
+            r.personal_id == Some(paper_id)
+                || (!sha256.is_empty() && r.view.paper_sha256 == sha256)
+        };
+        if let Some(i) = self.reader_tabs_left.iter().position(matches) {
+            return Some(i);
+        }
+        if self.reader.as_ref().is_some_and(matches) {
+            return Some(self.reader_tabs_left.len());
+        }
+        if let Some(i) = self.reader_tabs_right.iter().position(matches) {
+            return Some(self.reader_tabs_left.len() + usize::from(self.reader.is_some()) + i);
+        }
+        None
+    }
+
+    fn open_private_reader(&mut self, paper: &Paper) -> Result<(), String> {
+        if let Some(existing_idx) = self.find_open_tab_by_paper(paper.id, &paper.file_hash) {
+            self.switch_reader_tab(existing_idx);
+            self.notice.clear();
+            return Ok(());
+        }
+        let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
+        let keep_left_tab = self
+            .reader
+            .as_ref()
+            .map_or(crate::reader::ReaderLeftTab::Library, |r| r.view.left_tab);
+        let keep_lib_search = self
+            .reader
+            .as_ref()
+            .map(|r| r.view.library_search.clone())
+            .unwrap_or_default();
+        let annotations = database::annotations(&self.db, &paper.file_hash, None)?;
+        self.mark_read(paper)?;
+        if let Some(prev) = self.reader.take() {
+            self.reader_tabs_left.push(prev);
+        }
+        let mut view = ReaderState::open(
+            paper.title.clone(),
+            paper.file_hash.clone(),
+            paper.pdf_path.clone().into(),
+            (paper.current_page.max(1) - 1) as usize,
+            None,
+            None,
+        );
+        view.show_outline = keep_outline;
+        view.left_tab = keep_left_tab;
+        view.library_search = keep_lib_search;
+        self.reader = Some(Reading {
+            view,
+            personal_id: Some(paper.id),
+            annotations,
+            messages: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        });
+        self.reader_hidden = false;
+        self.notice.clear();
+        Ok(())
+    }
+
+    pub(super) fn open_external(&mut self, paper: &Paper) -> Result<(), String> {
+        open::that(&paper.pdf_path).map_err(|e| e.to_string())?;
+        self.mark_read(paper)
+    }
+
+    pub(super) fn reader_ui(&mut self, ctx: &egui::Context, p: &ThemePalette, is_zh: bool) {
+        let offline = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.view.group_id.as_ref())
+            .is_some_and(|group| !self.lan.online.contains(group));
+        if offline || !self.notice.is_empty() || !self.lan.jobs.is_empty() {
+            egui::TopBottomPanel::bottom("reader_events")
+                .frame(egui::Frame::NONE.fill(p.sidebar).inner_margin(6))
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if offline {
+                            ui.colored_label(p.warning, "群组离线，批注和消息将在重连后同步。");
+                        }
+                        if let Some(job) = self.lan.current_job() {
+                            ui.spinner();
+                            ui.weak(format!(
+                                "{} · {}%",
+                                job.label,
+                                job.progress.load(std::sync::atomic::Ordering::Relaxed)
+                            ));
+                        }
+                        if !self.notice.is_empty() {
+                            ui.colored_label(
+                                match self.notice_kind {
+                                    NoticeKind::Error => p.error,
+                                    NoticeKind::Success => p.success,
+                                    NoticeKind::Info => p.muted,
+                                },
+                                &self.notice,
+                            );
+                            if ui.small_button("×").clicked() {
+                                self.notice.clear();
+                            }
+                        }
+                    });
+                });
+        }
+        let ai_ready = !self.ai.client.config.model.trim().is_empty()
+            && self.ai.client.config.endpoint().is_ok();
+        let ai_busy = self.ai.job.is_some();
+        let ai_model = self.ai.client.config.model.as_str();
+        let translate_busy = self.ai.translate_job.is_some();
+        let translate_status = self.ai.translate_job.as_ref().map(|j| {
+            j.progress.map_or_else(
+                || j.label.clone(),
+                |(n, total)| format!("{} ({n}/{total})", j.label),
+            )
+        });
+
+        // Build tab list & library drawer entries before borrowing active reader mutably
+        let mut open_tabs = Vec::with_capacity(self.reader_tab_count());
+        let mut open_ids = HashSet::new();
+        for r in &self.reader_tabs_left {
+            if let Some(id) = r.personal_id {
+                open_ids.insert(id);
+            }
+            open_tabs.push(ReaderTabInfo {
+                title: r.view.paper_title.clone(),
+                active: false,
+            });
+        }
+        let active_personal_id = self.reader.as_ref().and_then(|r| r.personal_id);
+        if let Some(r) = &self.reader {
+            if let Some(id) = r.personal_id {
+                open_ids.insert(id);
+            }
+            open_tabs.push(ReaderTabInfo {
+                title: r.view.paper_title.clone(),
+                active: true,
+            });
+        }
+        for r in &self.reader_tabs_right {
+            if let Some(id) = r.personal_id {
+                open_ids.insert(id);
+            }
+            open_tabs.push(ReaderTabInfo {
+                title: r.view.paper_title.clone(),
+                active: false,
+            });
+        }
+        let library_entries: Vec<ReaderLibraryEntry> = self
+            .papers
+            .iter()
+            .map(|paper| ReaderLibraryEntry {
+                id: paper.id,
+                title: paper.title.clone(),
+                year: paper.year.clone(),
+                has_pdf: !paper.pdf_path.trim().is_empty(),
+                is_open: open_ids.contains(&paper.id),
+                is_active: active_personal_id == Some(paper.id),
+            })
+            .collect();
+
+        let (mut action, reader_sha, reader_paper_key) = {
+            let Some(reader) = self.reader.as_mut() else {
+                return;
+            };
+            let reader_sha = reader.view.paper_sha256.clone();
+            let reader_paper_key = format!("reader:{reader_sha}");
+            let page_translations = self.ai.page_translations.get(&reader_sha);
+            let ai_messages: &[crate::ai::AiChatMessage] =
+                if self.ai.chat_paper_key == reader_paper_key {
+                    &self.ai.chat_history
+                } else {
+                    &[]
+                };
+            let display_models = self.ai.display_models();
+            let data = ReaderContent {
+                identity: &self.identity,
+                annotations: &reader.annotations,
+                chat_messages: &reader.messages,
+                online_members: reader
+                    .view
+                    .group_id
+                    .as_ref()
+                    .and_then(|g| self.lan.members.get(g))
+                    .map_or(&[], Vec::as_slice),
+                can_moderate: self
+                    .groups
+                    .iter()
+                    .any(|g| Some(&g.id) == reader.view.group_id.as_ref() && g.role == "host"),
+                ai_messages,
+                ai_ready,
+                ai_busy,
+                ai_model,
+                ai_reasoning_effort: &self.ai.client.config.reasoning_effort,
+                ai_models: &display_models,
+                dark_mode: self.dark_mode,
+                prefs: &self.reader_prefs,
+                open_tabs: &open_tabs,
+                library_entries: &library_entries,
+                selection_source: &self.ai.selection_source,
+                selection_result: &self.ai.selection_result,
+                selection_is_translate: self.ai.selection_is_translate,
+                page_translations,
+                translate_busy,
+                translate_status,
+            };
+            let action = reader.view.show(ctx, p, is_zh, data);
+            (action, reader_sha, reader_paper_key)
+        };
+        if action.clear_ai_chat {
+            self.ai.chat_history.clear();
+        }
+        if let Some(model) = action.select_ai_model.take() {
+            self.ai.client.config.model = model.clone();
+            let _ = self.save_ai();
+            self.set_notice(NoticeKind::Info, format!("已切换 AI 模型：{model}"));
+        }
+        if let Some(effort) = action.select_reasoning_effort.take() {
+            self.ai.client.config.reasoning_effort = effort;
+            let _ = self.save_ai();
+        }
+        if action.refresh_ai_models {
+            if self.ai.job.is_none() {
+                self.ai.list_models();
+            } else {
+                self.set_notice(NoticeKind::Error, "已有 AI 任务正在进行。");
+            }
+        }
+        if action.clear_translation {
+            self.ai.selection_source.clear();
+            self.ai.selection_result.clear();
+        }
+        if action.cancel_ai_job {
+            self.ai.cancel();
+            self.set_notice(NoticeKind::Info, self.ai.feedback.clone());
+        }
+        if action.cancel_translate_job {
+            self.ai.cancel_translation();
+            self.set_notice(NoticeKind::Info, self.ai.feedback.clone());
+        }
+        if let Some(engine) = action.set_translate_engine {
+            self.reader_prefs.translate_engine = engine;
+            self.save_prefs();
+        }
+        if let Some(split) = action.set_translate_split {
+            self.reader_prefs.translate_split = split;
+            self.save_prefs();
+        }
+        if action.open_ai_settings {
+            self.settings_tab = SettingsTab::Ai;
+            self.show_settings_modal = true;
+        }
+        if action.open_reader_settings {
+            self.settings_tab = SettingsTab::Reader;
+            self.show_settings_modal = true;
+        }
+        if action.translate_current_page
+            || action.translate_page.is_some()
+            || action.translate_full_doc
+        {
+            if self.ai.translate_job.is_none() {
+                let extracted = self.reader.as_mut().map(|reader| {
+                    let target_page = action.translate_page.unwrap_or(reader.view.current_page);
+                    let single = (action.translate_current_page || action.translate_page.is_some())
+                        .then_some(target_page);
+                    reader.view.right_tab = crate::reader::ReaderRightTab::Translate;
+                    if self.reader_prefs.translate_split
+                        != crate::reader::TranslateSplitLayout::SidebarOnly
+                    {
+                        reader.view.show_bilingual_split = true;
+                    }
+                    (target_page, reader.view.extract_layouts(single))
+                });
+                if let Some((target_page, layouts_rx)) = extracted {
+                    let prefer_google = self.reader_prefs.translate_engine
+                        == crate::reader::TranslateEngine::Google;
+                    self.ai
+                        .translate_pages(reader_sha, layouts_rx, target_page, prefer_google);
+                }
+            } else {
+                self.set_notice(NoticeKind::Error, "已有全文翻译任务正在进行。");
+            }
+        }
+        if let Some(question) = action.ask_ai_question.take() {
+            if let Some(reader) = self.reader.as_mut() {
+                reader.view.right_tab = crate::reader::ReaderRightTab::AskAi;
+            }
+            if self.ai.job.is_none() {
+                let ctx_text = if let Some(reader) = self.reader.as_ref() {
+                    let mut ctx_parts = vec![format!(
+                        "当前正在阅读第 {} 页\n论文标题：{}",
+                        reader.view.current_page + 1,
+                        reader.view.paper_title
+                    )];
+                    if let Some(paper) = reader
+                        .personal_id
+                        .and_then(|id| self.papers.iter().find(|p| p.id == id))
+                    {
+                        if !paper.authors.trim().is_empty() {
+                            ctx_parts.push(format!("作者：{}", paper.authors));
+                        }
+                        if !paper.journal.trim().is_empty() || !paper.year.trim().is_empty() {
+                            ctx_parts.push(format!("期刊/年份：{} ({})", paper.journal, paper.year));
+                        }
+                        if !paper.abstract_text.trim().is_empty() {
+                            ctx_parts.push(format!("摘要：{}", paper.abstract_text));
+                        }
+                        if !paper.notes.trim().is_empty() {
+                            ctx_parts.push(format!("个人笔记：{}", paper.notes));
+                        }
+                    }
+                    let ann_lines: Vec<String> = reader
+                        .annotations
+                        .iter()
+                        .filter(|a| a.deleted_at.is_none())
+                        .take(12)
+                        .map(|a| {
+                            format!(
+                                "[p.{}] 原文：{} | 批注：{}",
+                                a.page_index + 1,
+                                a.selected_text.trim(),
+                                a.comment.trim()
+                            )
+                        })
+                        .collect();
+                    if !ann_lines.is_empty() {
+                        ctx_parts.push(format!("用户批注：\n{}", ann_lines.join("\n")));
+                    }
+                    ctx_parts.join("\n")
+                } else {
+                    String::new()
+                };
+                let pdf_path = self.reader.as_ref().map(|r| r.view.pdf_path.clone());
+                self.ai
+                    .ask_question(reader_paper_key, ctx_text, pdf_path, question);
+            } else {
+                self.set_notice(NoticeKind::Error, "已有 AI 任务正在进行。");
+            }
+        }
+        if let Some((text, translate)) = action.ai_text.take() {
+            if self.ai.job.is_none() {
+                if let Some(reader) = self.reader.as_mut() {
+                    reader.view.right_tab = crate::reader::ReaderRightTab::Translate;
+                }
+                let prefer_google =
+                    self.reader_prefs.translate_engine == crate::reader::TranslateEngine::Google;
+                self.ai.explain(text, translate, prefer_google);
+            } else {
+                self.set_notice(NoticeKind::Error, "已有 AI 任务正在进行。");
+            }
+        }
+        if let Err(error) = self.reader_actions(action) {
+            self.set_notice(NoticeKind::Error, error);
+        }
+    }
+
+    pub(super) fn reader_actions(&mut self, action: ReaderAction) -> Result<(), String> {
+        if let Some(paper_id) = action.open_library_paper_id {
+            if let Some(paper) = self.papers.iter().find(|p| p.id == paper_id).cloned() {
+                self.open_paper(&paper)?;
+            }
+            return Ok(());
+        }
+        if let Some(idx) = action.switch_tab {
+            self.switch_reader_tab(idx);
+            return Ok(());
+        }
+        if let Some(idx) = action.close_tab {
+            self.close_reader_tab(idx);
+            return Ok(());
+        }
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(());
+        };
+        if action.open_external {
+            open::that(&reader.view.pdf_path).map_err(|e| e.to_string())?;
+        }
+        if reader.view.group_id.is_some() {
+            return self.coreading_actions(action);
+        }
+        if let Some(id) = reader.personal_id {
+            if let Some(page) = action.page_changed {
+                self.db
+                    .execute(
+                        "UPDATE papers SET current_page=?1 WHERE id=?2",
+                        params![page + 1, id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                if let Some(row) = self.papers.iter_mut().find(|p| p.id == id) {
+                    row.current_page = page as i64 + 1;
+                }
+                if let Some(selected) = self.selected.as_mut().filter(|p| p.id == id) {
+                    selected.current_page = page as i64 + 1;
+                    self.annotation_page = selected.current_page;
+                }
+            }
+            let hash = reader.view.paper_sha256.clone();
+            let mut changed = None;
+            let mut undo_notice: Option<&'static str> = None;
+            if action.undo_annotation {
+                if let Some(op) = reader.undo_stack.pop() {
+                    match &op {
+                        AnnHistoryOp::Created(ann) => {
+                            let _ = database::soft_delete_annotation(
+                                &self.db,
+                                &hash,
+                                None,
+                                &ann.id,
+                                &now(),
+                            )?;
+                        }
+                        AnnHistoryOp::Deleted(ann) => {
+                            let mut restored = ann.clone();
+                            restored.deleted_at = None;
+                            restored.updated_at = now();
+                            let _ = database::restore_private_annotation(&self.db, &restored)?;
+                        }
+                        AnnHistoryOp::Edited { before, .. } => {
+                            let mut restored = before.clone();
+                            restored.updated_at = now();
+                            let _ = database::restore_private_annotation(&self.db, &restored)?;
+                        }
+                    }
+                    reader.redo_stack.push(op);
+                    reader.annotations = database::annotations(&self.db, &hash, None)?;
+                    undo_notice = Some("已撤销批注操作 (Ctrl+Z)");
+                }
+            } else if action.redo_annotation {
+                if let Some(op) = reader.redo_stack.pop() {
+                    match &op {
+                        AnnHistoryOp::Created(ann) => {
+                            let mut restored = ann.clone();
+                            restored.deleted_at = None;
+                            restored.updated_at = now();
+                            let _ = database::restore_private_annotation(&self.db, &restored)?;
+                        }
+                        AnnHistoryOp::Deleted(ann) => {
+                            let _ = database::soft_delete_annotation(
+                                &self.db,
+                                &hash,
+                                None,
+                                &ann.id,
+                                &now(),
+                            )?;
+                        }
+                        AnnHistoryOp::Edited { after, .. } => {
+                            let mut restored = after.clone();
+                            restored.updated_at = now();
+                            let _ = database::restore_private_annotation(&self.db, &restored)?;
+                        }
+                    }
+                    reader.undo_stack.push(op);
+                    reader.annotations = database::annotations(&self.db, &hash, None)?;
+                    undo_notice = Some("已重做批注操作 (Ctrl+Y)");
+                }
+            } else if let Some(ann) = action.new_annotation {
+                if ann.author_id != self.identity.user_id
+                    || ann.group_id.is_some()
+                    || ann.paper_sha256 != hash
+                {
+                    return Err("批注与当前文献不符。".into());
+                }
+                let prev = reader
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == ann.id && a.deleted_at.is_none())
+                    .cloned();
+                let written = database::put_annotation(&self.db, &ann)?;
+                if written {
+                    let op = if let Some(before) = prev {
+                        AnnHistoryOp::Edited {
+                            before,
+                            after: ann.clone(),
+                        }
+                    } else {
+                        AnnHistoryOp::Created(ann.clone())
+                    };
+                    reader.undo_stack.push(op);
+                    reader.redo_stack.clear();
+                }
+                changed = Some(written);
+            } else if let Some(id) = action.delete_annotation_id {
+                let prev = reader
+                    .annotations
+                    .iter()
+                    .find(|a| a.id == id && a.deleted_at.is_none())
+                    .cloned();
+                let written =
+                    database::soft_delete_annotation(&self.db, &hash, None, &id, &now())?;
+                if written {
+                    if let Some(deleted) = prev {
+                        reader.undo_stack.push(AnnHistoryOp::Deleted(deleted));
+                        reader.redo_stack.clear();
+                    }
+                }
+                changed = Some(written);
+            }
+            if let Some(written) = changed {
+                reader.annotations = database::annotations(&self.db, &hash, None)?;
+                if !written {
+                    return Err("该批注已被修改或删除，已刷新列表。".into());
+                }
+            }
+            if let Some(msg) = undo_notice {
+                self.set_notice(NoticeKind::Info, msg);
+            }
+        }
+        if action.close_reader {
+            self.reader_hidden = true;
+        }
+        Ok(())
+    }
+}

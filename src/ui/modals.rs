@@ -1,0 +1,1709 @@
+use super::*;
+
+fn setting_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    width: f32,
+    title: &str,
+    subtitle: &str,
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(p.surface_input)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(16, 13))
+        .show(ui, |ui| {
+            ui.set_width((width - 32.0).max(200.0));
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_max_width((width - 210.0).max(140.0));
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(13.5)
+                            .strong()
+                            .color(p.ink),
+                    );
+                    if !subtitle.is_empty() {
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(subtitle)
+                                    .size(11.5)
+                                    .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    }
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), right);
+            });
+        });
+}
+
+fn segmented_pill(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    left_label: &str,
+    right_label: &str,
+    right_active: bool,
+) -> Option<bool> {
+    let mut changed = None;
+    egui::Frame::NONE
+        .fill(p.surface_card)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (is_right, label) in [(false, left_label), (true, right_label)] {
+                    let active = right_active == is_right;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .size(12.0)
+                            .color(if active { p.ink } else { p.muted }),
+                    )
+                    .fill(if active {
+                        p.surface_input
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        egui::Stroke::new(1.0_f32, p.hairline)
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .corner_radius(egui::CornerRadius::same(13));
+                    if ui.add(btn).clicked() && !active {
+                        changed = Some(is_right);
+                    }
+                }
+            });
+        });
+    changed
+}
+
+fn segmented_pill_3<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    current: T,
+    options: [(T, &str); 3],
+) -> Option<T> {
+    let mut changed = None;
+    egui::Frame::NONE
+        .fill(p.surface_card)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(16))
+        .inner_margin(egui::Margin::same(3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (val, label) in options {
+                    let active = current == val;
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label)
+                            .size(12.0)
+                            .color(if active { p.ink } else { p.muted }),
+                    )
+                    .fill(if active {
+                        p.surface_input
+                    } else {
+                        egui::Color32::TRANSPARENT
+                    })
+                    .stroke(if active {
+                        egui::Stroke::new(1.0_f32, p.hairline)
+                    } else {
+                        egui::Stroke::NONE
+                    })
+                    .corner_radius(egui::CornerRadius::same(13));
+                    if ui.add(btn).clicked() && !active {
+                        changed = Some(val);
+                    }
+                }
+            });
+        });
+    changed
+}
+
+fn theme_choice_card(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    icon: Icon,
+    selected: bool,
+    title: &str,
+    desc: &str,
+    width: f32,
+) -> egui::Response {
+    let fill = if selected {
+        p.primary_tint
+    } else {
+        p.surface_input
+    };
+    let stroke = if selected {
+        egui::Stroke::new(1.6_f32, p.primary)
+    } else {
+        egui::Stroke::new(1.0_f32, p.hairline)
+    };
+    let inner_w = (width - 28.0).max(120.0);
+    let frame = egui::Frame::NONE
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(egui::CornerRadius::same(12))
+        .inner_margin(egui::Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_min_height(78.0);
+            ui.vertical(|ui| {
+                let (ir, _) =
+                    ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                paint_icon(
+                    ui.painter(),
+                    ir,
+                    icon,
+                    if selected { p.primary_active } else { p.muted },
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(13.5)
+                        .strong()
+                        .color(p.ink),
+                );
+                ui.add_space(3.0);
+                ui.add(
+                    egui::Label::new(egui::RichText::new(desc).size(11.5).color(p.muted)).wrap(),
+                );
+            });
+        });
+    ui.interact(
+        frame.response.rect,
+        ui.id().with(("theme_card", title)),
+        egui::Sense::click(),
+    )
+}
+
+impl PaperApp {
+    pub(super) fn modals(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
+        if self.show_settings_modal {
+            let screen = ctx.screen_rect();
+            let mut close_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+            // 1. Dimmed full-screen backdrop scrim (exact Antigravity modal overlay effect)
+            egui::Area::new(egui::Id::new("settings_scrim"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+                    ui.painter().rect_filled(
+                        screen,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::from_black_alpha(115),
+                    );
+                    if resp.clicked() {
+                        close_requested = true;
+                    }
+                });
+
+            // 2. Unified borderless rounded two-column modal card
+            let modal_w = (screen.width() - 96.0).clamp(740.0, 940.0);
+            let modal_h = (screen.height() - 84.0).clamp(500.0, 660.0);
+            let rail_w = 216.0;
+            let modal_pos = egui::pos2(
+                screen.center().x - modal_w * 0.5,
+                screen.center().y - modal_h * 0.5,
+            );
+
+            egui::Area::new(egui::Id::new("settings_modal_card"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(modal_pos)
+                .show(ctx, |ui| {
+                    let (card_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(modal_w, modal_h),
+                        egui::Sense::click(),
+                    );
+                    let rounding = egui::CornerRadius::same(16);
+
+                    // Outer elevation shadow + unified rounded card surfaces
+                    let shadow = egui::epaint::Shadow {
+                        offset: [0, 12],
+                        blur: 32,
+                        spread: 2,
+                        color: egui::Color32::from_black_alpha(75),
+                    };
+                    ui.painter().add(shadow.as_shape(card_rect, rounding));
+                    ui.painter().rect_filled(card_rect, rounding, p.canvas);
+
+                    // Left rail warm oatmeal background
+                    let rail_bg_rect = egui::Rect::from_min_max(
+                        card_rect.min,
+                        egui::pos2(card_rect.min.x + rail_w, card_rect.max.y),
+                    );
+                    ui.painter().rect_filled(
+                        rail_bg_rect,
+                        egui::CornerRadius {
+                            nw: 16,
+                            sw: 16,
+                            ne: 0,
+                            se: 0,
+                        },
+                        p.sidebar,
+                    );
+
+                    // Crisp 1px vertical divider between rail and content
+                    ui.painter().vline(
+                        card_rect.min.x + rail_w,
+                        card_rect.y_range(),
+                        egui::Stroke::new(1.0_f32, p.hairline),
+                    );
+
+                    // Unified crisp outer border around the entire modal card
+                    ui.painter().rect_stroke(
+                        card_rect,
+                        rounding,
+                        egui::Stroke::new(1.0_f32, p.hairline),
+                        egui::StrokeKind::Inside,
+                    );
+
+                    // LEFT RAIL (strictly top-down vertical layout, clipped to rail bounds)
+                    let rail_inner = egui::Rect::from_min_max(
+                        egui::pos2(card_rect.min.x + 12.0, card_rect.min.y + 14.0),
+                        egui::pos2(card_rect.min.x + rail_w - 12.0, card_rect.max.y - 14.0),
+                    );
+                    let rail_w_inner = rail_inner.width();
+                    let badge_h = 48.0;
+                    let rail_nav_rect = egui::Rect::from_min_max(
+                        rail_inner.min,
+                        egui::pos2(rail_inner.max.x, rail_inner.max.y - badge_h),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(rail_nav_rect)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(rail_nav_rect);
+                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 5.0);
+
+                            // Search input pill
+                            egui::Frame::NONE
+                                .fill(p.surface_input)
+                                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                                .corner_radius(egui::CornerRadius::same(10))
+                                .inner_margin(egui::Margin::symmetric(9, 6))
+                                .show(ui, |ui| {
+                                    ui.set_width((rail_w_inner - 18.0).max(120.0));
+                                    ui.horizontal(|ui| {
+                                        let (sr, _) = ui.allocate_exact_size(
+                                            egui::vec2(13.0, 13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        paint_icon(ui.painter(), sr, Icon::Search, p.muted_soft);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.settings_search)
+                                                .frame(false)
+                                                .desired_width((rail_w_inner - 44.0).max(90.0))
+                                                .hint_text(if is_zh {
+                                                    "搜索设置…"
+                                                } else {
+                                                    "Search settings"
+                                                }),
+                                        );
+                                    });
+                                });
+
+                            ui.add_space(10.0);
+                            let query = self.settings_search.trim().to_ascii_lowercase();
+                            let matches_q = |zh: &str, en: &str| {
+                                query.is_empty()
+                                    || zh.to_ascii_lowercase().contains(&query)
+                                    || en.to_ascii_lowercase().contains(&query)
+                            };
+
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_rail_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_width(rail_w_inner);
+                                    section_header(
+                                        ui,
+                                        &p,
+                                        if is_zh { "偏好设置" } else { "PREFERENCES" },
+                                    );
+                                    ui.add_space(2.0);
+                                    if matches_q(
+                                        "常规 外观 主题 语言",
+                                        "general appearance theme language",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::Settings,
+                                        self.settings_tab == SettingsTab::General,
+                                        if is_zh { "常规与外观" } else { "General" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::General;
+                                    }
+                                    if matches_q(
+                                        "阅读 快捷键 右键 菜单 翻译 高亮",
+                                        "reader shortcuts context menu translate highlight",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::BookOpen,
+                                        self.settings_tab == SettingsTab::Reader,
+                                        if is_zh { "阅读与快捷键" } else { "Reader & Keys" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::Reader;
+                                    }
+                                    if matches_q(
+                                        "共读 身份 昵称 颜色",
+                                        "profile identity nickname color",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::Bookmark,
+                                        self.settings_tab == SettingsTab::Profile,
+                                        if is_zh { "共读身份" } else { "Profile" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::Profile;
+                                    }
+
+                                    ui.add_space(10.0);
+                                    section_header(
+                                        ui,
+                                        &p,
+                                        if is_zh {
+                                            "工具与集成"
+                                        } else {
+                                            "INTEGRATIONS"
+                                        },
+                                    );
+                                    ui.add_space(2.0);
+                                    if matches_q(
+                                        "word wordcraft 引文 文献 微软",
+                                        "word wordcraft citation microsoft",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::Quote,
+                                        self.settings_tab == SettingsTab::WordCraft,
+                                        if is_zh { "Word 与引文" } else { "Word & Cite" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::WordCraft;
+                                    }
+                                    if matches_q(
+                                        "endnote 导入 导出 ris enw xml sources",
+                                        "endnote import export ris enw xml",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::Library,
+                                        self.settings_tab == SettingsTab::EndNote,
+                                        if is_zh { "EndNote 互通" } else { "EndNote" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::EndNote;
+                                    }
+                                    if matches_q(
+                                        "ai api 模型 deepseek openai 问答",
+                                        "ai api model openai chat",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::BookOpen,
+                                        self.settings_tab == SettingsTab::Ai,
+                                        if is_zh { "AI 模型与 API" } else { "AI & API" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::Ai;
+                                    }
+
+                                    ui.add_space(10.0);
+                                    section_header(
+                                        ui,
+                                        &p,
+                                        if is_zh { "数据与系统" } else { "SYSTEM" },
+                                    );
+                                    ui.add_space(2.0);
+                                    if matches_q(
+                                        "数据 备份 恢复 目录 版本",
+                                        "storage backup restore version",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::Folder,
+                                        self.settings_tab == SettingsTab::Storage,
+                                        if is_zh { "本地数据与备份" } else { "Storage" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::Storage;
+                                    }
+                                });
+                        },
+                    );
+
+                    // Bottom profile badge (exact Antigravity bottom-left avatar style)
+                    let badge_rect = egui::Rect::from_min_max(
+                        egui::pos2(rail_inner.min.x, rail_inner.max.y - badge_h),
+                        rail_inner.max,
+                    );
+                    ui.painter().hline(
+                        (card_rect.min.x + 12.0)..=(card_rect.min.x + rail_w - 12.0),
+                        badge_rect.min.y,
+                        egui::Stroke::new(1.0_f32, p.hairline),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(badge_rect.shrink2(egui::vec2(2.0, 6.0)))
+                            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                        |ui| {
+                            ui.set_clip_rect(badge_rect);
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            let (av, _) = ui.allocate_exact_size(
+                                egui::vec2(28.0, 28.0),
+                                egui::Sense::hover(),
+                            );
+                            let av_col = parse_hex_color(&self.identity.user_color);
+                            ui.painter().circle_filled(av.center(), 14.0, av_col);
+                            let initial: String = self
+                                .identity
+                                .user_name
+                                .chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_else(|| "U".to_owned());
+                            ui.painter().text(
+                                av.center(),
+                                egui::Align2::CENTER_CENTER,
+                                initial,
+                                egui::FontId::proportional(13.0),
+                                egui::Color32::WHITE,
+                            );
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(
+                                    egui::RichText::new(&self.identity.user_name)
+                                        .strong()
+                                        .size(12.5)
+                                        .color(p.ink),
+                                );
+                                ui.label(
+                                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                        .size(10.5)
+                                        .color(p.muted_soft),
+                                );
+                            });
+                        },
+                    );
+
+                    // Top-right minimal close button (×) like Antigravity
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(card_rect.max.x - 42.0, card_rect.min.y + 14.0),
+                        egui::vec2(28.0, 28.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(close_rect)
+                            .layout(egui::Layout::centered_and_justified(
+                                egui::Direction::LeftToRight,
+                            )),
+                        |ui| {
+                            let close_btn = egui::Button::new(
+                                egui::RichText::new("×").size(19.0).color(p.muted),
+                            )
+                            .fill(egui::Color32::TRANSPARENT)
+                            .stroke(egui::Stroke::NONE);
+                            if ui.add(close_btn).clicked() {
+                                close_requested = true;
+                            }
+                        },
+                    );
+
+                    // RIGHT CONTENT AREA (strictly top-down vertical layout, clipped to content bounds)
+                    let content_inner = egui::Rect::from_min_max(
+                        egui::pos2(card_rect.min.x + rail_w + 34.0, card_rect.min.y + 26.0),
+                        egui::pos2(card_rect.max.x - 28.0, card_rect.max.y - 22.0),
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .max_rect(content_inner)
+                            .layout(egui::Layout::top_down(egui::Align::LEFT)),
+                        |ui| {
+                            ui.set_clip_rect(content_inner);
+                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("settings_content_scroll")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let inner_w = (ui.available_width() - 8.0).max(320.0);
+                                    ui.set_width(inner_w);
+                                    match self.settings_tab {
+                                        SettingsTab::General => {
+                                            self.settings_general(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::Reader => {
+                                            self.settings_reader(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::Profile => {
+                                            self.settings_profile(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::WordCraft => {
+                                            self.settings_wordcraft(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::EndNote => {
+                                            self.settings_endnote(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::Ai => {
+                                            self.settings_ai(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::Storage => {
+                                            self.settings_storage(ui, &p, is_zh, inner_w)
+                                        }
+                                    }
+                                });
+                        },
+                    );
+                });
+
+            if close_requested {
+                self.show_settings_modal = false;
+                self.save_prefs();
+                if self.save_ai().is_err() {
+                    self.save_ai_prefs_only();
+                }
+                self.identity_draft = None;
+            }
+        }
+
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if self.restore_confirmation {
+            if esc {
+                self.restore_confirmation = false;
+            }
+            egui::Window::new(tr(self.language, "restore_title"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(tr(self.language, "restore_warning"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, &p, tr(self.language, "choose_backup")).clicked() {
+                            self.restore_confirmation = false;
+                            if let Err(error) = self.restore_library() {
+                                self.notice = error;
+                            }
+                        }
+                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                            self.restore_confirmation = false;
+                        }
+                    });
+                });
+        }
+        if self.delete_confirmation {
+            if esc {
+                self.delete_confirmation = false;
+                self.delete_target = None;
+            }
+            egui::Window::new(tr(self.language, "delete_title"))
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(tr(self.language, "delete_warning"));
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if danger_button(ui, &p, tr(self.language, "delete_done")).clicked() {
+                            if let Some(id) = self.delete_target {
+                                if let Err(error) = self.delete_forever(id) {
+                                    self.notice = error;
+                                }
+                            } else {
+                                for id in self.selected_ids.clone() {
+                                    if let Err(error) = self.delete_forever(id) {
+                                        self.notice = error;
+                                    }
+                                }
+                                self.selected_ids.clear();
+                            }
+                            self.delete_confirmation = false;
+                            self.delete_target = None;
+                        }
+                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                            self.delete_confirmation = false;
+                            self.delete_target = None;
+                        }
+                    });
+                });
+        }
+    }
+
+    fn settings_general(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh { "常规与外观" } else { "General" })
+                .size(21.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "配置界面主题、显示语言与桌面工作台偏好。"
+            } else {
+                "Configure visual theme, interface language, and workspace defaults."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+        ui.label(
+            egui::RichText::new(if is_zh { "界面主题" } else { "Appearance" })
+                .size(13.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.add_space(6.0);
+        let card_w = ((w - 12.0) * 0.5).max(160.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.0;
+            if theme_choice_card(
+                ui,
+                p,
+                Icon::Sun,
+                !self.dark_mode,
+                if is_zh { "暖纸浅色" } else { "Warm Paper Light" },
+                if is_zh {
+                    "暖象牙纸底配燕麦侧栏，长时间读论文更护眼。"
+                } else {
+                    "Warm ivory canvas designed for comfortable long reading."
+                },
+                card_w,
+            )
+            .clicked()
+            {
+                self.dark_mode = false;
+                self.save_prefs();
+            }
+            if theme_choice_card(
+                ui,
+                p,
+                Icon::Moon,
+                self.dark_mode,
+                if is_zh { "暖炭深色" } else { "Warm Charcoal Dark" },
+                if is_zh {
+                    "低眩光暖炭深色面板，适合夜间科研与写作。"
+                } else {
+                    "Low-glare warm dark surfaces for night work."
+                },
+                card_w,
+            )
+            .clicked()
+            {
+                self.dark_mode = true;
+                self.save_prefs();
+            }
+        });
+        ui.add_space(16.0);
+        ui.label(
+            egui::RichText::new(if is_zh { "语言与地区" } else { "Language" })
+                .size(13.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.add_space(6.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "界面语言" } else { "Display Language" },
+            if is_zh {
+                "切换简体中文或英文界面显示"
+            } else {
+                "Switch between Simplified Chinese and English UI"
+            },
+            |ui| {
+                if let Some(is_en) = segmented_pill(
+                    ui,
+                    p,
+                    "简体中文",
+                    "English",
+                    self.language == Language::English,
+                ) {
+                    self.language = if is_en {
+                        Language::English
+                    } else {
+                        Language::Chinese
+                    };
+                    self.save_prefs();
+                }
+            },
+        );
+
+        ui.add_space(16.0);
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "壁纸与动态背景引擎"
+            } else {
+                "Wallpaper & Ambient Engine"
+            })
+            .size(13.0)
+            .strong()
+            .color(p.ink),
+        );
+        ui.add_space(6.0);
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 13))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "背景模式（原生 GPU 粒子/极光动态背景或导入本地壁纸图片）"
+                    } else {
+                        "Background mode (native GPU aurora/starfield or custom local wallpaper)"
+                    })
+                    .size(12.0)
+                    .color(p.muted),
+                );
+                ui.add_space(8.0);
+                let mut changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    for (mode, label) in [
+                        (crate::wallpaper::WallpaperMode::None, if is_zh { "纯净无动态" } else { "Off" }),
+                        (crate::wallpaper::WallpaperMode::Aurora, if is_zh { "极光粒子" } else { "Aurora" }),
+                        (crate::wallpaper::WallpaperMode::Starfield, if is_zh { "静谧星尘" } else { "Starfield" }),
+                        (crate::wallpaper::WallpaperMode::CustomImage, if is_zh { "本地壁纸" } else { "Custom Image" }),
+                    ] {
+                        if ui.selectable_value(&mut self.wallpaper.mode, mode, label).changed() {
+                            changed = true;
+                        }
+                    }
+                });
+                if self.wallpaper.mode == crate::wallpaper::WallpaperMode::CustomImage {
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        if secondary_button(
+                            ui,
+                            p,
+                            if is_zh { "选择本地壁纸…" } else { "Choose image…" },
+                        )
+                        .clicked()
+                        {
+                            if let Some(path) = rfd::FileDialog::new()
+                                .set_title(if is_zh {
+                                    "选择背景壁纸图片"
+                                } else {
+                                    "Choose Wallpaper Image"
+                                })
+                                .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                                .pick_file()
+                            {
+                                self.wallpaper.image_path = path.to_string_lossy().to_string();
+                                self.wallpaper.mode = crate::wallpaper::WallpaperMode::CustomImage;
+                                changed = true;
+                            }
+                        }
+                        if !self.wallpaper.image_path.is_empty()
+                            && ui.small_button(if is_zh { "清除" } else { "Clear" }).clicked()
+                        {
+                            self.wallpaper.clear_image();
+                            changed = true;
+                        }
+                    });
+                    if !self.wallpaper.image_path.is_empty() {
+                        ui.add_space(4.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&self.wallpaper.image_path)
+                                    .size(11.0)
+                                    .color(p.muted_soft),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    if let Some(err) = self.wallpaper.error_text() {
+                        ui.colored_label(p.error, err);
+                    }
+                }
+                if self.wallpaper.mode != crate::wallpaper::WallpaperMode::None {
+                    ui.add_space(8.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh { "生效区域" } else { "Apply to" })
+                                .size(12.0)
+                                .color(p.muted),
+                        );
+                        if ui
+                            .checkbox(
+                                &mut self.wallpaper.apply_left,
+                                if is_zh { "左侧导航栏" } else { "Left sidebar" },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.wallpaper.apply_center,
+                                if is_zh { "中间文献列表" } else { "Center list" },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.wallpaper.apply_right,
+                                if is_zh { "右侧工作区" } else { "Right panel" },
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        if ui
+                            .small_button(if is_zh { "全部应用" } else { "All" })
+                            .clicked()
+                        {
+                            self.wallpaper.apply_left = true;
+                            self.wallpaper.apply_center = true;
+                            self.wallpaper.apply_right = true;
+                            changed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "背景强度（保持文字清晰可读）"
+                            } else {
+                                "Intensity"
+                            })
+                            .size(12.0)
+                            .color(p.muted),
+                        );
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.wallpaper.opacity, 0.05..=0.55)
+                                    .show_value(false),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}%",
+                                (self.wallpaper.opacity * 100.0).round() as i32
+                            ))
+                            .size(11.5)
+                            .color(p.muted),
+                        );
+                    });
+                }
+                if changed {
+                    self.save_prefs();
+                }
+            });
+    }
+
+    fn settings_reader(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "阅读与快捷键"
+            } else {
+                "Reader & Shortcuts"
+            })
+            .size(21.0)
+            .strong()
+            .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "自定义 PDF 阅读器的工具快捷键，以及划词右键菜单 / 悬浮菜单中显示的功能项。"
+            } else {
+                "Customize PDF reader keyboard shortcuts and right-click selection menu items."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(14.0);
+
+        let mut changed = false;
+        // Card 0: Translation engine & split-screen bilingual layout
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "默认翻译引擎"
+            } else {
+                "Default Translation Engine"
+            },
+            if is_zh {
+                "划词翻译与全文翻译默认调用 Google 翻译或已配置的 AI 模型"
+            } else {
+                "Choose Google Translate or your configured AI model for translations"
+            },
+            |ui| {
+                if let Some(use_ai) = segmented_pill(
+                    ui,
+                    p,
+                    if is_zh { "Google 翻译" } else { "Google" },
+                    if is_zh { "AI 模型" } else { "AI Model" },
+                    self.reader_prefs.translate_engine == crate::reader::TranslateEngine::Ai,
+                ) {
+                    self.reader_prefs.translate_engine = if use_ai {
+                        crate::reader::TranslateEngine::Ai
+                    } else {
+                        crate::reader::TranslateEngine::Google
+                    };
+                    changed = true;
+                }
+            },
+        );
+        ui.add_space(8.0);
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(16, 13))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width((w - 270.0).max(140.0));
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "全文翻译双语对照布局"
+                            } else {
+                                "Full-Document Bilingual Layout"
+                            })
+                            .size(13.5)
+                            .strong()
+                            .color(p.ink),
+                        );
+                        ui.add_space(2.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(if is_zh {
+                                    "设置全文翻译时原文与译文的排列方式：左右分屏、上下分屏或仅在右侧翻译栏显示"
+                                } else {
+                                    "Choose side-by-side, top-bottom, or sidebar-only layout for full-page translation"
+                                })
+                                .size(11.5)
+                                .color(p.muted),
+                            )
+                            .wrap(),
+                        );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(next) = segmented_pill_3(
+                            ui,
+                            p,
+                            self.reader_prefs.translate_split,
+                            [
+                                (
+                                    crate::reader::TranslateSplitLayout::SideBySide,
+                                    if is_zh { "左右分屏" } else { "Left / Right" },
+                                ),
+                                (
+                                    crate::reader::TranslateSplitLayout::TopBottom,
+                                    if is_zh { "上下分屏" } else { "Top / Bottom" },
+                                ),
+                                (
+                                    crate::reader::TranslateSplitLayout::SidebarOnly,
+                                    if is_zh { "仅右侧栏" } else { "Sidebar" },
+                                ),
+                            ],
+                        ) {
+                            self.reader_prefs.translate_split = next;
+                            changed = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+
+        // Card 1: Right-click & floating selection menu items
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "划词右键 / 悬浮菜单项（可勾选增减）"
+                    } else {
+                        "Selection & Context Menu Items"
+                    })
+                    .size(13.5)
+                    .strong()
+                    .color(p.ink),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "在 PDF 浏览模式下划词选中文本后，右键或通过悬浮栏快捷触发已勾选的功能。"
+                    } else {
+                        "Toggle which actions appear in the PDF selection bar and right-click menu."
+                    })
+                    .size(11.5)
+                    .color(p.muted),
+                );
+                ui.add_space(8.0);
+                let rp = &mut self.reader_prefs;
+                egui::Grid::new("reader_menu_toggles")
+                    .num_columns(2)
+                    .spacing([28.0, 6.0])
+                    .show(ui, |ui| {
+                        changed |= ui
+                            .checkbox(&mut rp.menu_copy, if is_zh { "复制选中文本" } else { "Copy" })
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut rp.menu_translate,
+                                if is_zh {
+                                    "翻译（按上方默认引擎）"
+                                } else {
+                                    "Translate (default engine)"
+                                },
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        changed |= ui
+                            .checkbox(
+                                &mut rp.menu_ask_ai,
+                                if is_zh { "引用到 AI" } else { "Quote to AI" },
+                            )
+                            .changed();
+                        changed |= ui
+                            .checkbox(
+                                &mut rp.menu_explain,
+                                if is_zh { "AI 解释" } else { "AI Explain" },
+                            )
+                            .changed();
+                        ui.end_row();
+
+                        changed |= ui
+                            .checkbox(&mut rp.menu_highlight, if is_zh { "高亮" } else { "Highlight" })
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut rp.menu_underline, if is_zh { "下划线" } else { "Underline" })
+                            .changed();
+                        ui.end_row();
+
+                        changed |= ui
+                            .checkbox(&mut rp.menu_strikeout, if is_zh { "删除线" } else { "Strikeout" })
+                            .changed();
+                        changed |= ui
+                            .checkbox(&mut rp.menu_note, if is_zh { "便利贴批注" } else { "Sticky Note" })
+                            .changed();
+                        ui.end_row();
+                    });
+            });
+
+        ui.add_space(10.0);
+
+        // Card 2: Customizable shortcuts
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "快捷键配置"
+                        } else {
+                            "Keyboard Shortcuts"
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(p.ink),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if secondary_button(
+                            ui,
+                            p,
+                            if is_zh { "恢复默认" } else { "Reset defaults" },
+                        )
+                        .clicked()
+                        {
+                            self.reader_prefs = crate::reader::ReaderPrefs::default();
+                            changed = true;
+                        }
+                    });
+                });
+                ui.add_space(2.0);
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "支持单键（如 H、T、Q、1）或组合键（如 Ctrl+C、Alt+T）。留空则禁用该快捷键。"
+                    } else {
+                        "Supports single keys (H, T, Q, 1) or combos (Ctrl+C, Alt+T). Leave empty to disable."
+                    })
+                    .size(11.5)
+                    .color(p.muted),
+                );
+                ui.add_space(8.0);
+                let rp = &mut self.reader_prefs;
+                let mut row = |ui: &mut egui::Ui, label: &str, val: &mut String| {
+                    ui.label(egui::RichText::new(label).size(12.5).color(p.body));
+                    if ui
+                        .add_sized(
+                            [104.0, 26.0],
+                            egui::TextEdit::singleline(val)
+                                .vertical_align(egui::Align::Center)
+                                .hint_text("如 Ctrl+T / H"),
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                };
+                egui::Grid::new("reader_shortcuts_grid")
+                    .num_columns(4)
+                    .min_col_width(82.0)
+                    .spacing([18.0, 8.0])
+                    .show(ui, |ui| {
+                        row(ui, if is_zh { "浏览（划词）" } else { "Browse" }, &mut rp.key_pan);
+                        row(ui, if is_zh { "高亮" } else { "Highlight" }, &mut rp.key_highlight);
+                        ui.end_row();
+
+                        row(ui, if is_zh { "下划线" } else { "Underline" }, &mut rp.key_underline);
+                        row(ui, if is_zh { "删除线" } else { "Strikeout" }, &mut rp.key_strikeout);
+                        ui.end_row();
+
+                        row(ui, if is_zh { "框选" } else { "Area" }, &mut rp.key_area);
+                        row(ui, if is_zh { "便利贴" } else { "Note" }, &mut rp.key_note);
+                        ui.end_row();
+
+                        row(ui, if is_zh { "复制选中" } else { "Copy" }, &mut rp.key_copy);
+                        row(ui, if is_zh { "翻译选中" } else { "Translate" }, &mut rp.key_translate);
+                        ui.end_row();
+
+                        row(ui, if is_zh { "引用到 AI" } else { "Quote to AI" }, &mut rp.key_ask_ai);
+                        row(ui, if is_zh { "AI 解释" } else { "Explain" }, &mut rp.key_explain);
+                        ui.end_row();
+
+                        row(ui, if is_zh { "撤销批注" } else { "Undo" }, &mut rp.key_undo);
+                        row(ui, if is_zh { "反撤销批注" } else { "Redo" }, &mut rp.key_redo);
+                        ui.end_row();
+                    });
+            });
+
+        if changed {
+            self.save_prefs();
+        }
+    }
+
+    fn settings_profile(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh { "共读身份" } else { "Reading Profile" })
+                .size(21.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "设置在局域网群组与论文共读聊天室中展示的昵称和专属批注颜色。"
+            } else {
+                "Customize your nickname and highlight color for LAN group co-reading."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                self.identity_settings(ui, p, is_zh);
+            });
+    }
+
+    fn settings_wordcraft(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "Word 与 WordCraft 引文"
+            } else {
+                "Word & WordCraft Citations"
+            })
+            .size(21.0)
+            .strong()
+            .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "支持直接向正在打开的 Microsoft Word 光标处插入引用，或与本地 WordCraft 联动。"
+            } else {
+                "Insert live citations into Microsoft Word or local WordCraft documents."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "默认插引软件"
+            } else {
+                "Default Writing App"
+            },
+            if is_zh {
+                "选择点击“插入引用”时默认对接 Microsoft Word 实时光标还是 WordCraft"
+            } else {
+                "Choose whether citations default to Microsoft Word or WordCraft"
+            },
+            |ui| {
+                if let Some(is_wc) = segmented_pill(
+                    ui,
+                    p,
+                    "Microsoft Word",
+                    "WordCraft",
+                    self.target_engine == TargetEngine::WordCraft,
+                ) {
+                    self.target_engine = if is_wc {
+                        TargetEngine::WordCraft
+                    } else {
+                        TargetEngine::MsWord
+                    };
+                    self.save_prefs();
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "默认引文格式" } else { "Default Style" },
+            if is_zh {
+                "用于 Microsoft Word 与 WordCraft 的默认参考文献排版标准"
+            } else {
+                "Default bibliography style for Word and WordCraft"
+            },
+            |ui| {
+                let prev = self.citation_style;
+                egui::ComboBox::from_id_salt("settings_style_cb")
+                    .selected_text(self.citation_style.display_label())
+                    .show_ui(ui, |ui| {
+                        for style in CitationStyle::ALL {
+                            ui.selectable_value(
+                                &mut self.citation_style,
+                                style,
+                                style.display_label(),
+                            );
+                        }
+                    });
+                if self.citation_style != prev {
+                    self.save_prefs();
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "正文引用样式"
+            } else {
+                "In-text Citation Style"
+            },
+            if is_zh {
+                "控制插入 Word / WordCraft 正文时是否默认使用上标格式"
+            } else {
+                "Use superscript or normal text for inserted citation numbers"
+            },
+            |ui| {
+                if let Some(sup) = segmented_pill(
+                    ui,
+                    p,
+                    if is_zh { "非上标 [1]" } else { "Normal" },
+                    if is_zh { "上标 ^[1]" } else { "Superscript" },
+                    self.citation_superscript,
+                ) {
+                    self.citation_superscript = sup;
+                    self.save_prefs();
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "自动维护文末参考文献表"
+            } else {
+                "Auto Bibliography"
+            },
+            if is_zh {
+                "插入正文引用时自动去重编号，并在文末同步更新参考文献列表"
+            } else {
+                "Automatically update and deduplicate the end-of-document reference list"
+            },
+            |ui| {
+                if let Some(on) = segmented_pill(
+                    ui,
+                    p,
+                    if is_zh { "关闭" } else { "Off" },
+                    if is_zh { "开启" } else { "On" },
+                    self.wordcraft_include_bib,
+                ) {
+                    self.wordcraft_include_bib = on;
+                    self.save_prefs();
+                }
+            },
+        );
+        ui.add_space(10.0);
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                ui.label(
+                    egui::RichText::new(if is_zh {
+                        "WordCraft 安装目录（可选）"
+                    } else {
+                        "WordCraft folder (optional)"
+                    })
+                    .strong()
+                    .size(13.5)
+                    .color(p.ink),
+                );
+                ui.add_space(6.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.wordcraft_dir)
+                        .desired_width((w - 40.0).max(200.0)),
+                );
+                ui.add_space(6.0);
+                let ok = wordcraft_cli_path(&self.wordcraft_dir).exists();
+                ui.label(
+                    egui::RichText::new(if ok {
+                        if is_zh {
+                            "已检测到 wordcraft-cli.exe；使用 Microsoft Word 时无需配置此项。"
+                        } else {
+                            "wordcraft-cli.exe detected. Not needed when using Microsoft Word."
+                        }
+                    } else if is_zh {
+                        "未找到 wordcraft-cli.exe（如果只用 Microsoft Word，可忽略此提示）。"
+                    } else {
+                        "wordcraft-cli.exe not found (safe to ignore if using Microsoft Word)."
+                    })
+                    .size(11.5)
+                    .color(if ok { p.success } else { p.muted }),
+                );
+            });
+    }
+
+    fn settings_endnote(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh { "EndNote 互通" } else { "EndNote Interop" })
+                .size(21.0)
+                .strong()
+                .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "从 EndNote / RIS 一次性迁移文献库，或导出为 EndNote 与 Word 原生格式。"
+            } else {
+                "Import from EndNote/RIS libraries or export to EndNote & Word Sources.xml."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+        let export_targets = {
+            let sel = self.papers_for_action();
+            if sel.is_empty() {
+                self.papers.clone()
+            } else {
+                sel
+            }
+        };
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "导入 EndNote / RIS 文献"
+            } else {
+                "Import EndNote / RIS"
+            },
+            if is_zh {
+                "支持 .enw、.ris 和 EndNote XML (.xml) 批量导入本地库"
+            } else {
+                "Import .enw, .ris, or EndNote XML (.xml) files"
+            },
+            |ui| {
+                if primary_button(ui, p, if is_zh { "选择文件导入" } else { "Import" }).clicked()
+                {
+                    self.import_endnote_or_ris_dialog();
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "导出 EndNote Tagged (.enw)"
+            } else {
+                "Export EndNote Tagged (.enw)"
+            },
+            &if is_zh {
+                format!("导出 {} 篇文献供 EndNote 直接双击导入", export_targets.len())
+            } else {
+                format!("Export {} paper(s) as .enw", export_targets.len())
+            },
+            |ui| {
+                if secondary_button(ui, p, if is_zh { "导出 .enw" } else { "Export .enw" })
+                    .clicked()
+                {
+                    self.export_endnote_enw(&export_targets);
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "导出 EndNote XML (.xml)"
+            } else {
+                "Export EndNote XML (.xml)"
+            },
+            if is_zh {
+                "包含完整作者、摘要与关键词的 EndNote 原生 XML 格式"
+            } else {
+                "Full metadata EndNote XML library export"
+            },
+            |ui| {
+                if secondary_button(ui, p, if is_zh { "导出 XML" } else { "Export XML" })
+                    .clicked()
+                {
+                    self.export_endnote_xml(&export_targets);
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh {
+                "导出 Word / WordCraft 原生 Sources.xml"
+            } else {
+                "Export Word Sources.xml"
+            },
+            if is_zh {
+                "可在 Microsoft Word「引用 -> 管理源」或 WordCraft 中直接导入"
+            } else {
+                "Native OOXML bibliography sources file for Word & WordCraft"
+            },
+            |ui| {
+                if secondary_button(
+                    ui,
+                    p,
+                    if is_zh {
+                        "导出 Sources.xml"
+                    } else {
+                        "Export Sources.xml"
+                    },
+                )
+                .clicked()
+                {
+                    self.export_word_sources_xml(&export_targets);
+                }
+            },
+        );
+    }
+
+    fn settings_ai(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "AI 模型与 API"
+            } else {
+                "AI Model & API"
+            })
+            .size(21.0)
+            .strong()
+            .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "接入任意兼容 OpenAI 格式的 API（如 DeepSeek、OpenAI、通义千问、硅基流动、中转站等），用于论文问答、速读与一键整理。"
+            } else {
+                "Connect any OpenAI-compatible API for paper Q&A, summaries, and organization."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                self.ai_settings(ui, p, is_zh);
+            });
+    }
+
+    fn settings_storage(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "本地数据与备份"
+            } else {
+                "Local Storage & Backup"
+            })
+            .size(21.0)
+            .strong()
+            .color(p.ink),
+        );
+        ui.label(
+            egui::RichText::new(if is_zh {
+                "所有文献元数据与 PDF 附件均优先存储在你的本地电脑上。"
+            } else {
+                "All library metadata and PDF files are stored locally on your machine."
+            })
+            .size(12.5)
+            .color(p.muted),
+        );
+        ui.add_space(16.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "本地数据库目录" } else { "Data Directory" },
+            &self.data_dir.display().to_string(),
+            |ui| {
+                if secondary_button(ui, p, if is_zh { "打开目录" } else { "Open" }).clicked() {
+                    if let Err(err) = open::that(&self.data_dir) {
+                        self.set_notice(NoticeKind::Error, format!("无法打开目录：{err}"));
+                    }
+                }
+            },
+        );
+        ui.add_space(8.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "备份与恢复文库" } else { "Backup & Restore" },
+            if is_zh {
+                "完整打包 SQLite 数据库与全部 PDF 附件"
+            } else {
+                "Back up or restore database and all PDF attachments"
+            },
+            |ui| {
+                if secondary_button(ui, p, tr(self.language, "restore")).clicked() {
+                    self.restore_confirmation = true;
+                }
+                if secondary_button(ui, p, tr(self.language, "backup")).clicked() {
+                    if let Err(error) = self.backup_library() {
+                        self.set_notice(NoticeKind::Error, error);
+                    }
+                }
+            },
+        );
+        ui.add_space(12.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "软件版本" } else { "App Version" },
+            "Local Paper Vault",
+            |ui| {
+                ui.label(
+                    egui::RichText::new(env!("CARGO_PKG_VERSION"))
+                        .size(12.5)
+                        .color(p.muted),
+                );
+            },
+        );
+    }
+
+    fn identity_settings(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
+        section_header(
+            ui,
+            p,
+            if zh {
+                "共读身份"
+            } else {
+                "READING PROFILE"
+            },
+        );
+        ui.add_space(6.0);
+        let draft = self
+            .identity_draft
+            .get_or_insert_with(|| self.identity.clone());
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            ui.label(if zh { "昵称" } else { "Name" });
+            ui.add(
+                egui::TextEdit::singleline(&mut draft.user_name)
+                    .char_limit(40)
+                    .desired_width(180.),
+            );
+            ui.label(if zh { "颜色" } else { "Color" });
+            let mut color = parse_hex_color(&draft.user_color);
+            if ui.color_edit_button_srgba(&mut color).changed() {
+                draft.user_color = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+            }
+            apply = secondary_button_state(
+                ui,
+                p,
+                if zh { "保存身份" } else { "Apply" },
+                !draft.user_name.trim().is_empty()
+                    && (self.identity.user_name != draft.user_name
+                        || self.identity.user_color != draft.user_color),
+                None,
+            )
+            .clicked();
+        });
+        if apply {
+            let edited = draft.clone();
+            match self.apply_identity(&edited.user_name, &edited.user_color) {
+                Ok(()) => {
+                    self.identity_draft = None;
+                    self.set_notice(NoticeKind::Success, "共读身份已保存。");
+                }
+                Err(e) => self.set_notice(NoticeKind::Error, e),
+            }
+        }
+    }
+}

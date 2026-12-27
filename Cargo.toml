@@ -1,0 +1,33 @@
+[package]
+name = "local-paper-vault"
+version = "0.6.0"
+edition = "2021"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+chrono = "0.4"
+csv = "1.3"
+dirs = "6.0"
+eframe = "0.31"
+futures-util = "0.3"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+open = "5.3"
+pdfium-render = "0.8"
+rfd = "0.15"
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tokio = { version = "1.43", features = ["rt-multi-thread", "net", "fs", "io-util", "sync", "time", "macros"] }
+tokio-tungstenite = "0.26"
+ureq = { version = "2.12", features = ["json"] }
+url = "2"
+uuid = { version = "1.11", features = ["v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
