@@ -291,56 +291,58 @@ impl PaperApp {
                     }
                 });
             });
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    egui::RichText::new(tr(self.language, "status"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                egui::ComboBox::from_id_salt("reading_status")
-                    .selected_text(match paper.reading_status.as_str() {
-                        "To read" => tr(self.language, "status_to_read"),
-                        "Reading" => tr(self.language, "status_reading"),
-                        _ => tr(self.language, "status_read"),
-                    })
-                    .width(78.0)
-                    .show_ui(ui, |ui| {
-                        for (status, key) in [
-                            ("To read", "status_to_read"),
-                            ("Reading", "status_reading"),
-                            ("Read", "status_read"),
-                        ] {
-                            ui.selectable_value(
-                                &mut paper.reading_status,
-                                status.to_owned(),
-                                tr(self.language, key),
-                            );
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        egui::RichText::new(tr(self.language, "status"))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    egui::ComboBox::from_id_salt("reading_status")
+                        .selected_text(match paper.reading_status.as_str() {
+                            "To read" => tr(self.language, "status_to_read"),
+                            "Reading" => tr(self.language, "status_reading"),
+                            _ => tr(self.language, "status_read"),
+                        })
+                        .width(78.0)
+                        .show_ui(ui, |ui| {
+                            for (status, key) in [
+                                ("To read", "status_to_read"),
+                                ("Reading", "status_reading"),
+                                ("Read", "status_read"),
+                            ] {
+                                ui.selectable_value(
+                                    &mut paper.reading_status,
+                                    status.to_owned(),
+                                    tr(self.language, key),
+                                );
+                            }
+                        });
+                    ui.label(
+                        egui::RichText::new(tr(self.language, "rating"))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    ui.spacing_mut().item_spacing.x = 1.0;
+                    for value in 1..=5 {
+                        let filled = paper.rating >= value;
+                        if ui
+                            .selectable_label(
+                                false,
+                                egui::RichText::new(if filled { "★" } else { "☆" }).color(
+                                    if filled { p.warning } else { p.muted_soft },
+                                ),
+                            )
+                            .clicked()
+                        {
+                            paper.rating = if paper.rating == value { 0 } else { value };
                         }
-                    });
-                ui.label(
-                    egui::RichText::new(tr(self.language, "rating"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.spacing_mut().item_spacing.x = 1.0;
-                for value in 1..=5 {
-                    let filled = paper.rating >= value;
-                    if ui
-                        .selectable_label(
-                            false,
-                            egui::RichText::new(if filled { "★" } else { "☆" }).color(if filled {
-                                p.warning
-                            } else {
-                                p.muted_soft
-                            }),
-                        )
-                        .clicked()
-                    {
-                        paper.rating = if paper.rating == value { 0 } else { value };
                     }
-                }
-            });
+                },
+            );
             ui.label(
                 egui::RichText::new(tr(self.language, "tags"))
                     .size(12.0)
@@ -355,38 +357,42 @@ impl PaperApp {
                         "Comma-separated tags…"
                     }),
             );
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(self.language, "notes"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                let ready = self.ai.job.is_none()
-                    && !self.show_trash
-                    && !(paper.title.trim().is_empty()
-                        && paper.abstract_text.trim().is_empty()
-                        && paper.pdf_path.trim().is_empty());
-                if secondary_button_state(
-                    ui,
-                    &p,
-                    if is_zh {
-                        "AI 总结全文"
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 28.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.label(
+                        egui::RichText::new(tr(self.language, "notes"))
+                            .size(12.0)
+                            .color(p.muted),
+                    );
+                    let ready = self.ai.job.is_none()
+                        && !self.show_trash
+                        && !(paper.title.trim().is_empty()
+                            && paper.abstract_text.trim().is_empty()
+                            && paper.pdf_path.trim().is_empty());
+                    if secondary_button_state(
+                        ui,
+                        &p,
+                        if is_zh {
+                            "AI 总结全文"
+                        } else {
+                            "AI Summarize Full Paper"
+                        },
+                        ready,
+                        Some("请检查论文内容或正在运行的任务"),
+                    )
+                    .on_hover_text(if is_zh {
+                        "读取整篇 PDF 正文，按「设置 -> AI 模型与 API」中的提示词生成总结并追加到笔记"
                     } else {
-                        "AI Summarize Full Paper"
-                    },
-                    ready,
-                    Some("请检查论文内容或正在运行的任务"),
-                )
-                .on_hover_text(if is_zh {
-                    "读取整篇 PDF 正文，按「设置 -> AI 模型与 API」中的提示词生成总结并追加到笔记"
-                } else {
-                    "Read full PDF text and summarize into notes using your custom prompt in Settings"
-                })
-                .clicked()
-                {
-                    summary = Some(paper.clone());
-                }
-            });
+                        "Read full PDF text and summarize into notes using your custom prompt in Settings"
+                    })
+                    .clicked()
+                    {
+                        summary = Some(paper.clone());
+                    }
+                },
+            );
             ui.add(
                 egui::TextEdit::multiline(&mut paper.notes)
                     .desired_width(input_w)

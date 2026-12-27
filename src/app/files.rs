@@ -1,5 +1,51 @@
 use super::*;
 
+#[cfg(windows)]
+fn reveal_in_windows_shell(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+        fn ILFree(pidl: *mut c_void);
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+        let pidl = ILCreateFromPathW(wide.as_ptr());
+        let ok = if !pidl.is_null() {
+            let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+            ILFree(pidl);
+            hr >= 0
+        } else {
+            false
+        };
+        if hr_init >= 0 {
+            CoUninitialize();
+        }
+        ok
+    }
+}
+
 impl PaperApp {
     /// Open OS file manager and highlight/select the paper's original imported file if it still
     /// exists on disk; otherwise open its original folder or fall back to the local vault copy.
@@ -114,7 +160,8 @@ impl PaperApp {
         }
     }
 
-    /// Open OS file manager asynchronously and highlight/select the exact PDF file for quick sharing.
+    /// Open OS file manager asynchronously via native Win32 Shell API (`SHOpenFolderAndSelectItems`)
+    /// so it opens instantaneously with zero lag, normal window placement, and exact file selection.
     pub(super) fn reveal_in_explorer(path: &str) {
         let trimmed = path.trim().trim_start_matches(r"\\?\");
         if trimmed.is_empty() {
@@ -125,17 +172,8 @@ impl PaperApp {
             let p = Path::new(&owned);
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                if p.exists() {
-                    let win_path = owned.replace('/', "\\");
-                    // Pass `/select,"<path>"` as raw_arg so Windows Explorer parses paths with spaces accurately.
-                    if std::process::Command::new("explorer.exe")
-                        .raw_arg(format!("/select,\"{win_path}\""))
-                        .spawn()
-                        .is_ok()
-                    {
-                        return;
-                    }
+                if p.exists() && reveal_in_windows_shell(p) {
+                    return;
                 }
             }
             if let Some(parent) = p.parent() {

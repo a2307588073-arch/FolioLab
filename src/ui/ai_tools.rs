@@ -699,13 +699,7 @@ impl PaperApp {
                             );
                         });
                     });
-                crate::theme::paint_ai_composer_glow(
-                    ui.ctx(),
-                    ui.painter(),
-                    card.response.rect,
-                    self.dark_mode,
-                    busy,
-                );
+                let _ = card;
                 let can_send = ready && !busy && !self.ai.chat_draft.trim().is_empty();
                 if composer_send && can_send {
                     send_question = Some(std::mem::take(&mut self.ai.chat_draft));

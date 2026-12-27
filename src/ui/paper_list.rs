@@ -94,39 +94,45 @@ impl PaperApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt("sort_order")
-                            .selected_text(match self.sort_order {
-                                SortOrder::Title => tr(self.language, "sort_title"),
-                                SortOrder::YearNewest => tr(self.language, "sort_year"),
-                                SortOrder::RecentlyAdded => tr(self.language, "sort_recent"),
-                                SortOrder::Rating => tr(self.language, "sort_rating"),
-                            })
-                            .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.sort_order,
-                                    SortOrder::RecentlyAdded,
-                                    tr(self.language, "sort_recent"),
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(170.0, 26.0),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                egui::ComboBox::from_id_salt("sort_order")
+                                    .selected_text(match self.sort_order {
+                                        SortOrder::Title => tr(self.language, "sort_title"),
+                                        SortOrder::YearNewest => tr(self.language, "sort_year"),
+                                        SortOrder::RecentlyAdded => tr(self.language, "sort_recent"),
+                                        SortOrder::Rating => tr(self.language, "sort_rating"),
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.sort_order,
+                                            SortOrder::RecentlyAdded,
+                                            tr(self.language, "sort_recent"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.sort_order,
+                                            SortOrder::Title,
+                                            tr(self.language, "sort_title"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.sort_order,
+                                            SortOrder::YearNewest,
+                                            tr(self.language, "sort_year"),
+                                        );
+                                        ui.selectable_value(
+                                            &mut self.sort_order,
+                                            SortOrder::Rating,
+                                            tr(self.language, "sort_rating"),
+                                        );
+                                    });
+                                ui.label(
+                                    egui::RichText::new(tr(self.language, "sort"))
+                                        .size(12.5)
+                                        .color(p.muted),
                                 );
-                                ui.selectable_value(
-                                    &mut self.sort_order,
-                                    SortOrder::Title,
-                                    tr(self.language, "sort_title"),
-                                );
-                                ui.selectable_value(
-                                    &mut self.sort_order,
-                                    SortOrder::YearNewest,
-                                    tr(self.language, "sort_year"),
-                                );
-                                ui.selectable_value(
-                                    &mut self.sort_order,
-                                    SortOrder::Rating,
-                                    tr(self.language, "sort_rating"),
-                                );
-                            });
-                        ui.label(
-                            egui::RichText::new(tr(self.language, "sort"))
-                                .size(12.5)
-                                .color(p.muted),
+                            },
                         );
                     });
                 });

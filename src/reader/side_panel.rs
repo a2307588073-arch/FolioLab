@@ -884,13 +884,7 @@ impl ReaderState {
                                             );
                                         });
                                     });
-                                crate::theme::paint_ai_composer_glow(
-                                    ctx,
-                                    ui.painter(),
-                                    card.response.rect,
-                                    data.dark_mode,
-                                    data.ai_busy,
-                                );
+                                let _ = card;
                                 if clear_quote {
                                     self.ai_quote = None;
                                 }

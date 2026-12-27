@@ -66,7 +66,7 @@ impl ThemePalette {
                 canvas: egui::Color32::from_rgb(250, 249, 245), // #FAF9F5 warm ivory paper
                 sidebar: egui::Color32::from_rgb(245, 240, 232), // #F5F0E8 warm oatmeal
                 surface_card: egui::Color32::from_rgb(239, 233, 222), // #EFE9DE warm cream card
-                surface_input: egui::Color32::from_rgb(252, 250, 246), // #FCFAF6 soft warm ivory input
+                surface_input: egui::Color32::from_rgb(246, 242, 235), // #F6F2EB soft warm paper input (never stark white)
                 hairline: egui::Color32::from_rgb(224, 217, 207), // #E0D9CF warm hairline
                 hairline_soft: egui::Color32::from_rgb(233, 228, 220), // #E9E4DC
                 ink: egui::Color32::from_rgb(20, 20, 19),       // #141413
@@ -92,28 +92,35 @@ impl ThemePalette {
         }
     }
 
-    /// Return a frosted/translucent variant of this palette when a wallpaper is painted behind a panel,
-    /// so cards, inputs, and buttons softly blend with the wallpaper instead of looking like stark blocks.
+    /// Return a true translucent glass variant of this palette when a wallpaper is painted behind a panel.
+    /// Uses linear premultiplied alpha so light surfaces never clamp to opaque white over bright wallpapers.
     pub fn for_wallpaper(mut self, dark: bool) -> Self {
-        let blend = |c: egui::Color32, alpha: u8| {
-            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+        let glass = |c: egui::Color32, alpha: u8| {
+            let a = alpha as u16;
+            egui::Color32::from_rgba_premultiplied(
+                ((c.r() as u16 * a) / 255) as u8,
+                ((c.g() as u16 * a) / 255) as u8,
+                ((c.b() as u16 * a) / 255) as u8,
+                alpha,
+            )
         };
         if dark {
-            self.canvas = blend(self.canvas, 110);
-            self.sidebar = blend(self.sidebar, 105);
-            self.surface_card = blend(self.surface_card, 118);
-            self.surface_input = blend(self.surface_input, 108);
-            self.hairline = blend(self.hairline, 76);
-            self.hairline_soft = blend(self.hairline_soft, 34);
-            self.primary_tint = blend(self.primary_tint, 145);
+            self.canvas = glass(self.canvas, 84);
+            self.sidebar = glass(self.sidebar, 78);
+            self.surface_card = glass(self.surface_card, 92);
+            self.surface_input = glass(self.surface_input, 76);
+            self.hairline = glass(self.hairline, 88);
+            self.hairline_soft = glass(self.hairline_soft, 36);
+            self.primary_tint = glass(self.primary_tint, 130);
         } else {
-            self.canvas = blend(self.canvas, 92);
-            self.sidebar = blend(self.sidebar, 86);
-            self.surface_card = blend(self.surface_card, 96);
-            self.surface_input = blend(self.surface_input, 84);
-            self.hairline = blend(self.hairline, 62);
-            self.hairline_soft = blend(self.hairline_soft, 28);
-            self.primary_tint = blend(self.primary_tint, 128);
+            let warm_tint = egui::Color32::from_rgb(244, 239, 231);
+            self.canvas = glass(warm_tint, 68);
+            self.sidebar = glass(warm_tint, 62);
+            self.surface_card = glass(self.surface_card, 74);
+            self.surface_input = glass(warm_tint, 56);
+            self.hairline = glass(egui::Color32::from_rgb(130, 124, 114), 56);
+            self.hairline_soft = glass(egui::Color32::from_rgb(120, 114, 106), 30);
+            self.primary_tint = glass(self.primary_tint, 118);
         }
         self
     }
@@ -126,12 +133,16 @@ pub(crate) fn apply_wallpaper_panel_visuals(
     dark: bool,
 ) -> ThemePalette {
     let wp = p.for_wallpaper(dark);
-    let hover_bg = egui::Color32::from_rgba_unmultiplied(
-        p.surface_card.r(),
-        p.surface_card.g(),
-        p.surface_card.b(),
-        if dark { 150 } else { 135 },
-    );
+    let hover_bg = {
+        let a: u16 = if dark { 125 } else { 96 };
+        let c = p.surface_card;
+        egui::Color32::from_rgba_premultiplied(
+            ((c.r() as u16 * a) / 255) as u8,
+            ((c.g() as u16 * a) / 255) as u8,
+            ((c.b() as u16 * a) / 255) as u8,
+            a as u8,
+        )
+    };
     let v = ui.visuals_mut();
     v.extreme_bg_color = wp.surface_input;
     v.faint_bg_color = wp.sidebar;
