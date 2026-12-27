@@ -664,38 +664,96 @@ impl PaperApp {
                                     );
                                 });
                         });
-                    ui.add_space(12.0);
-                    ui.horizontal(|ui| {
-                        let dl_url = info.asset_url.as_deref().unwrap_or(&info.html_url);
-                        if primary_button(
-                            ui,
-                            &p,
-                            if is_zh { "下载新版" } else { "Download" },
-                        )
-                        .clicked()
-                        {
-                            let _ = open::that(dl_url);
+                    ui.add_space(10.0);
+                    if self.update_downloading {
+                        let (done, total) = self.update_dl_progress;
+                        let done_mb = done as f64 / (1024.0 * 1024.0);
+                        let (frac, label) = if let Some(tot) = total.filter(|&t| t > 0) {
+                            let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                            let pct = (done as f32 / tot as f32).clamp(0.0, 1.0);
+                            (
+                                pct,
+                                if is_zh {
+                                    format!(
+                                        "正在下载更新… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
+                                        pct * 100.0
+                                    )
+                                } else {
+                                    format!(
+                                        "Downloading… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
+                                        pct * 100.0
+                                    )
+                                },
+                            )
+                        } else {
+                            (
+                                0.0,
+                                if is_zh {
+                                    format!("正在下载更新… {done_mb:.1} MB")
+                                } else {
+                                    format!("Downloading… {done_mb:.1} MB")
+                                },
+                            )
+                        };
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .text(label)
+                                .animate(true),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "下载完成后将自动替换程序并重启，请稍候…"
+                            } else {
+                                "FolioLab will automatically apply the update and restart…"
+                            })
+                            .size(11.5)
+                            .color(p.muted),
+                        );
+                    } else {
+                        if let Some(err) = &self.update_dl_error {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .size(11.5)
+                                    .color(p.error),
+                            );
+                            ui.add_space(6.0);
                         }
-                        if secondary_button(
-                            ui,
-                            &p,
-                            if is_zh { "发布页" } else { "Release Page" },
-                        )
-                        .clicked()
-                        {
-                            let _ = open::that(&info.html_url);
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .small_button(if is_zh { "忽略此版本" } else { "Skip" })
-                                .clicked()
+                        ui.horizontal(|ui| {
+                            if primary_button(
+                                ui,
+                                &p,
+                                if is_zh {
+                                    "立即更新并重启"
+                                } else {
+                                    "Update & Restart"
+                                },
+                            )
+                            .clicked()
                             {
-                                self.dismissed_update_tag = info.tag_name.clone();
-                                self.save_prefs();
-                                self.show_update_modal = false;
+                                self.start_in_app_update(&info);
                             }
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if is_zh { "发布页" } else { "Release Page" },
+                            )
+                            .clicked()
+                            {
+                                let _ = open::that(&info.html_url);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .small_button(if is_zh { "忽略此版本" } else { "Skip" })
+                                    .clicked()
+                                {
+                                    self.dismissed_update_tag = info.tag_name.clone();
+                                    self.save_prefs();
+                                    self.show_update_modal = false;
+                                }
+                            });
                         });
-                    });
+                    }
                 });
                 if !open {
                     self.show_update_modal = false;

@@ -1,4 +1,7 @@
 use serde_json::Value;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Duration;
 
 pub(crate) const REPO_SLUG: &str = "shiscool/FolioLab";
@@ -12,6 +15,13 @@ pub(crate) struct ReleaseInfo {
     pub notes: String,
     pub html_url: String,
     pub asset_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum UpdateDownloadEvent {
+    Progress { downloaded: u64, total: Option<u64> },
+    ReadyToRestart(PathBuf),
+    Error(String),
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -215,14 +225,184 @@ fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
     let notes = xml_between(entry, "<content", "</content>")
         .map(|c| strip_html_tags(&unescape_html_entities(c)))
         .unwrap_or_default();
+    let asset_url = Some(format!(
+        "https://github.com/{REPO_SLUG}/releases/download/{tag_name}/FolioLab-{tag_name}-windows-x64.exe"
+    ));
     Some(ReleaseInfo {
         tag_name,
         version,
         title,
         notes,
         html_url,
-        asset_url: None,
+        asset_url,
     })
+}
+
+/// Download the new standalone Windows `.exe` with streaming progress and PE header validation.
+pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEvent>) {
+    let result = (|| -> Result<PathBuf, String> {
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+        let target_dir = current_exe
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(std::env::temp_dir);
+        let tmp_path = {
+            let candidate = target_dir.join(".foliolab-update.tmp.exe");
+            // Test writability in exe directory; fall back to %TEMP% if installed in Program Files.
+            if std::fs::File::create(&candidate).is_ok() {
+                candidate
+            } else {
+                std::env::temp_dir().join("foliolab-update.tmp.exe")
+            }
+        };
+
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(12))
+            .timeout_read(Duration::from_secs(45))
+            .build();
+        let resp = agent
+            .get(url)
+            .set("User-Agent", "FolioLab-Updater")
+            .call()
+            .map_err(|e| format!("下载更新包失败：{e}"))?;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|v| v.parse::<u64>().ok());
+
+        let mut reader = resp.into_reader();
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("无法创建临时更新文件：{e}"))?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded: u64 = 0;
+        let mut first_two = [0u8; 2];
+        let mut header_checked = false;
+        let mut last_reported: u64 = 0;
+
+        let _ = tx.send(UpdateDownloadEvent::Progress { downloaded: 0, total });
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("下载中断：{e}"))?;
+            if n == 0 {
+                break;
+            }
+            if !header_checked {
+                if n >= 2 {
+                    first_two.copy_from_slice(&buf[..2]);
+                    header_checked = true;
+                    if &first_two != b"MZ" {
+                        let _ = std::fs::remove_file(&tmp_path);
+                        return Err("下载的文件不是有效的 Windows 可执行程序，请稍后重试或前往发布页下载。".to_owned());
+                    }
+                }
+            }
+            file.write_all(&buf[..n])
+                .map_err(|e| format!("写入更新文件失败：{e}"))?;
+            downloaded += n as u64;
+            if downloaded.saturating_sub(last_reported) >= 128 * 1024 {
+                last_reported = downloaded;
+                let _ = tx.send(UpdateDownloadEvent::Progress { downloaded, total });
+            }
+        }
+        file.flush().map_err(|e| format!("保存更新文件失败：{e}"))?;
+        drop(file);
+
+        if downloaded < 1_000_000 {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err("下载的更新包不完整，请稍后重试。".to_owned());
+        }
+        let _ = tx.send(UpdateDownloadEvent::Progress { downloaded, total });
+        Ok(tmp_path)
+    })();
+
+    match result {
+        Ok(path) => {
+            let _ = tx.send(UpdateDownloadEvent::ReadyToRestart(path));
+        }
+        Err(err) => {
+            let _ = tx.send(UpdateDownloadEvent::Error(err));
+        }
+    }
+}
+
+/// Spawn a hidden detached helper that waits for this process to exit, atomically swaps the
+/// downloaded `.exe` over the current executable, and relaunches FolioLab.
+pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let current_exe = std::env::current_exe()
+            .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+        let pid = std::process::id();
+        let src = downloaded_exe
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\'', "''");
+        let dst = current_exe
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .replace('\'', "''");
+        let ps_script = format!(
+            "$p={pid};$s='{src}';$d='{dst}';\
+             for($i=0;$i -lt 60;$i++){{if(-not(Get-Process -Id $p -ErrorAction SilentlyContinue)){{break}};Start-Sleep -Milliseconds 250}};\
+             for($i=0;$i -lt 25;$i++){{try{{Move-Item -LiteralPath $s -Destination $d -Force -ErrorAction Stop;break}}catch{{Start-Sleep -Milliseconds 250}}}};\
+             Start-Process -FilePath $d"
+        );
+        let encoded = encode_utf16le_base64(&ps_script);
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-EncodedCommand",
+                &encoded,
+            ])
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .map_err(|e| format!("无法启动自动更新器：{e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = downloaded_exe;
+        Err("当前平台暂不支持自动替换，请手动下载更新。".to_owned())
+    }
+}
+
+#[cfg(windows)]
+fn encode_utf16le_base64(input: &str) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut bytes = Vec::with_capacity(input.len() * 2);
+    for u in input.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 #[cfg(test)]

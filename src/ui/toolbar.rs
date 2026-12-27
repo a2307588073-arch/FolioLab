@@ -466,7 +466,8 @@ impl PaperApp {
                             .truncate(),
                         );
                     } else if !self.notice.is_empty() {
-                        let max_msg_w = (ui.available_width() - 16.0).max(160.0);
+                        let reserve_update = if self.available_update.is_some() { 130.0 } else { 0.0 };
+                        let max_msg_w = (ui.available_width() - 16.0 - reserve_update).max(120.0);
                         egui::Frame::NONE
                             .fill(msg_bg)
                             .corner_radius(egui::CornerRadius::same(6))
@@ -489,6 +490,41 @@ impl PaperApp {
                                     );
                                 });
                             });
+                    }
+                    if let Some(info) = self.available_update.clone() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if self.update_downloading {
+                                if is_zh {
+                                    "正在下载更新…".to_owned()
+                                } else {
+                                    "Updating…".to_owned()
+                                }
+                            } else if is_zh {
+                                format!("↑ 新版本 {}", info.tag_name)
+                            } else {
+                                format!("↑ Update {}", info.tag_name)
+                            };
+                            let btn = egui::Button::new(
+                                egui::RichText::new(label)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(p.primary_active),
+                            )
+                            .fill(p.primary_tint)
+                            .stroke(egui::Stroke::new(1.0_f32, p.primary))
+                            .corner_radius(egui::CornerRadius::same(10));
+                            if ui
+                                .add(btn)
+                                .on_hover_text(if is_zh {
+                                    "点击查看更新内容并一键程序内更新"
+                                } else {
+                                    "Click to view release notes and update in-app"
+                                })
+                                .clicked()
+                            {
+                                self.show_update_modal = true;
+                            }
+                        });
                     }
                 });
             });

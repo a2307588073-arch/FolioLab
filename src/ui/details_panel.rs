@@ -32,7 +32,6 @@ impl PaperApp {
                         p
                     };
                     let panel_w = ui.available_width();
-                    let input_w = (panel_w - 8.0).max(180.0);
                     ui.set_max_width(panel_w);
                     ui.style_mut().spacing.scroll.floating = true;
                     if self.app_mode == AppMode::AskAi {

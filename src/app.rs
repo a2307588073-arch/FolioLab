@@ -141,6 +141,10 @@ pub(crate) struct PaperApp {
     available_update: Option<crate::updater::ReleaseInfo>,
     show_update_modal: bool,
     dismissed_update_tag: String,
+    update_dl_rx: Option<mpsc::Receiver<crate::updater::UpdateDownloadEvent>>,
+    update_downloading: bool,
+    update_dl_progress: (u64, Option<u64>),
+    update_dl_error: Option<String>,
     restore_confirmation: bool,
     annotations: Vec<Annotation>,
     annotation_page: i64,
@@ -258,6 +262,10 @@ impl PaperApp {
             available_update: None,
             show_update_modal: false,
             dismissed_update_tag: String::new(),
+            update_dl_rx: None,
+            update_downloading: false,
+            update_dl_progress: (0, None),
+            update_dl_error: None,
             restore_confirmation: false,
             annotations: Vec::new(),
             annotation_page: 1,
@@ -467,7 +475,66 @@ impl PaperApp {
         });
     }
 
+    pub(super) fn start_in_app_update(&mut self, info: &crate::updater::ReleaseInfo) {
+        if self.update_downloading {
+            return;
+        }
+        let Some(url) = info.asset_url.clone().filter(|u| !u.trim().is_empty()) else {
+            let _ = open::that(&info.html_url);
+            return;
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_downloading = true;
+        self.update_dl_progress = (0, None);
+        self.update_dl_error = None;
+        self.update_dl_rx = Some(rx);
+        std::thread::spawn(move || {
+            crate::updater::download_update_exe(&url, tx);
+        });
+    }
+
     pub(super) fn poll_update(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.update_dl_rx {
+            let mut finished = false;
+            loop {
+                match rx.try_recv() {
+                    Ok(crate::updater::UpdateDownloadEvent::Progress { downloaded, total }) => {
+                        self.update_dl_progress = (downloaded, total);
+                    }
+                    Ok(crate::updater::UpdateDownloadEvent::ReadyToRestart(tmp_exe)) => {
+                        finished = true;
+                        self.update_downloading = false;
+                        match crate::updater::apply_update_and_relaunch(&tmp_exe) {
+                            Ok(()) => {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                self.update_dl_error = Some(err);
+                            }
+                        }
+                        break;
+                    }
+                    Ok(crate::updater::UpdateDownloadEvent::Error(err)) => {
+                        finished = true;
+                        self.update_downloading = false;
+                        self.update_dl_error = Some(err);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        ctx.request_repaint_after(Duration::from_millis(60));
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished = true;
+                        self.update_downloading = false;
+                        break;
+                    }
+                }
+            }
+            if finished {
+                self.update_dl_rx = None;
+            }
+        }
         let Some(rx) = &self.update_rx else {
             return;
         };
