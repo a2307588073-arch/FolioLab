@@ -114,29 +114,36 @@ impl PaperApp {
         }
     }
 
-    /// Open OS file manager and highlight/select the exact PDF file for quick sharing.
+    /// Open OS file manager asynchronously and highlight/select the exact PDF file for quick sharing.
     pub(super) fn reveal_in_explorer(path: &str) {
-        let trimmed = path.trim();
+        let trimmed = path.trim().trim_start_matches(r"\\?\");
         if trimmed.is_empty() {
             return;
         }
-        let p = Path::new(trimmed);
-        #[cfg(windows)]
-        {
-            if p.exists() {
-                let win_path = trimmed.replace('/', "\\");
-                if std::process::Command::new("explorer.exe")
-                    .arg(format!("/select,{win_path}"))
-                    .spawn()
-                    .is_ok()
-                {
-                    return;
+        let owned = trimmed.to_owned();
+        std::thread::spawn(move || {
+            let p = Path::new(&owned);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                if p.exists() {
+                    let win_path = owned.replace('/', "\\");
+                    // Pass `/select,"<path>"` as raw_arg so Windows Explorer parses paths with spaces accurately.
+                    if std::process::Command::new("explorer.exe")
+                        .raw_arg(format!("/select,\"{win_path}\""))
+                        .spawn()
+                        .is_ok()
+                    {
+                        return;
+                    }
                 }
             }
-        }
-        if let Some(parent) = p.parent() {
-            let _ = open::that(parent);
-        }
+            if let Some(parent) = p.parent() {
+                if parent.exists() {
+                    let _ = open::that(parent);
+                }
+            }
+        });
     }
 
     pub(super) fn import_pdfs(&mut self) {

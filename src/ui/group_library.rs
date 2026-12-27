@@ -38,24 +38,30 @@ impl PaperApp {
     pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.menu_button(
-                    egui::RichText::new("+").size(14.0).strong().color(p.muted),
-                    |ui| {
-                        if ui.button(if zh { "创建群组" } else { "Create group" }).clicked() {
-                            self.lan.dialog = Some(Dialog::Create(String::new()));
-                            ui.close_menu();
-                        }
-                        if ui.button(if zh { "加入群组" } else { "Join group" }).clicked() {
-                            self.lan.join_dialog(None);
-                            ui.close_menu();
-                        }
-                    },
-                )
-                .response
-                .on_hover_text(if zh {
-                    "创建或加入局域网共读群组"
-                } else {
-                    "Create or join a LAN reading group"
+                ui.scope(|ui| {
+                    let v = ui.visuals_mut();
+                    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                    v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                    ui.menu_button(
+                        egui::RichText::new("+").size(14.0).strong().color(p.muted),
+                        |ui| {
+                            if ui.button(if zh { "创建群组" } else { "Create group" }).clicked() {
+                                self.lan.dialog = Some(Dialog::Create(String::new()));
+                                ui.close_menu();
+                            }
+                            if ui.button(if zh { "加入群组" } else { "Join group" }).clicked() {
+                                self.lan.join_dialog(None);
+                                ui.close_menu();
+                            }
+                        },
+                    )
+                    .response
+                    .on_hover_text(if zh {
+                        "创建或加入局域网共读群组"
+                    } else {
+                        "Create or join a LAN reading group"
+                    });
                 });
                 let (rect, resp) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), 22.0),

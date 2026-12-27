@@ -619,14 +619,15 @@ impl ReaderState {
 
                         // Fig 5 Antigravity-style floating rounded AI composer pinned at bottom
                         egui::TopBottomPanel::bottom("reader_ai_input")
+                            .show_separator_line(false)
                             .frame(
                                 egui::Frame::NONE
-                                    .fill(p.sidebar)
+                                    .fill(egui::Color32::TRANSPARENT)
                                     .inner_margin(egui::Margin {
-                                        left: 0,
-                                        right: 0,
+                                        left: 2,
+                                        right: 2,
                                         top: 6,
-                                        bottom: 2,
+                                        bottom: 4,
                                     }),
                             )
                             .show_inside(ui, |ui| {
@@ -635,7 +636,7 @@ impl ReaderState {
                                 let card = egui::Frame::NONE
                                     .fill(p.surface_input)
                                     .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                                    .corner_radius(egui::CornerRadius::same(14))
+                                    .corner_radius(egui::CornerRadius::same(16))
                                     .inner_margin(egui::Margin::symmetric(12, 10))
                                     .show(ui, |ui| {
                                         if let Some((q_page, q_text)) = &self.ai_quote {

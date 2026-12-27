@@ -32,8 +32,9 @@ impl PaperApp {
                         p
                     };
                     let panel_w = ui.available_width();
-                    let input_w = (panel_w - 18.0).max(180.0);
+                    let input_w = (panel_w - 8.0).max(180.0);
                     ui.set_max_width(panel_w);
+                    ui.style_mut().spacing.scroll.floating = true;
                     if self.app_mode == AppMode::AskAi {
                         let (paper_key, paper_title, paper_context, pdf_path) =
                             if let Some(paper) = &self.selected {
@@ -78,14 +79,21 @@ impl PaperApp {
                             pdf_path,
                         );
                     } else {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            ui.set_max_width(panel_w);
-                            match self.app_mode {
-                                AppMode::InsertCitation => self.citation_panel(ui, p, is_zh, input_w),
-                                AppMode::Details => self.paper_form(ui, p, is_zh, input_w),
-                                AppMode::AskAi => {}
-                            }
-                        });
+                        egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .show(ui, |ui| {
+                                ui.set_max_width(panel_w);
+                                let form_w = (ui.available_width() - 4.0).max(180.0);
+                                match self.app_mode {
+                                    AppMode::InsertCitation => {
+                                        self.citation_panel(ui, p, is_zh, form_w)
+                                    }
+                                    AppMode::Details => self.paper_form(ui, p, is_zh, form_w),
+                                    AppMode::AskAi => {}
+                                }
+                            });
                     }
                 });
         }
@@ -179,13 +187,13 @@ impl PaperApp {
                         .size(12.0)
                         .color(p.muted),
                 );
-                ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(52.0));
+                ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(48.0));
                 ui.label(
                     egui::RichText::new(tr(self.language, "journal"))
                         .size(12.0)
                         .color(p.muted),
                 );
-                let rem = (ui.available_width() - 10.0).max(60.0);
+                let rem = (ui.available_width() - 6.0).max(60.0);
                 ui.add(egui::TextEdit::singleline(&mut paper.journal).desired_width(rem));
             });
             ui.horizontal(|ui| {
@@ -194,7 +202,7 @@ impl PaperApp {
                         .size(12.0)
                         .color(p.muted),
                 );
-                let rem = (ui.available_width() - 10.0).max(100.0);
+                let rem = (ui.available_width() - 6.0).max(100.0);
                 ui.add(egui::TextEdit::singleline(&mut paper.doi).desired_width(rem));
             });
             egui::CollapsingHeader::new(
@@ -285,6 +293,7 @@ impl PaperApp {
                 });
             });
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
                     egui::RichText::new(tr(self.language, "status"))
                         .size(12.0)
@@ -296,7 +305,7 @@ impl PaperApp {
                         "Reading" => tr(self.language, "status_reading"),
                         _ => tr(self.language, "status_read"),
                     })
-                    .width(86.0)
+                    .width(78.0)
                     .show_ui(ui, |ui| {
                         for (status, key) in [
                             ("To read", "status_to_read"),
@@ -315,6 +324,7 @@ impl PaperApp {
                         .size(12.0)
                         .color(p.muted),
                 );
+                ui.spacing_mut().item_spacing.x = 1.0;
                 for value in 1..=5 {
                     let filled = paper.rating >= value;
                     if ui
@@ -393,15 +403,29 @@ impl PaperApp {
                     .size(12.0)
                     .color(p.muted),
             );
-            egui::ScrollArea::vertical()
-                .id_salt("abstract_scroll")
-                .max_height(180.0)
+            egui::Frame::NONE
+                .fill(p.surface_input)
+                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(6, 5))
                 .show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut paper.abstract_text)
-                            .desired_width(input_w)
-                            .desired_rows(7),
-                    );
+                    ui.set_width((input_w - 12.0).max(160.0));
+                    ui.style_mut().spacing.scroll.floating = true;
+                    ui.style_mut().spacing.scroll.bar_width = 5.0;
+                    egui::ScrollArea::vertical()
+                        .id_salt("abstract_scroll")
+                        .max_height(180.0)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::TextEdit::multiline(&mut paper.abstract_text)
+                                    .frame(false)
+                                    .desired_width(ui.available_width())
+                                    .desired_rows(7),
+                            );
+                        });
                 });
             ui.collapsing(if is_zh { "合集" } else { "Collections" }, |ui| {
                 let cols = self.collections.clone();
@@ -550,13 +574,16 @@ impl PaperApp {
                     } else {
                         paper.pdf_path.clone()
                     };
-                    let folder_btn = ui
-                        .small_button(if is_zh { "文件位置" } else { "Folder" })
-                        .on_hover_text(if paper.file_hash.is_empty() {
-                            display_loc
-                        } else {
-                            format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
-                        });
+                    let folder_btn = secondary_button(
+                        ui,
+                        &p,
+                        if is_zh { "文件位置" } else { "Folder" },
+                    )
+                    .on_hover_text(if paper.file_hash.is_empty() {
+                        display_loc
+                    } else {
+                        format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
+                    });
                     if folder_btn.clicked() {
                         Self::reveal_paper_location(paper);
                     }

@@ -99,21 +99,21 @@ impl ThemePalette {
             egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
         };
         if dark {
-            self.canvas = blend(self.canvas, 172);
-            self.sidebar = blend(self.sidebar, 178);
-            self.surface_card = blend(self.surface_card, 188);
-            self.surface_input = blend(self.surface_input, 178);
-            self.hairline = blend(self.hairline, 155);
-            self.hairline_soft = blend(self.hairline_soft, 115);
-            self.primary_tint = blend(self.primary_tint, 195);
+            self.canvas = blend(self.canvas, 110);
+            self.sidebar = blend(self.sidebar, 105);
+            self.surface_card = blend(self.surface_card, 118);
+            self.surface_input = blend(self.surface_input, 108);
+            self.hairline = blend(self.hairline, 76);
+            self.hairline_soft = blend(self.hairline_soft, 34);
+            self.primary_tint = blend(self.primary_tint, 145);
         } else {
-            self.canvas = blend(self.canvas, 175);
-            self.sidebar = blend(self.sidebar, 180);
-            self.surface_card = blend(self.surface_card, 185);
-            self.surface_input = blend(self.surface_input, 172);
-            self.hairline = blend(self.hairline, 150);
-            self.hairline_soft = blend(self.hairline_soft, 115);
-            self.primary_tint = blend(self.primary_tint, 195);
+            self.canvas = blend(self.canvas, 92);
+            self.sidebar = blend(self.sidebar, 86);
+            self.surface_card = blend(self.surface_card, 96);
+            self.surface_input = blend(self.surface_input, 84);
+            self.hairline = blend(self.hairline, 62);
+            self.hairline_soft = blend(self.hairline_soft, 28);
+            self.primary_tint = blend(self.primary_tint, 128);
         }
         self
     }
@@ -126,6 +126,12 @@ pub(crate) fn apply_wallpaper_panel_visuals(
     dark: bool,
 ) -> ThemePalette {
     let wp = p.for_wallpaper(dark);
+    let hover_bg = egui::Color32::from_rgba_unmultiplied(
+        p.surface_card.r(),
+        p.surface_card.g(),
+        p.surface_card.b(),
+        if dark { 150 } else { 135 },
+    );
     let v = ui.visuals_mut();
     v.extreme_bg_color = wp.surface_input;
     v.faint_bg_color = wp.sidebar;
@@ -136,10 +142,10 @@ pub(crate) fn apply_wallpaper_panel_visuals(
     v.widgets.inactive.bg_fill = wp.surface_input;
     v.widgets.inactive.weak_bg_fill = wp.surface_card;
     v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, wp.hairline);
-    v.widgets.hovered.bg_fill = wp.surface_card;
-    v.widgets.hovered.weak_bg_fill = wp.surface_card;
-    v.widgets.open.bg_fill = wp.surface_card;
-    v.widgets.open.weak_bg_fill = wp.surface_card;
+    v.widgets.hovered.bg_fill = hover_bg;
+    v.widgets.hovered.weak_bg_fill = hover_bg;
+    v.widgets.open.bg_fill = hover_bg;
+    v.widgets.open.weak_bg_fill = hover_bg;
     wp
 }
 

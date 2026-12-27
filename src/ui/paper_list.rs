@@ -673,7 +673,7 @@ impl PaperApp {
                                     (row_inner.response.rect.left() + 8.0)
                                         ..=(row_inner.response.rect.right() - 8.0),
                                     row_inner.response.rect.bottom(),
-                                    egui::Stroke::new(1.0_f32, p.hairline_soft),
+                                    egui::Stroke::new(0.75_f32, p.hairline_soft),
                                 );
                             }
 
