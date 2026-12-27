@@ -189,9 +189,10 @@ impl PaperApp {
             let screen = ctx.screen_rect();
             let mut close_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
 
-            // 1. Dimmed full-screen backdrop scrim (exact Antigravity modal overlay effect)
+            // 1. Dimmed full-screen backdrop scrim strictly below the modal card (Middle < Foreground)
             egui::Area::new(egui::Id::new("settings_scrim"))
-                .order(egui::Order::Foreground)
+                .order(egui::Order::Middle)
+                .constrain(false)
                 .fixed_pos(screen.min)
                 .show(ctx, |ui| {
                     let resp = ui.allocate_response(screen.size(), egui::Sense::click());
@@ -601,6 +602,7 @@ impl PaperApp {
                 } else {
                     format!("Update Available {}", info.tag_name)
                 })
+                .order(egui::Order::Foreground)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -707,6 +709,7 @@ impl PaperApp {
                 self.restore_confirmation = false;
             }
             egui::Window::new(tr(self.language, "restore_title"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
@@ -731,6 +734,7 @@ impl PaperApp {
                 self.delete_target = None;
             }
             egui::Window::new(tr(self.language, "delete_title"))
+                .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {

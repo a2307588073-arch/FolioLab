@@ -362,15 +362,16 @@ impl PaperApp {
     }
 
     pub(super) fn status_bar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
-        // Unified bottom status / task bar (clean, non-overlapping, zero tofu glyphs)
+        // Unified bottom status / task bar (exact 32px height aligned with left sidebar Settings footer)
         egui::TopBottomPanel::bottom("status_bar")
+            .exact_height(32.0)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar)
-                    .inner_margin(egui::Margin::symmetric(16, 7)),
+                    .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new(format!(
                             "{} {}",
@@ -390,22 +391,57 @@ impl PaperApp {
                         .color(p.ink),
                     );
                     ui.separator();
-                    let wc_ready = wordcraft_cli_path(&self.wordcraft_dir).exists();
-                    ui.label(
-                        egui::RichText::new(if wc_ready {
+                    let (engine_label, engine_color) = match self.target_engine {
+                        TargetEngine::MsWord => (
                             if is_zh {
-                                "● WordCraft 就绪"
+                                "● Word 就绪"
                             } else {
-                                "● WordCraft ready"
+                                "● Word ready"
+                            },
+                            p.success,
+                        ),
+                        TargetEngine::WordCraft => {
+                            let wc_ready = wordcraft_cli_path(&self.wordcraft_dir).exists();
+                            if wc_ready {
+                                (
+                                    if is_zh {
+                                        "● WordCraft 就绪"
+                                    } else {
+                                        "● WordCraft ready"
+                                    },
+                                    p.success,
+                                )
+                            } else {
+                                (
+                                    if is_zh {
+                                        "○ 未检测到 WordCraft"
+                                    } else {
+                                        "○ WordCraft not found"
+                                    },
+                                    p.muted,
+                                )
                             }
-                        } else if is_zh {
-                            "○ 未检测到 WordCraft"
+                        }
+                    };
+                    if ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(engine_label)
+                                    .size(12.0)
+                                    .color(engine_color),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(if is_zh {
+                            "点击打开「Word 与引文」设置切换目标文档引擎"
                         } else {
-                            "○ WordCraft not found"
+                            "Click to configure Word / WordCraft citation engine"
                         })
-                        .size(12.0)
-                        .color(if wc_ready { p.success } else { p.muted }),
-                    );
+                        .clicked()
+                    {
+                        self.settings_tab = SettingsTab::WordCraft;
+                        self.show_settings_modal = true;
+                    }
                     ui.separator();
                     let (msg_fg, msg_bg, dot_color) = match self.notice_kind {
                         NoticeKind::Success => (p.success, p.success_tint, p.success),

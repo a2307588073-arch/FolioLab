@@ -210,6 +210,7 @@ impl PaperApp {
         fs::create_dir_all(data_dir.join("papers")).map_err(|e| e.to_string())?;
         let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
         database::initialize(&db)?;
+        Self::migrate_legacy_pdf_filenames(&db, &data_dir);
 
         let mut app = Self {
             identity: database::identity(&db)?,
@@ -273,7 +274,7 @@ impl PaperApp {
             applied_theme_mode: None,
             applied_window_title: String::new(),
             app_mode: AppMode::Details,
-            target_engine: TargetEngine::WordCraft,
+            target_engine: TargetEngine::MsWord,
             show_details_panel: true,
             sidebar_collapsed: false,
             sidebar_library_open: true,

@@ -18,6 +18,14 @@ impl PaperApp {
                     &p,
                     self.dark_mode,
                 );
+                let p = if self
+                    .wallpaper
+                    .is_active_on(crate::wallpaper::WallpaperRegion::Center)
+                {
+                    crate::theme::apply_wallpaper_panel_visuals(ui, &p, self.dark_mode)
+                } else {
+                    p
+                };
                 ui.horizontal(|ui| {
                     ui.vertical(|ui| {
                         let view_title = if self.show_trash {
@@ -794,7 +802,8 @@ impl PaperApp {
                                 }
                                 if ui
                                     .add_enabled(
-                                        !paper.pdf_path.trim().is_empty(),
+                                        !paper.pdf_path.trim().is_empty()
+                                            || !paper.source_path.trim().is_empty(),
                                         egui::Button::new(if is_zh {
                                             "打开所在文件夹"
                                         } else {
@@ -803,7 +812,7 @@ impl PaperApp {
                                     )
                                     .clicked()
                                 {
-                                    Self::reveal_in_explorer(&paper.pdf_path);
+                                    Self::reveal_paper_location(&paper);
                                     ui.close_menu();
                                 }
                                 if self.show_trash {

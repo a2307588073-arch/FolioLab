@@ -1,6 +1,119 @@
 use super::*;
 
 impl PaperApp {
+    /// Open OS file manager and highlight/select the paper's original imported file if it still
+    /// exists on disk; otherwise open its original folder or fall back to the local vault copy.
+    pub(super) fn reveal_paper_location(paper: &Paper) {
+        let src = paper.source_path.trim();
+        if !src.is_empty() {
+            let src_path = Path::new(src);
+            if src_path.exists() {
+                Self::reveal_in_explorer(src);
+                return;
+            }
+            if let Some(parent) = src_path.parent() {
+                if parent.exists() {
+                    let _ = open::that(parent);
+                    return;
+                }
+            }
+        }
+        Self::reveal_in_explorer(&paper.pdf_path);
+    }
+
+    /// One-time automatic cleanup for PDFs imported by older versions that prepended
+    /// `{12-hex-hash}_` and replaced Unicode characters with `_`.
+    pub(super) fn migrate_legacy_pdf_filenames(db: &Connection, data_dir: &Path) {
+        let papers_dir = data_dir.join("papers");
+        if !papers_dir.exists() {
+            return;
+        }
+        let Ok(mut stmt) = db.prepare("SELECT id, title, pdf_path FROM papers WHERE pdf_path != ''")
+        else {
+            return;
+        };
+        let rows: Vec<(i64, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+
+        for (id, title, pdf_path) in rows {
+            let old_path = PathBuf::from(&pdf_path);
+            if !old_path.exists() {
+                continue;
+            }
+            let Some(file_name) = old_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            // Detect legacy `{12 lowercase hex chars}_...` prefix
+            let bytes = file_name.as_bytes();
+            if bytes.len() <= 13
+                || bytes[12] != b'_'
+                || !bytes[..12]
+                    .iter()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            {
+                continue;
+            }
+            let stripped = file_name[13..].trim_start_matches(['_', ' ']);
+            let stem_from_file = Path::new(stripped)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .trim_matches(['_', ' ']);
+            let base_stem = if stem_from_file.len() >= 4 {
+                stem_from_file.replace('_', " ")
+            } else if !title.trim().is_empty() {
+                title.trim().to_owned()
+            } else {
+                continue;
+            };
+            let clean_stem: String = base_stem
+                .chars()
+                .map(|c| {
+                    if c.is_control()
+                        || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                    {
+                        ' '
+                    } else {
+                        c
+                    }
+                })
+                .collect::<String>()
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            if clean_stem.is_empty() {
+                continue;
+            }
+            // Keep filename reasonably bounded on Windows MAX_PATH
+            let bounded_stem: String = clean_stem.chars().take(120).collect();
+            let ext = old_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("pdf");
+            let parent = old_path.parent().unwrap_or(&papers_dir);
+            let mut target = parent.join(format!("{bounded_stem}.{ext}"));
+            if target == old_path {
+                continue;
+            }
+            let mut n = 2usize;
+            while target.exists() {
+                target = parent.join(format!("{bounded_stem} ({n}).{ext}"));
+                n += 1;
+            }
+            if fs::rename(&old_path, &target).is_ok() {
+                let _ = db.execute(
+                    "UPDATE papers SET pdf_path = ?1 WHERE id = ?2",
+                    params![target.to_string_lossy(), id],
+                );
+            }
+        }
+    }
+
     /// Open OS file manager and highlight/select the exact PDF file for quick sharing.
     pub(super) fn reveal_in_explorer(path: &str) {
         let trimmed = path.trim();
@@ -189,10 +302,16 @@ impl PaperApp {
         let doi = scanned.doi.as_deref().unwrap_or("");
         let abstract_text = scanned.abstract_text.as_deref().unwrap_or("");
 
+        let source_path_str = source
+            .canonicalize()
+            .unwrap_or_else(|_| source.to_path_buf())
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_owned();
         let tx = db.unchecked_transaction().map_err(|e| e.to_string())?;
         tx.execute(
-                "INSERT INTO papers (title, authors, year, journal, doi, abstract_text, pdf_path, file_hash, full_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO papers (title, authors, year, journal, doi, abstract_text, pdf_path, source_path, file_hash, full_text)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     title,
                     authors,
@@ -201,6 +320,7 @@ impl PaperApp {
                     doi,
                     abstract_text,
                     stored.to_string_lossy(),
+                    source_path_str,
                     hash,
                     extracted.as_deref().unwrap_or("")
                 ],

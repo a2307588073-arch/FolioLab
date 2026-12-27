@@ -23,8 +23,16 @@ impl PaperApp {
                         &p,
                         self.dark_mode,
                     );
+                    let p = if self
+                        .wallpaper
+                        .is_active_on(crate::wallpaper::WallpaperRegion::Right)
+                    {
+                        crate::theme::apply_wallpaper_panel_visuals(ui, &p, self.dark_mode)
+                    } else {
+                        p
+                    };
                     let panel_w = ui.available_width();
-                    let input_w = (panel_w - 28.0).max(180.0);
+                    let input_w = (panel_w - 18.0).max(180.0);
                     ui.set_max_width(panel_w);
                     if self.app_mode == AppMode::AskAi {
                         let (paper_key, paper_title, paper_context, pdf_path) =
@@ -171,16 +179,14 @@ impl PaperApp {
                         .size(12.0)
                         .color(p.muted),
                 );
-                ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(58.0));
+                ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(52.0));
                 ui.label(
                     egui::RichText::new(tr(self.language, "journal"))
                         .size(12.0)
                         .color(p.muted),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut paper.journal)
-                        .desired_width((input_w - 150.0).max(90.0)),
-                );
+                let rem = (ui.available_width() - 10.0).max(60.0);
+                ui.add(egui::TextEdit::singleline(&mut paper.journal).desired_width(rem));
             });
             ui.horizontal(|ui| {
                 ui.label(
@@ -188,10 +194,8 @@ impl PaperApp {
                         .size(12.0)
                         .color(p.muted),
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut paper.doi)
-                        .desired_width((input_w - 42.0).max(150.0)),
-                );
+                let rem = (ui.available_width() - 10.0).max(100.0);
+                ui.add(egui::TextEdit::singleline(&mut paper.doi).desired_width(rem));
             });
             egui::CollapsingHeader::new(
                 egui::RichText::new(if is_zh {
@@ -223,10 +227,8 @@ impl PaperApp {
                             .size(12.0)
                             .color(p.muted),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut paper.pages)
-                            .desired_width((input_w - 205.0).max(60.0)),
-                    );
+                    let rem = (ui.available_width() - 10.0).max(48.0);
+                    ui.add(egui::TextEdit::singleline(&mut paper.pages).desired_width(rem));
                 });
                 let clean_doi = paper
                     .doi
@@ -253,10 +255,11 @@ impl PaperApp {
                             .size(12.0)
                             .color(p.muted),
                     );
+                    let rem = (ui.available_width() - 72.0).max(80.0);
                     ui.add_enabled(
                         false,
                         egui::TextEdit::singleline(&mut verify_url)
-                            .desired_width((input_w - 126.0).max(100.0))
+                            .desired_width(rem)
                             .hint_text(if is_zh {
                                 "填写 DOI 或标题后自动生成"
                             } else {
@@ -451,9 +454,10 @@ impl PaperApp {
                 |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::DragValue::new(&mut self.annotation_page).range(1..=99999));
+                        let rem = (ui.available_width() - 10.0).max(80.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.annotation_quote)
-                                .desired_width((input_w - 80.0).max(120.0))
+                                .desired_width(rem)
                                 .hint_text(if is_zh { "摘录文字" } else { "Quoted text" }),
                         );
                     });
@@ -539,15 +543,22 @@ impl PaperApp {
                     open_pdf = true;
                 }
                 if has_pdf {
+                    let display_loc = if !paper.source_path.trim().is_empty()
+                        && Path::new(paper.source_path.trim()).exists()
+                    {
+                        format!("原文件：{}", paper.source_path)
+                    } else {
+                        paper.pdf_path.clone()
+                    };
                     let folder_btn = ui
                         .small_button(if is_zh { "文件位置" } else { "Folder" })
                         .on_hover_text(if paper.file_hash.is_empty() {
-                            paper.pdf_path.clone()
+                            display_loc
                         } else {
-                            format!("{}\nSHA-256 · {}", paper.pdf_path, paper.file_hash)
+                            format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
                         });
                     if folder_btn.clicked() {
-                        Self::reveal_in_explorer(&paper.pdf_path);
+                        Self::reveal_paper_location(paper);
                     }
                 }
             });

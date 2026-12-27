@@ -66,9 +66,9 @@ impl ThemePalette {
                 canvas: egui::Color32::from_rgb(250, 249, 245), // #FAF9F5 warm ivory paper
                 sidebar: egui::Color32::from_rgb(245, 240, 232), // #F5F0E8 warm oatmeal
                 surface_card: egui::Color32::from_rgb(239, 233, 222), // #EFE9DE warm cream card
-                surface_input: egui::Color32::WHITE,            // #FFFFFF
-                hairline: egui::Color32::from_rgb(230, 223, 216), // #E6DFD8 warm hairline
-                hairline_soft: egui::Color32::from_rgb(235, 230, 223), // #EBE6DF
+                surface_input: egui::Color32::from_rgb(252, 250, 246), // #FCFAF6 soft warm ivory input
+                hairline: egui::Color32::from_rgb(224, 217, 207), // #E0D9CF warm hairline
+                hairline_soft: egui::Color32::from_rgb(233, 228, 220), // #E9E4DC
                 ink: egui::Color32::from_rgb(20, 20, 19),       // #141413
                 body: egui::Color32::from_rgb(61, 61, 58),      // #3D3D3A
                 muted: egui::Color32::from_rgb(108, 106, 100),  // #6C6A64
@@ -91,6 +91,56 @@ impl ThemePalette {
             }
         }
     }
+
+    /// Return a frosted/translucent variant of this palette when a wallpaper is painted behind a panel,
+    /// so cards, inputs, and buttons softly blend with the wallpaper instead of looking like stark blocks.
+    pub fn for_wallpaper(mut self, dark: bool) -> Self {
+        let blend = |c: egui::Color32, alpha: u8| {
+            egui::Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+        };
+        if dark {
+            self.canvas = blend(self.canvas, 172);
+            self.sidebar = blend(self.sidebar, 178);
+            self.surface_card = blend(self.surface_card, 188);
+            self.surface_input = blend(self.surface_input, 178);
+            self.hairline = blend(self.hairline, 155);
+            self.hairline_soft = blend(self.hairline_soft, 115);
+            self.primary_tint = blend(self.primary_tint, 195);
+        } else {
+            self.canvas = blend(self.canvas, 175);
+            self.sidebar = blend(self.sidebar, 180);
+            self.surface_card = blend(self.surface_card, 185);
+            self.surface_input = blend(self.surface_input, 172);
+            self.hairline = blend(self.hairline, 150);
+            self.hairline_soft = blend(self.hairline_soft, 115);
+            self.primary_tint = blend(self.primary_tint, 195);
+        }
+        self
+    }
+}
+
+/// Apply translucent frosted widget visuals inside a panel when a wallpaper is active on that panel.
+pub(crate) fn apply_wallpaper_panel_visuals(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    dark: bool,
+) -> ThemePalette {
+    let wp = p.for_wallpaper(dark);
+    let v = ui.visuals_mut();
+    v.extreme_bg_color = wp.surface_input;
+    v.faint_bg_color = wp.sidebar;
+    v.code_bg_color = wp.surface_card;
+    v.widgets.noninteractive.bg_fill = wp.canvas;
+    v.widgets.noninteractive.weak_bg_fill = wp.sidebar;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, wp.hairline);
+    v.widgets.inactive.bg_fill = wp.surface_input;
+    v.widgets.inactive.weak_bg_fill = wp.surface_card;
+    v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, wp.hairline);
+    v.widgets.hovered.bg_fill = wp.surface_card;
+    v.widgets.hovered.weak_bg_fill = wp.surface_card;
+    v.widgets.open.bg_fill = wp.surface_card;
+    v.widgets.open.weak_bg_fill = wp.surface_card;
+    wp
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {

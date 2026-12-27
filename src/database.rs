@@ -14,7 +14,8 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
              title TEXT NOT NULL DEFAULT '', authors TEXT NOT NULL DEFAULT '',
              year TEXT NOT NULL DEFAULT '', journal TEXT NOT NULL DEFAULT '',
              doi TEXT NOT NULL DEFAULT '', abstract_text TEXT NOT NULL DEFAULT '',
-             pdf_path TEXT NOT NULL DEFAULT '', file_hash TEXT UNIQUE,
+             pdf_path TEXT NOT NULL DEFAULT '', source_path TEXT NOT NULL DEFAULT '',
+             file_hash TEXT UNIQUE,
              reading_status TEXT NOT NULL DEFAULT 'To read', rating INTEGER NOT NULL DEFAULT 0,
              notes TEXT NOT NULL DEFAULT '', volume TEXT NOT NULL DEFAULT '',
              issue TEXT NOT NULL DEFAULT '', pages TEXT NOT NULL DEFAULT '',
@@ -162,6 +163,7 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
         ("papers", "current_page", "INTEGER NOT NULL DEFAULT 1"),
         ("papers", "last_read_at", "TEXT"),
         ("papers", "full_text", "TEXT NOT NULL DEFAULT ''"),
+        ("papers", "source_path", "TEXT NOT NULL DEFAULT ''"),
         ("papers", "deleted_at", "TEXT"),
         (
             "pdf_annotations",

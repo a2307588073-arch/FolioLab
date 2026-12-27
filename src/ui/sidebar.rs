@@ -11,7 +11,12 @@ impl PaperApp {
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
-                        .inner_margin(egui::Margin::symmetric(10, 12)),
+                        .inner_margin(egui::Margin {
+                            left: 10,
+                            right: 10,
+                            top: 12,
+                            bottom: 0,
+                        }),
                 )
                 .show(ctx, |ui| {
                     self.wallpaper.paint_on_region(
@@ -22,17 +27,22 @@ impl PaperApp {
                         &p,
                         self.dark_mode,
                     );
-                    // Bottom pinned flat `⚙ 设置` footer (single clean separator line from TopBottomPanel)
+                    let p = if self
+                        .wallpaper
+                        .is_active_on(crate::wallpaper::WallpaperRegion::Left)
+                    {
+                        crate::theme::apply_wallpaper_panel_visuals(ui, &p, self.dark_mode)
+                    } else {
+                        p
+                    };
+                    // Bottom pinned flat `⚙ 设置` footer — no top separator line, exact 32px height aligned with center status bar
                     egui::TopBottomPanel::bottom("sidebar_footer")
+                        .show_separator_line(false)
+                        .exact_height(32.0)
                         .frame(
                             egui::Frame::NONE
-                                .fill(p.sidebar)
-                                .inner_margin(egui::Margin {
-                                    left: 0,
-                                    right: 0,
-                                    top: 6,
-                                    bottom: 2,
-                                }),
+                                .fill(egui::Color32::TRANSPARENT)
+                                .inner_margin(egui::Margin::ZERO),
                         )
                         .show_inside(ui, |ui| {
                             if sidebar_footer_item(

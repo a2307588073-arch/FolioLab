@@ -32,6 +32,7 @@ pub(crate) struct Paper {
     pub doi: String,
     pub abstract_text: String,
     pub pdf_path: String,
+    pub source_path: String,
     pub file_hash: String,
     pub tags: String,
     pub reading_status: String,

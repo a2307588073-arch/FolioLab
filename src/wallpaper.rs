@@ -75,6 +75,17 @@ impl WallpaperEngine {
         }
     }
 
+    pub fn is_active_on(&self, region: WallpaperRegion) -> bool {
+        if !self.is_active() {
+            return false;
+        }
+        match region {
+            WallpaperRegion::Left => self.apply_left,
+            WallpaperRegion::Center => self.apply_center,
+            WallpaperRegion::Right => self.apply_right,
+        }
+    }
+
     pub fn clear_image(&mut self) {
         self.image_path.clear();
         self.loaded_path.clear();

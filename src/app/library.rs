@@ -132,7 +132,7 @@ impl PaperApp {
                      SELECT DISTINCT p.id, p.title, p.authors, p.year, p.journal,
                             p.doi, p.abstract_text, p.pdf_path, p.reading_status, p.rating, p.notes,
                             p.volume, p.issue, p.pages, p.current_page, p.last_read_at,
-                            COALESCE(p.file_hash, '')
+                            COALESCE(p.file_hash, ''), COALESCE(p.source_path, '')
                      FROM papers p
                      LEFT JOIN paper_collections pc ON pc.paper_id = p.id
                      WHERE (?1 IS NULL OR pc.collection_id IN (SELECT id FROM subcols))
@@ -180,6 +180,7 @@ impl PaperApp {
                             doi: row.get(5)?,
                             abstract_text: row.get(6)?,
                             pdf_path: row.get(7)?,
+                            source_path: row.get(17)?,
                             file_hash: row.get(16)?,
                             tags: String::new(),
                             reading_status: row.get(8)?,
