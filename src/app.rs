@@ -136,6 +136,11 @@ pub(crate) struct PaperApp {
     new_subcollection_parent: Option<i64>,
     new_subcollection_name: String,
     wallpaper: crate::wallpaper::WallpaperEngine,
+    update_rx: Option<Receiver<(bool, Result<crate::updater::ReleaseInfo, String>)>>,
+    update_checking: bool,
+    available_update: Option<crate::updater::ReleaseInfo>,
+    show_update_modal: bool,
+    dismissed_update_tag: String,
     restore_confirmation: bool,
     annotations: Vec<Annotation>,
     annotation_page: i64,
@@ -247,6 +252,11 @@ impl PaperApp {
             new_subcollection_parent: None,
             new_subcollection_name: String::new(),
             wallpaper: crate::wallpaper::WallpaperEngine::default(),
+            update_rx: None,
+            update_checking: false,
+            available_update: None,
+            show_update_modal: false,
+            dismissed_update_tag: String::new(),
             restore_confirmation: false,
             annotations: Vec::new(),
             annotation_page: 1,
@@ -307,6 +317,8 @@ impl PaperApp {
             }
         }
         app.resume_groups();
+        #[cfg(not(test))]
+        app.check_for_updates(false);
         Ok(app)
     }
 
@@ -389,6 +401,9 @@ impl PaperApp {
         if let Some(v) = self.get_pref("wallpaper_right") {
             self.wallpaper.apply_right = v == "1";
         }
+        if let Some(tag) = self.get_pref("dismissed_update_tag") {
+            self.dismissed_update_tag = tag;
+        }
     }
 
     fn save_prefs(&self) {
@@ -425,6 +440,81 @@ impl PaperApp {
         self.set_pref("wallpaper_left", if self.wallpaper.apply_left { "1" } else { "0" });
         self.set_pref("wallpaper_center", if self.wallpaper.apply_center { "1" } else { "0" });
         self.set_pref("wallpaper_right", if self.wallpaper.apply_right { "1" } else { "0" });
+        self.set_pref("dismissed_update_tag", &self.dismissed_update_tag);
+    }
+
+    pub(super) fn check_for_updates(&mut self, manual: bool) {
+        if self.update_checking {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_checking = true;
+        self.update_rx = Some(rx);
+        if manual {
+            self.set_notice(
+                NoticeKind::Info,
+                if self.language == Language::Chinese {
+                    "正在检查 GitHub 最新版本…"
+                } else {
+                    "Checking GitHub for updates…"
+                },
+            );
+        }
+        std::thread::spawn(move || {
+            let res = crate::updater::fetch_latest_release();
+            let _ = tx.send((manual, res));
+        });
+    }
+
+    pub(super) fn poll_update(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok((manual, result)) => {
+                self.update_checking = false;
+                self.update_rx = None;
+                let current = env!("CARGO_PKG_VERSION");
+                match result {
+                    Ok(info) => {
+                        if crate::updater::is_newer_version(current, &info.tag_name) {
+                            let should_popup = manual || info.tag_name != self.dismissed_update_tag;
+                            self.available_update = Some(info.clone());
+                            if should_popup {
+                                self.show_update_modal = true;
+                            }
+                            if manual {
+                                self.set_notice(
+                                    NoticeKind::Success,
+                                    format!("发现新版本 {}！", info.tag_name),
+                                );
+                            }
+                        } else if manual {
+                            self.set_notice(
+                                NoticeKind::Success,
+                                if self.language == Language::Chinese {
+                                    format!("当前已是最新版本（v{current}）。")
+                                } else {
+                                    format!("You are up to date (v{current}).")
+                                },
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            self.set_notice(NoticeKind::Error, err);
+                        }
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(120));
+            }
+            Err(_) => {
+                self.update_checking = false;
+                self.update_rx = None;
+            }
+        }
     }
 
     fn set_notice(&mut self, kind: NoticeKind, message: impl Into<String>) {

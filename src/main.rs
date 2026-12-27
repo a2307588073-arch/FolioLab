@@ -17,6 +17,7 @@ mod models;
 mod pdf_tools;
 mod reader;
 mod theme;
+mod updater;
 mod wallpaper;
 mod word_bridge;
 

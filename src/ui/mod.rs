@@ -114,6 +114,7 @@ impl PaperApp {
 
         self.poll_ai(ctx);
         self.poll_lan(ctx);
+        self.poll_update(ctx);
         self.invitation_bar(ctx, &p, is_zh);
         self.poll_reader_open(ctx);
         if self.reader.is_some() && !self.reader_hidden {

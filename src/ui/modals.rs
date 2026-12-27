@@ -593,6 +593,115 @@ impl PaperApp {
         }
 
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if self.show_update_modal {
+            if let Some(info) = self.available_update.clone() {
+                let mut open = !esc;
+                egui::Window::new(if is_zh {
+                    format!("发现新版本 {}", info.tag_name)
+                } else {
+                    format!("Update Available {}", info.tag_name)
+                })
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_width(440.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(&info.title)
+                                .size(15.0)
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "v{} → v{}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    info.version
+                                ))
+                                .size(12.0)
+                                .color(p.primary_active),
+                            );
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(if is_zh { "更新内容" } else { "Release notes" })
+                            .size(12.0)
+                            .strong()
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    egui::Frame::NONE
+                        .fill(p.surface_input)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::same(10))
+                        .show(ui, |ui| {
+                            ui.set_width(420.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_notes_scroll")
+                                .max_height(210.0)
+                                .show(ui, |ui| {
+                                    let body = if info.notes.is_empty() {
+                                        if is_zh {
+                                            "作者未填写更新说明，可前往 GitHub 发布页查看详情。"
+                                        } else {
+                                            "No release notes provided."
+                                        }
+                                    } else {
+                                        info.notes.as_str()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(body).size(12.5).color(p.body),
+                                        )
+                                        .wrap(),
+                                    );
+                                });
+                        });
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        let dl_url = info.asset_url.as_deref().unwrap_or(&info.html_url);
+                        if primary_button(
+                            ui,
+                            &p,
+                            if is_zh { "下载新版" } else { "Download" },
+                        )
+                        .clicked()
+                        {
+                            let _ = open::that(dl_url);
+                        }
+                        if secondary_button(
+                            ui,
+                            &p,
+                            if is_zh { "发布页" } else { "Release Page" },
+                        )
+                        .clicked()
+                        {
+                            let _ = open::that(&info.html_url);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button(if is_zh { "忽略此版本" } else { "Skip" })
+                                .clicked()
+                            {
+                                self.dismissed_update_tag = info.tag_name.clone();
+                                self.save_prefs();
+                                self.show_update_modal = false;
+                            }
+                        });
+                    });
+                });
+                if !open {
+                    self.show_update_modal = false;
+                }
+            } else {
+                self.show_update_modal = false;
+            }
+        }
         if self.restore_confirmation {
             if esc {
                 self.restore_confirmation = false;
@@ -1645,14 +1754,48 @@ impl PaperApp {
             ui,
             p,
             w,
-            if is_zh { "软件版本" } else { "App Version" },
-            "Local Paper Vault",
+            if is_zh { "软件版本与更新" } else { "Version & Updates" },
+            &if let Some(info) = &self.available_update {
+                if is_zh {
+                    format!(
+                        "FolioLab v{}  ·  发现新版本 {}",
+                        env!("CARGO_PKG_VERSION"),
+                        info.tag_name
+                    )
+                } else {
+                    format!(
+                        "FolioLab v{}  ·  New release {}",
+                        env!("CARGO_PKG_VERSION"),
+                        info.tag_name
+                    )
+                }
+            } else {
+                format!("FolioLab v{}", env!("CARGO_PKG_VERSION"))
+            },
             |ui| {
-                ui.label(
-                    egui::RichText::new(env!("CARGO_PKG_VERSION"))
-                        .size(12.5)
-                        .color(p.muted),
-                );
+                if self.available_update.is_some()
+                    && primary_button(ui, p, if is_zh { "查看更新" } else { "View update" })
+                        .clicked()
+                {
+                    self.show_update_modal = true;
+                }
+                if secondary_button_state(
+                    ui,
+                    p,
+                    if self.update_checking {
+                        if is_zh { "检查中…" } else { "Checking…" }
+                    } else if is_zh {
+                        "检查更新"
+                    } else {
+                        "Check updates"
+                    },
+                    !self.update_checking,
+                    None,
+                )
+                .clicked()
+                {
+                    self.check_for_updates(true);
+                }
             },
         );
     }
