@@ -1,4 +1,6 @@
 /target/
+/runtime/
+/tools/
 *.exe
 *.dll
 *.pdb
@@ -7,3 +9,12 @@
 *.sqlite3-wal
 .DS_Store
 Thumbs.db
+DESIGN.md
+DESIGN.zh-CN.md
+README.zh-CN.md
+ROADMAP-V6-COLLAB-AI.md
+V5-RESEARCH.md
+V5-RESEARCH.zh-CN.md
+verify-windows.ps1
+改版建议.md
+
