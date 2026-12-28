@@ -71,7 +71,7 @@ pub(crate) fn save_group(db: &Connection, g: &GroupInfo) -> Result<()> {
 pub(crate) fn remove_group(db: &Connection, group: &str) -> Result<()> {
     for sql in [
         "DELETE FROM group_outbox WHERE group_id=?1",
-        "DELETE FROM group_chat WHERE group_id=?1",
+        "DELETE FROM chat_messages WHERE group_id=?1",
         "DELETE FROM group_papers WHERE group_id=?1",
         "DELETE FROM group_folders WHERE group_id=?1",
         "DELETE FROM pdf_annotations WHERE group_id=?1",

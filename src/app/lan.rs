@@ -241,7 +241,11 @@ impl PaperApp {
                 format!("dissolve:{gid}"),
                 format!("正在解散群组「{}」…", g.name),
                 move |_| {
-                    client::dissolve_cloud_group(&addr, &token)?;
+                    if let Err(err) = client::dissolve_cloud_group(&addr, &token) {
+                        if !err.contains("不存在") && !err.contains("已解散") && !err.contains("已被解散") {
+                            return Err(err);
+                        }
+                    }
                     Ok(Outcome::Dissolved(gid))
                 },
             );

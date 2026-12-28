@@ -108,6 +108,8 @@ pub(super) struct CloudAuthDraft {
     pub confirm_password: String,
     pub display_name: String,
     pub initialized: bool,
+    pub editing_server_addr: bool,
+    pub show_server_addr: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -263,6 +265,8 @@ pub(crate) struct PaperApp {
     cloud_username: String,
     cloud_auth_draft: CloudAuthDraft,
     group_nicknames: HashMap<String, String>,
+    avatar_texture: Option<egui::TextureHandle>,
+    avatar_loaded: bool,
     sidebar_library_open: bool,
     sidebar_groups_open: bool,
     sidebar_collections_open: bool,
@@ -403,6 +407,8 @@ impl PaperApp {
             cloud_username: String::new(),
             cloud_auth_draft: CloudAuthDraft::default(),
             group_nicknames: HashMap::new(),
+            avatar_texture: None,
+            avatar_loaded: false,
             sidebar_library_open: true,
             sidebar_groups_open: true,
             sidebar_collections_open: true,
@@ -613,6 +619,98 @@ impl PaperApp {
             }
         }
         id
+    }
+
+    pub(super) fn avatar_file_path(&self) -> PathBuf {
+        self.data_dir.join("avatar.png")
+    }
+
+    pub(super) fn ensure_avatar_texture(&mut self, ctx: &egui::Context) {
+        if self.avatar_loaded {
+            return;
+        }
+        self.avatar_loaded = true;
+        let path = self.avatar_file_path();
+        let Ok(bytes) = fs::read(&path) else {
+            self.avatar_texture = None;
+            return;
+        };
+        let Ok(img) = image::load_from_memory(&bytes) else {
+            self.avatar_texture = None;
+            return;
+        };
+        let rgba = img.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+        self.avatar_texture = Some(ctx.load_texture(
+            "foliolab_user_avatar",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        ));
+    }
+
+    pub(super) fn pick_and_save_avatar(&mut self, ctx: &egui::Context) {
+        let Some(picked) = rfd::FileDialog::new()
+            .set_title("选择头像图片")
+            .add_filter("图片", &["png", "jpg", "jpeg"])
+            .pick_file()
+        else {
+            return;
+        };
+        let bytes = match fs::read(&picked) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_notice(NoticeKind::Error, format!("读取图片失败：{e}"));
+                return;
+            }
+        };
+        let img = match image::load_from_memory(&bytes) {
+            Ok(i) => i,
+            Err(e) => {
+                self.set_notice(NoticeKind::Error, format!("无法解析图片格式：{e}"));
+                return;
+            }
+        };
+        // Center-crop to square and resize to 128x128 with smooth circular alpha mask
+        let (w, h) = (img.width(), img.height());
+        let side = w.min(h).max(1);
+        let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+        let mut rgba = cropped
+            .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let center = 63.5_f32;
+        let radius = 63.5_f32;
+        for (x, y, px) in rgba.enumerate_pixels_mut() {
+            let dx = x as f32 - center;
+            let dy = y as f32 - center;
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist >= radius {
+                px[3] = 0;
+            } else if dist > radius - 1.2 {
+                let factor = ((radius - dist) / 1.2).clamp(0.0, 1.0);
+                px[3] = ((px[3] as f32) * factor).round() as u8;
+            }
+        }
+        let dest = self.avatar_file_path();
+        if let Err(e) = rgba.save_with_format(&dest, image::ImageFormat::Png) {
+            self.set_notice(NoticeKind::Error, format!("保存头像失败：{e}"));
+            return;
+        }
+        let color_img = egui::ColorImage::from_rgba_unmultiplied([128, 128], rgba.as_raw());
+        self.avatar_texture = Some(ctx.load_texture(
+            "foliolab_user_avatar",
+            color_img,
+            egui::TextureOptions::LINEAR,
+        ));
+        self.avatar_loaded = true;
+        self.set_notice(NoticeKind::Success, "账号头像已更新。");
+    }
+
+    pub(super) fn clear_avatar(&mut self) {
+        let _ = fs::remove_file(self.avatar_file_path());
+        self.avatar_texture = None;
+        self.avatar_loaded = true;
+        self.set_notice(NoticeKind::Info, "已恢复默认字母头像。");
     }
 
     pub(super) fn check_for_updates(&mut self, manual: bool) {

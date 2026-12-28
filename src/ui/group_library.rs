@@ -493,16 +493,47 @@ impl PaperApp {
                         "host" => "群主",
                         _ => "成员",
                     });
+                    self.ensure_avatar_texture(ctx);
                     if let Some(members) = self.lan.members.get(&g.id) {
                         ui.label(format!("{} 人在线", members.len()));
                         for member in members {
-                            let (dot, _) =
-                                ui.allocate_exact_size(egui::vec2(10., 10.), egui::Sense::hover());
-                            ui.painter().circle_filled(
-                                dot.center(),
-                                4.,
-                                parse_hex_color(&member.user_color),
-                            );
+                            if member.user_id == self.identity.user_id {
+                                if let Some(tex) = &self.avatar_texture {
+                                    let (av, _) = ui.allocate_exact_size(
+                                        egui::vec2(16., 16.),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().image(
+                                        tex.id(),
+                                        av,
+                                        egui::Rect::from_min_max(
+                                            egui::pos2(0.0, 0.0),
+                                            egui::pos2(1.0, 1.0),
+                                        ),
+                                        egui::Color32::WHITE,
+                                    );
+                                } else {
+                                    let (dot, _) = ui.allocate_exact_size(
+                                        egui::vec2(10., 10.),
+                                        egui::Sense::hover(),
+                                    );
+                                    ui.painter().circle_filled(
+                                        dot.center(),
+                                        4.,
+                                        parse_hex_color(&member.user_color),
+                                    );
+                                }
+                            } else {
+                                let (dot, _) = ui.allocate_exact_size(
+                                    egui::vec2(10., 10.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(
+                                    dot.center(),
+                                    4.,
+                                    parse_hex_color(&member.user_color),
+                                );
+                            }
                             let mut text = member.user_name.clone();
                             if let Some(paper) = self
                                 .lan

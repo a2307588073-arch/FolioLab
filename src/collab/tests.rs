@@ -460,5 +460,25 @@ fn cloud_account_register_login_group_roaming_and_restart() {
 
     auth_logout(&srv2.addr, &bob_login.auth_token).unwrap();
     assert!(auth_groups(&srv2.addr, &bob_login.auth_token).is_err());
+
+    // Local SQLite group cleanup (dissolve/leave) must delete cleanly without missing-table errors
+    let local_db = rusqlite::Connection::open_in_memory().unwrap();
+    crate::database::initialize(&local_db).unwrap();
+    crate::database::shared::save_group(
+        &local_db,
+        &GroupInfo {
+            id: room.group_id.clone(),
+            name: "Local Test".into(),
+            role: "host".into(),
+            host_addr: "127.0.0.1:19876".into(),
+            pin: "123456".into(),
+            access_token: "tok".into(),
+            last_seq: 0,
+            created_at: crate::models::now(),
+        },
+    )
+    .unwrap();
+    crate::database::shared::remove_group(&local_db, &room.group_id).unwrap();
+    assert!(crate::database::groups(&local_db).unwrap().is_empty());
     drop(srv2);
 }

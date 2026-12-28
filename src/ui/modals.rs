@@ -493,6 +493,7 @@ impl PaperApp {
                     if badge_resp.clicked() {
                         self.settings_tab = SettingsTab::Profile;
                     }
+                    self.ensure_avatar_texture(ctx);
                     ui.scope_builder(
                         egui::UiBuilder::new()
                             .max_rect(badge_rect.shrink2(egui::vec2(6.0, 6.0)))
@@ -504,27 +505,36 @@ impl PaperApp {
                                 egui::vec2(28.0, 28.0),
                                 egui::Sense::hover(),
                             );
-                            let av_col = parse_hex_color(&self.identity.user_color);
-                            ui.painter().circle_filled(av.center(), 14.0, av_col);
-                            let initial_src = if !self.cloud_auth_token.is_empty()
-                                && !self.cloud_username.is_empty()
-                            {
-                                self.cloud_username.as_str()
+                            if let Some(tex) = &self.avatar_texture {
+                                ui.painter().image(
+                                    tex.id(),
+                                    av,
+                                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                                    egui::Color32::WHITE,
+                                );
                             } else {
-                                self.identity.user_name.as_str()
-                            };
-                            let initial: String = initial_src
-                                .chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_else(|| "U".to_owned());
-                            ui.painter().text(
-                                av.center(),
-                                egui::Align2::CENTER_CENTER,
-                                initial,
-                                egui::FontId::proportional(13.0),
-                                egui::Color32::WHITE,
-                            );
+                                let av_col = parse_hex_color(&self.identity.user_color);
+                                ui.painter().circle_filled(av.center(), 14.0, av_col);
+                                let initial_src = if !self.cloud_auth_token.is_empty()
+                                    && !self.cloud_username.is_empty()
+                                {
+                                    self.cloud_username.as_str()
+                                } else {
+                                    self.identity.user_name.as_str()
+                                };
+                                let initial: String = initial_src
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "U".to_owned());
+                                ui.painter().text(
+                                    av.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    initial,
+                                    egui::FontId::proportional(13.0),
+                                    egui::Color32::WHITE,
+                                );
+                            }
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
                                 let top_name = if !self.cloud_auth_token.is_empty() {
@@ -540,10 +550,11 @@ impl PaperApp {
                                 );
                                 if !self.cloud_auth_token.is_empty() {
                                     ui.label(
-                                        egui::RichText::new(format!(
-                                            "已登录 · {}",
-                                            self.cloud_server_addr
-                                        ))
+                                        egui::RichText::new(if is_zh {
+                                            "已登录 · 云端账号"
+                                        } else {
+                                            "Signed in · Cloud"
+                                        })
                                         .size(10.5)
                                         .color(p.success),
                                     );
@@ -2077,8 +2088,7 @@ impl PaperApp {
                     });
                     ui.label(
                         egui::RichText::new(format!(
-                            "云服务器：{}  ·  已同步云端群组：{} 个",
-                            self.cloud_server_addr, cloud_count
+                            "已同步云端群组：{cloud_count} 个"
                         ))
                         .size(12.0)
                         .color(p.muted),
@@ -2136,12 +2146,41 @@ impl PaperApp {
                     });
                     ui.add_space(8.0);
                     let mode_reg = self.cloud_auth_draft.mode_register;
-                    ui.label("云服务器地址（公网 IP:端口，默认 19876）");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.cloud_auth_draft.server_addr)
-                            .hint_text("例如 47.100.225.6:19876")
-                            .desired_width(f32::INFINITY),
-                    );
+                    if !self.cloud_auth_draft.server_addr.trim().is_empty()
+                        && !self.cloud_auth_draft.editing_server_addr
+                    {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("云服务器：已配置（地址已隐藏）")
+                                    .size(12.0)
+                                    .color(p.muted),
+                            );
+                            if ui.small_button("修改地址").clicked() {
+                                self.cloud_auth_draft.editing_server_addr = true;
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label("云服务器地址（IP:端口，默认 19876）");
+                            if ui
+                                .small_button(if self.cloud_auth_draft.show_server_addr {
+                                    "隐藏"
+                                } else {
+                                    "显示"
+                                })
+                                .clicked()
+                            {
+                                self.cloud_auth_draft.show_server_addr =
+                                    !self.cloud_auth_draft.show_server_addr;
+                            }
+                        });
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cloud_auth_draft.server_addr)
+                                .password(!self.cloud_auth_draft.show_server_addr)
+                                .hint_text("例如 123.45.67.89:19876")
+                                .desired_width(f32::INFINITY),
+                        );
+                    }
                     ui.add_space(6.0);
                     ui.label("账号用户名（用于登录，3–32 位字母、数字或中文，不能含空格）");
                     ui.add(
@@ -2743,43 +2782,107 @@ impl PaperApp {
     }
 
     fn identity_settings(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
+        self.ensure_avatar_texture(ui.ctx());
         section_header(
             ui,
             p,
             if zh {
-                "默认群组用户名与批注颜色"
+                "账号头像与默认群组用户名"
             } else {
-                "DEFAULT GROUP NICKNAME"
+                "AVATAR & DEFAULT GROUP NICKNAME"
             },
         );
-        ui.add_space(6.0);
+        ui.add_space(8.0);
+        // Avatar picker row (shared across account & all groups)
+        let mut pick_avatar = false;
+        let mut reset_avatar = false;
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 44.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let (av, _) = ui.allocate_exact_size(egui::vec2(42.0, 42.0), egui::Sense::hover());
+                if let Some(tex) = &self.avatar_texture {
+                    ui.painter().image(
+                        tex.id(),
+                        av,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::WHITE,
+                    );
+                } else {
+                    let av_col = parse_hex_color(&self.identity.user_color);
+                    ui.painter().circle_filled(av.center(), 21.0, av_col);
+                    let initial: String = self
+                        .identity
+                        .user_name
+                        .chars()
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_else(|| "U".to_owned());
+                    ui.painter().text(
+                        av.center(),
+                        egui::Align2::CENTER_CENTER,
+                        initial,
+                        egui::FontId::proportional(17.0),
+                        egui::Color32::WHITE,
+                    );
+                }
+                ui.add_space(6.0);
+                if secondary_button(ui, p, if zh { "更换头像…" } else { "Change avatar…" }).clicked()
+                {
+                    pick_avatar = true;
+                }
+                if self.avatar_texture.is_some()
+                    && secondary_button(ui, p, if zh { "恢复默认" } else { "Reset" }).clicked()
+                {
+                    reset_avatar = true;
+                }
+                ui.weak(if zh {
+                    "所有群组共用此头像"
+                } else {
+                    "Shared across all groups"
+                });
+            },
+        );
+        if pick_avatar {
+            self.pick_and_save_avatar(ui.ctx());
+        }
+        if reset_avatar {
+            self.clear_avatar();
+        }
+        ui.add_space(10.0);
+
         let draft = self
             .identity_draft
             .get_or_insert_with(|| self.identity.clone());
         let mut apply = false;
-        ui.horizontal(|ui| {
-            ui.label(if zh { "群组用户名" } else { "Group name" });
-            ui.add(
-                egui::TextEdit::singleline(&mut draft.user_name)
-                    .char_limit(40)
-                    .desired_width(180.),
-            );
-            ui.label(if zh { "颜色" } else { "Color" });
-            let mut color = parse_hex_color(&draft.user_color);
-            if ui.color_edit_button_srgba(&mut color).changed() {
-                draft.user_color = format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
-            }
-            apply = secondary_button_state(
-                ui,
-                p,
-                if zh { "保存" } else { "Apply" },
-                !draft.user_name.trim().is_empty()
-                    && (self.identity.user_name != draft.user_name
-                        || self.identity.user_color != draft.user_color),
-                None,
-            )
-            .clicked();
-        });
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 30.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(if zh { "群组用户名" } else { "Group name" });
+                ui.add(
+                    egui::TextEdit::singleline(&mut draft.user_name)
+                        .char_limit(40)
+                        .desired_width(180.),
+                );
+                ui.label(if zh { "颜色" } else { "Color" });
+                let mut color = parse_hex_color(&draft.user_color);
+                if ui.color_edit_button_srgba(&mut color).changed() {
+                    draft.user_color =
+                        format!("#{:02X}{:02X}{:02X}", color.r(), color.g(), color.b());
+                }
+                apply = secondary_button_state(
+                    ui,
+                    p,
+                    if zh { "保存" } else { "Apply" },
+                    !draft.user_name.trim().is_empty()
+                        && (self.identity.user_name != draft.user_name
+                            || self.identity.user_color != draft.user_color),
+                    None,
+                )
+                .clicked();
+            },
+        );
         if apply {
             let edited = draft.clone();
             match self.apply_identity(&edited.user_name, &edited.user_color) {
