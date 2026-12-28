@@ -44,7 +44,8 @@
 ## 快速开始 / Quick Start
 
 ### 直接下载运行（Windows x64 推荐）
-前往 **[Releases](https://github.com/shiscool/FolioLab/releases)** 下载单个 `FolioLab.exe`——免安装、免解压，双击即可使用。
+前往 **[Releases](https://github.com/shiscool/FolioLab/releases)** 下载 `FolioLab.exe`——免安装、免解压，双击即可使用。
+不要存放在C盘或其他管理员目录下，避免更新失败
 
 ### 从源码编译
 需要 Rust 工具链（推荐 1.80+）。如需内置 PDF 渲染支持，可将 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) 中的 `pdfium.dll` 放置于 `runtime/windows-x64/pdfium.dll` 后再执行编译：
