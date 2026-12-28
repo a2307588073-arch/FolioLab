@@ -73,6 +73,14 @@ fn library_frames_draw_in_both_themes_and_all_three_modes() {
                 |ctx| app.draw_frame(ctx),
             );
             assert!(frame.shapes.len() > 10);
+            if let Some(panel) = egui::panel::PanelState::load(&ctx, egui::Id::new("collections")) {
+                assert!(
+                    panel.rect.width() <= app.left_sidebar_width + 0.5,
+                    "left sidebar overflowed exact_width ({} > {}), which would leave an unpainted gap!",
+                    panel.rect.width(),
+                    app.left_sidebar_width
+                );
+            }
         }
         app.show_settings_modal = true;
         for tab in [
@@ -95,6 +103,14 @@ fn library_frames_draw_in_both_themes_and_all_three_modes() {
                 |ctx| app.draw_frame(ctx),
             );
             assert!(frame.shapes.len() > 10);
+            if let Some(panel) = egui::panel::PanelState::load(&ctx, egui::Id::new("collections")) {
+                assert!(
+                    panel.rect.width() <= app.left_sidebar_width + 0.5,
+                    "left sidebar overflowed exact_width ({} > {}), which would leave an unpainted gap!",
+                    panel.rect.width(),
+                    app.left_sidebar_width
+                );
+            }
         }
     }
 }

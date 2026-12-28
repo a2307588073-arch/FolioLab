@@ -267,17 +267,23 @@ pub(crate) fn scan_pdf_metadata(path: &Path, extracted_text: Option<&str>) -> Sc
         }
         let head = String::from_utf8_lossy(&head_bytes);
         let tail = String::from_utf8_lossy(&tail_bytes);
-        for chunk in [head.as_ref(), tail.as_ref()] {
+        // Document-level /Info dictionary lives near the PDF tail; embedded SVG/figure
+        // objects (e.g. "orcid_button-web", "Fig8") appear near the head, so scan tail first.
+        for chunk in [tail.as_ref(), head.as_ref()] {
             if meta.title.is_none() {
                 if let Some(t) = extract_pdf_paren_field(chunk, "/Title") {
-                    if t.len() >= 4 && !t.eq_ignore_ascii_case("untitled") {
-                        meta.title = Some(t);
+                    let cleaned = clean_metadata_title(&t);
+                    if !is_junk_pdf_title(&cleaned) {
+                        meta.title = Some(cleaned);
                     }
                 }
             }
             if meta.authors.is_none() {
                 if let Some(a) = extract_pdf_paren_field(chunk, "/Author") {
-                    meta.authors = Some(a.replace(',', ";"));
+                    let cleaned = decode_html_entities(&a).replace(',', ";");
+                    if !cleaned.trim().is_empty() {
+                        meta.authors = Some(cleaned);
+                    }
                 }
             }
             if meta.year.is_none() {
@@ -367,6 +373,125 @@ fn decode_openalex_inverted_index(inv: &serde_json::Value) -> Option<String> {
     (!text.trim().is_empty()).then_some(text)
 }
 
+pub(crate) fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let after = &rest[amp + 1..];
+        if let Some(semi) = after.find(';').filter(|&pos| pos > 0 && pos <= 12) {
+            let entity = &after[..semi];
+            let decoded_char = if let Some(hex) = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+            {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity {
+                    "amp" => Some('&'),
+                    "lt" => Some('<'),
+                    "gt" => Some('>'),
+                    "quot" => Some('"'),
+                    "apos" => Some('\''),
+                    "nbsp" => Some(' '),
+                    "times" => Some('×'),
+                    "ndash" => Some('–'),
+                    "mdash" => Some('—'),
+                    "minus" => Some('−'),
+                    "plusmn" => Some('±'),
+                    "deg" => Some('°'),
+                    "mu" => Some('μ'),
+                    "alpha" => Some('α'),
+                    "beta" => Some('β'),
+                    "gamma" => Some('γ'),
+                    "delta" => Some('δ'),
+                    "Delta" => Some('Δ'),
+                    _ => None,
+                }
+            };
+            if let Some(ch) = decoded_char {
+                out.push(ch);
+                rest = &after[semi + 1..];
+                continue;
+            }
+        }
+        out.push('&');
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+pub(crate) fn clean_metadata_title(input: &str) -> String {
+    strip_html_tags(input)
+}
+
+pub(crate) fn is_junk_pdf_title(title: &str) -> bool {
+    let trimmed = title.trim();
+    if trimmed.chars().count() < 6 {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "untitled"
+            | "untitled paper"
+            | "print"
+            | "document"
+            | "manuscript"
+            | "paper"
+            | "article"
+            | "draft"
+            | "proof"
+            | "cover"
+            | "main"
+            | "output"
+            | "export"
+    ) {
+        return true;
+    }
+    if lower.contains("orcid_button")
+        || lower.contains("orcid-button")
+        || lower.contains("button-web")
+        || lower.starts_with("microsoft word")
+        || lower.starts_with("powerpoint")
+        || lower.ends_with(".pdf")
+        || lower.ends_with(".doc")
+        || lower.ends_with(".docx")
+        || lower.ends_with(".tex")
+        || lower.ends_with(".dvi")
+        || lower.ends_with(".eps")
+        || lower.ends_with(".svg")
+        || lower.ends_with(".ai")
+        || lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+    {
+        return true;
+    }
+    // Reject figure/table/slide object labels like "Fig8", "Fig. 3", "Figure 1", "Table 2"
+    for prefix in ["fig", "figure", "table", "slide", "chart", "img"] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let r = rest.trim_start_matches(['.', ' ', '_', '-']);
+            if !r.is_empty() && r.chars().all(|c| c.is_ascii_alphanumeric()) && r.len() <= 5 {
+                return true;
+            }
+        }
+    }
+    // Reject short single-token asset identifiers without spaces (e.g. "ic_logo-web")
+    if !trimmed.contains(' ')
+        && trimmed.len() < 24
+        && (trimmed.contains('_') || trimmed.contains('-'))
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+    {
+        return true;
+    }
+    false
+}
+
 fn strip_html_tags(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_tag = false;
@@ -381,11 +506,7 @@ fn strip_html_tags(input: &str) -> String {
             _ => {}
         }
     }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
+    decode_html_entities(&out)
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -440,23 +561,40 @@ pub(crate) fn fetch_online_metadata(
     current_journal: &str,
     pdf_path: Option<&Path>,
 ) -> Result<ScannedMetadata, String> {
-    let clean_doi = doi
+    let mut clean_doi = doi
         .trim()
         .trim_start_matches("doi:")
         .trim_start_matches("https://doi.org/")
         .trim_start_matches("http://doi.org/")
         .trim()
         .to_owned();
-    let clean_title = title.trim().to_owned();
+    let clean_title = clean_metadata_title(title);
     let mut arxiv_id = extract_arxiv_id(current_journal)
         .or_else(|| extract_arxiv_id(&clean_doi))
         .or_else(|| extract_arxiv_id(&clean_title));
 
+    // If DOI / arXiv ID is missing (e.g. paper had a junk PDF title like "Print" or "Fig8"),
+    // inspect the local PDF first so online lookup can identify the exact paper.
+    if clean_doi.is_empty() && arxiv_id.is_none() {
+        if let Some(path) = pdf_path.filter(|p| p.exists()) {
+            let local_text = extract_text(path, 16_000);
+            let local_meta = scan_pdf_metadata(path, local_text.as_deref());
+            if let Some(d) = local_meta.doi {
+                clean_doi = d;
+            }
+            if arxiv_id.is_none() {
+                arxiv_id = local_text.as_deref().and_then(extract_arxiv_id);
+            }
+        }
+    }
+
     if clean_doi.is_empty()
         && arxiv_id.is_none()
-        && (clean_title.is_empty() || clean_title.eq_ignore_ascii_case("untitled paper"))
+        && (clean_title.is_empty()
+            || clean_title.eq_ignore_ascii_case("untitled paper")
+            || is_junk_pdf_title(&clean_title))
     {
-        return Err("请先填写文献标题或 DOI 后再联网搜索。".to_owned());
+        return Err("请先填写有效文献标题或 DOI 后再联网搜索。".to_owned());
     }
 
     let agent = http_agent();
@@ -498,7 +636,10 @@ pub(crate) fn fetch_online_metadata(
 
     if let Some(s2) = s2_paper {
         if let Some(t) = s2.get("title").and_then(|v| v.as_str()) {
-            meta.title = Some(t.trim().to_owned());
+            let cleaned = clean_metadata_title(t);
+            if !cleaned.is_empty() {
+                meta.title = Some(cleaned);
+            }
         }
         if let Some(y) = s2.get("year").and_then(|v| v.as_i64()) {
             meta.year = Some(y.to_string());
@@ -625,7 +766,10 @@ pub(crate) fn fetch_online_metadata(
     if let Some(oa) = oa_work {
         if meta.title.is_none() {
             if let Some(t) = oa.get("title").and_then(|v| v.as_str()) {
-                meta.title = Some(t.to_owned());
+                let cleaned = clean_metadata_title(t);
+                if !cleaned.is_empty() {
+                    meta.title = Some(cleaned);
+                }
             }
         }
         if meta.year.is_none() {
@@ -721,7 +865,10 @@ pub(crate) fn fetch_online_metadata(
     if let Some(cr) = cr_item {
         if meta.title.is_none() {
             if let Some(t) = cr.pointer("/title/0").and_then(|v| v.as_str()) {
-                meta.title = Some(t.to_owned());
+                let cleaned = clean_metadata_title(t);
+                if !cleaned.is_empty() {
+                    meta.title = Some(cleaned);
+                }
             }
         }
         if let Some(j) = cr.pointer("/container-title/0").and_then(|v| v.as_str()) {
@@ -925,5 +1072,18 @@ mod tests {
         let source = format!("摘要：{}", "单光子成像".repeat(800));
         let result = extract_abstract_from_text(&source).unwrap();
         assert!(result.len() <= 8000 && result.len() >= 7990);
+    }
+
+    #[test]
+    fn decodes_html_entities_and_filters_junk_pdf_titles() {
+        assert_eq!(
+            clean_metadata_title("A 32&#x00D7;32 Flash LiDAR &amp; <i>SPAD</i>"),
+            "A 32×32 Flash LiDAR & SPAD"
+        );
+        assert!(is_junk_pdf_title("Print"));
+        assert!(is_junk_pdf_title("Fig8"));
+        assert!(is_junk_pdf_title("orcid_button-web"));
+        assert!(is_junk_pdf_title("Microsoft Word - paper.docx"));
+        assert!(!is_junk_pdf_title("A 32×32 Flash LiDAR SPAD Sensor"));
     }
 }

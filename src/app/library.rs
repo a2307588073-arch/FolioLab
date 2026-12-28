@@ -429,6 +429,79 @@ impl PaperApp {
         Ok(())
     }
 
+    pub(super) fn set_paper_status(&mut self, paper_id: i64, status: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE papers SET reading_status=?1 WHERE id=?2",
+                params![status, paper_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(sel) = self.selected.as_mut().filter(|p| p.id == paper_id) {
+            sel.reading_status = status.to_owned();
+        }
+        self.reload()
+    }
+
+    pub(super) fn rename_paper(&mut self, paper_id: i64, raw_title: &str) -> Result<(), String> {
+        let title = raw_title.trim();
+        if title.is_empty() {
+            return Err(if self.language == Language::Chinese {
+                "标题不能为空。".to_owned()
+            } else {
+                "Title cannot be empty.".to_owned()
+            });
+        }
+        self.db
+            .execute(
+                "UPDATE papers SET title=?1 WHERE id=?2",
+                params![title, paper_id],
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(sel) = self.selected.as_mut().filter(|p| p.id == paper_id) {
+            sel.title = title.to_owned();
+        }
+        self.rename_paper_id = None;
+        self.rename_paper_title.clear();
+        self.reload()
+    }
+
+    pub(super) fn toggle_paper_collection(
+        &mut self,
+        paper_id: i64,
+        collection_id: i64,
+    ) -> Result<bool, String> {
+        let exists: bool = self
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM paper_collections WHERE paper_id=?1 AND collection_id=?2)",
+                params![paper_id, collection_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if exists {
+            self.db
+                .execute(
+                    "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                    params![paper_id, collection_id],
+                )
+                .map_err(|e| e.to_string())?;
+        } else {
+            self.db
+                .execute(
+                    "INSERT OR IGNORE INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
+                    params![paper_id, collection_id],
+                )
+                .map_err(|e| e.to_string())?;
+        }
+        self.reload()?;
+        if let Some(updated) = self.papers.iter().find(|p| p.id == paper_id).cloned() {
+            if self.selected.as_ref().is_some_and(|s| s.id == paper_id) {
+                self.selected = Some(updated);
+            }
+        }
+        Ok(!exists)
+    }
+
     pub(super) fn batch_set_status(&mut self, status: &str) -> Result<(), String> {
         for id in &self.selected_ids {
             self.db

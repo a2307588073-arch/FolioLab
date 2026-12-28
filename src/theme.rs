@@ -105,13 +105,18 @@ impl ThemePalette {
             )
         };
         if dark {
-            self.canvas = glass(self.canvas, 84);
-            self.sidebar = glass(self.sidebar, 78);
-            self.surface_card = glass(self.surface_card, 92);
-            self.surface_input = glass(self.surface_input, 76);
-            self.hairline = glass(self.hairline, 88);
-            self.hairline_soft = glass(self.hairline_soft, 36);
-            self.primary_tint = glass(self.primary_tint, 130);
+            self.canvas = glass(self.canvas, 96);
+            self.sidebar = glass(self.sidebar, 92);
+            self.surface_card = glass(self.surface_card, 108);
+            self.surface_input = glass(self.surface_input, 92);
+            self.hairline = glass(self.hairline, 100);
+            self.hairline_soft = glass(self.hairline_soft, 44);
+            self.primary_tint = glass(self.primary_tint, 142);
+            // Boost text/icon contrast so labels and badges stay crisp even over bright wallpapers
+            self.ink = egui::Color32::from_rgb(248, 246, 242);
+            self.body = egui::Color32::from_rgb(235, 232, 226);
+            self.muted = egui::Color32::from_rgb(206, 202, 194);
+            self.muted_soft = egui::Color32::from_rgb(180, 176, 168);
         } else {
             let warm_tint = egui::Color32::from_rgb(244, 239, 231);
             self.canvas = glass(warm_tint, 68);
@@ -225,10 +230,13 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(11.0, 5.0);
         style.spacing.text_edit_width = 220.0;
-        style.spacing.scroll.bar_width = 5.5;
-        style.spacing.scroll.floating = false;
-        style.spacing.scroll.bar_inner_margin = 2.0;
-        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.floating = true;
+        style.spacing.scroll.bar_width = 0.0;
+        style.spacing.scroll.floating_width = 0.0;
+        style.spacing.scroll.floating_allocated_width = 0.0;
+        style.spacing.scroll.bar_inner_margin = 0.0;
+        style.spacing.scroll.bar_outer_margin = 0.0;
+        style.spacing.scroll.handle_min_length = 0.0;
         style.interaction.resize_grab_radius_side = 5.0;
     });
     p
@@ -672,19 +680,102 @@ pub(crate) fn sidebar_footer_item(
     response
 }
 
-pub(crate) fn status_badge(ui: &mut egui::Ui, p: &ThemePalette, raw_status: &str, label: &str) {
+/// Modern rounded-square checkbox with terracotta accent fill and crisp white check / dash.
+pub(crate) fn clean_checkbox(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    checked: bool,
+    indeterminate: bool,
+) -> egui::Response {
+    let (hit_rect, response) = ui.allocate_exact_size(egui::vec2(18.0, 20.0), egui::Sense::click());
+    if ui.is_rect_visible(hit_rect) {
+        let box_rect = egui::Rect::from_center_size(hit_rect.center(), egui::vec2(15.5, 15.5));
+        let radius = egui::CornerRadius::same(4);
+        let filled = checked || indeterminate;
+        let fill = if filled {
+            if response.hovered() {
+                p.primary_hover
+            } else {
+                p.primary
+            }
+        } else if response.hovered() {
+            p.surface_card
+        } else {
+            egui::Color32::TRANSPARENT
+        };
+        let stroke = if filled {
+            egui::Stroke::NONE
+        } else {
+            egui::Stroke::new(
+                1.25_f32,
+                if response.hovered() {
+                    p.primary
+                } else {
+                    p.muted_soft
+                },
+            )
+        };
+        ui.painter()
+            .rect(box_rect, radius, fill, stroke, egui::StrokeKind::Inside);
+
+        let c = box_rect.center();
+        let mark_stroke = egui::Stroke::new(1.8_f32, egui::Color32::WHITE);
+        if checked {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(c.x - 3.6, c.y + 0.2),
+                    egui::pos2(c.x - 1.0, c.y + 2.8),
+                ],
+                mark_stroke,
+            );
+            ui.painter().line_segment(
+                [
+                    egui::pos2(c.x - 1.0, c.y + 2.8),
+                    egui::pos2(c.x + 3.8, c.y - 2.7),
+                ],
+                mark_stroke,
+            );
+        } else if indeterminate {
+            ui.painter().line_segment(
+                [egui::pos2(c.x - 3.5, c.y), egui::pos2(c.x + 3.5, c.y)],
+                mark_stroke,
+            );
+        }
+    }
+    response
+}
+
+pub(crate) fn status_badge(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    raw_status: &str,
+    label: &str,
+) -> egui::Rect {
     let (fg, bg) = match raw_status {
         "Read" => (p.success, p.success_tint),
         "Reading" => (p.accent_teal, p.accent_teal_tint),
         _ => (p.warning, p.warning_tint),
     };
-    egui::Frame::NONE
+    let resp = egui::Frame::NONE
         .fill(bg)
         .corner_radius(egui::CornerRadius::same(10))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new(label).size(11.5).color(fg).strong());
-        });
+            ui.add(
+                egui::Label::new(egui::RichText::new(label).size(11.5).color(fg).strong())
+                    .selectable(false),
+            );
+        })
+        .response;
+    if ui.rect_contains_pointer(resp.rect) {
+        ui.painter().rect_stroke(
+            resp.rect,
+            egui::CornerRadius::same(10),
+            egui::Stroke::new(1.0_f32, fg),
+            egui::StrokeKind::Inside,
+        );
+    }
+    resp.rect
 }
 
 #[derive(Default)]

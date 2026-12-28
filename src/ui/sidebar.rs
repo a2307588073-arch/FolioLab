@@ -6,6 +6,7 @@ impl PaperApp {
         if !self.sidebar_collapsed {
             let panel_resp = egui::SidePanel::left("collections")
                 .resizable(false)
+                .show_separator_line(false)
                 .exact_width(self.left_sidebar_width.clamp(172.0, 360.0))
                 .frame(
                     egui::Frame::NONE
@@ -18,6 +19,9 @@ impl PaperApp {
                         }),
                 )
                 .show(ctx, |ui| {
+                    let panel_w = ui.available_width();
+                    ui.set_max_width(panel_w);
+                    ui.style_mut().spacing.scroll.floating = true;
                     self.wallpaper.paint_on_region(
                         ctx,
                         ui.painter(),
@@ -105,8 +109,16 @@ impl PaperApp {
                         }
                     };
 
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        collapsible_header(
+                    egui::ScrollArea::vertical()
+                        .id_salt("sidebar_nav_scroll")
+                        .max_width(panel_w)
+                        .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            ui.set_max_width(panel_w);
+                            collapsible_header(
                             ui,
                             tr(self.language, "library"),
                             &mut self.sidebar_library_open,
@@ -493,7 +505,7 @@ impl PaperApp {
                                         ui.add_space(indent + 12.0);
                                         ui.add(
                                             egui::TextEdit::singleline(&mut self.new_collection_name)
-                                                .desired_width(120.0),
+                                                .desired_width((panel_w - indent - 88.0).max(50.0)),
                                         );
                                         if ui.small_button(tr(self.language, "save_short")).clicked()
                                         {
@@ -516,7 +528,7 @@ impl PaperApp {
                                             egui::TextEdit::singleline(
                                                 &mut self.new_subcollection_name,
                                             )
-                                            .desired_width((ui.available_width() - 56.0).max(60.0))
+                                            .desired_width((panel_w - indent - 84.0).max(50.0))
                                             .hint_text(if is_zh {
                                                 "子合集名称…"
                                             } else {
@@ -548,7 +560,7 @@ impl PaperApp {
                                 let te = ui
                                     .add(
                                         egui::TextEdit::singleline(&mut self.new_collection)
-                                            .desired_width((ui.available_width() - 34.0).max(80.0))
+                                            .desired_width((panel_w - 46.0).max(60.0))
                                             .hint_text("..."),
                                     )
                                     .on_hover_text(if is_zh {
@@ -654,7 +666,10 @@ impl PaperApp {
                                 }
                                 if self.rename_tag_id == Some(tag.id) {
                                     ui.horizontal(|ui| {
-                                        ui.text_edit_singleline(&mut self.rename_tag_name);
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut self.rename_tag_name)
+                                                .desired_width((panel_w - 72.0).max(50.0)),
+                                        );
                                         if ui.small_button("OK").clicked() {
                                             let name = self.rename_tag_name.clone();
                                             if let Err(error) = self.rename_tag(tag.id, &name) {

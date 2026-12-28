@@ -34,6 +34,12 @@ fn percent_encode_path(input: &str) -> String {
 }
 
 impl eframe::App for PaperApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ThemePalette::for_mode(self.dark_mode)
+            .canvas
+            .to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.draw_frame(ctx);
     }

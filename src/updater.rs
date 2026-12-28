@@ -326,20 +326,91 @@ pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEven
     }
 }
 
-/// Clean up any `.foliolab-old.exe` or `.foliolab-update.tmp.exe` leftover from a previous update.
+const CLEANUP_ENV_KEY: &str = "FOLIOLAB_CLEANUP_OLD_EXE";
+
+#[cfg(windows)]
+fn set_windows_file_hidden(path: &Path, hidden: bool) {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn SetFileAttributesW(lp_file_name: *const u16, dw_file_attributes: u32) -> i32;
+    }
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
+    const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    unsafe {
+        let _ = SetFileAttributesW(
+            wide.as_ptr(),
+            if hidden {
+                FILE_ATTRIBUTE_HIDDEN
+            } else {
+                FILE_ATTRIBUTE_NORMAL
+            },
+        );
+    }
+}
+
+fn remove_files_with_retry(mut pending: Vec<PathBuf>, max_attempts: usize, delay: Duration) {
+    pending.retain(|p| p.exists());
+    if pending.is_empty() {
+        return;
+    }
+    // Immediate first pass
+    pending.retain(|p| std::fs::remove_file(p).is_err() && p.exists());
+    if pending.is_empty() || max_attempts <= 1 {
+        return;
+    }
+    // On Windows, the previous process may still hold its PE image lock for 50–500 ms
+    // after spawning the updated executable (or Defender may briefly scan it).
+    // Retry in a lightweight background thread until the old process finishes exiting.
+    std::thread::spawn(move || {
+        for _ in 1..max_attempts {
+            std::thread::sleep(delay);
+            pending.retain(|p| std::fs::remove_file(p).is_err() && p.exists());
+            if pending.is_empty() {
+                break;
+            }
+        }
+    });
+}
+
+/// Clean up any `.foliolab-old.exe`, `foliolab-old-*.exe`, or `.foliolab-update.tmp.exe`
+/// leftover from a previous update, retrying in the background until the old process exits.
 pub(crate) fn cleanup_stale_update_files() {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let _ = std::fs::remove_file(dir.join(".foliolab-old.exe"));
-            let _ = std::fs::remove_file(dir.join(".foliolab-update.tmp.exe"));
+    let mut targets = Vec::new();
+    if let Some(env_path) = std::env::var_os(CLEANUP_ENV_KEY) {
+        let p = PathBuf::from(env_path);
+        if !p.as_os_str().is_empty() {
+            targets.push(p);
         }
     }
-    let _ = std::fs::remove_file(std::env::temp_dir().join("foliolab-update.tmp.exe"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            targets.push(dir.join(".foliolab-old.exe"));
+            targets.push(dir.join(".foliolab-update.tmp.exe"));
+        }
+    }
+    let temp_dir = std::env::temp_dir();
+    targets.push(temp_dir.join("foliolab-update.tmp.exe"));
+    if let Ok(entries) = std::fs::read_dir(&temp_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.starts_with("foliolab-old-") && s.ends_with(".exe") {
+                targets.push(entry.path());
+            }
+        }
+    }
+    remove_files_with_retry(targets, 120, Duration::from_millis(250));
 }
 
 /// Atomically replace the running executable on Windows with a clean `FolioLab.exe` in the same
-/// folder, move the old running `.exe` to `.foliolab-old.exe`, and immediately launch the new
-/// version. Zero PowerShell / CMD helper scripts required.
+/// folder, move the old running `.exe` out of the way (preferring `%TEMP%` on the same volume, or
+/// a hidden `.foliolab-old.exe` fallback on another drive), and immediately launch the new
+/// version which deletes the old binary as soon as this process exits.
 pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -349,12 +420,25 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
             .parent()
             .ok_or_else(|| "无法解析当前程序目录。".to_owned())?;
         let target_exe = dir.join("FolioLab.exe");
-        let old_backup = dir.join(".foliolab-old.exe");
-        let _ = std::fs::remove_file(&old_backup);
 
-        // Windows allows renaming a currently running executable.
-        std::fs::rename(&current_exe, &old_backup)
-            .map_err(|e| format!("无法备份旧版程序（请检查文件夹写入权限）：{e}"))?;
+        // Windows allows renaming a running executable on the same volume.
+        // Try moving the old executable straight into %TEMP% first so the app folder stays clean
+        // even for a single millisecond; fall back to a hidden `.foliolab-old.exe` on other drives.
+        let temp_backup =
+            std::env::temp_dir().join(format!("foliolab-old-{}.exe", std::process::id()));
+        let _ = std::fs::remove_file(&temp_backup);
+        let old_backup = match std::fs::rename(&current_exe, &temp_backup) {
+            Ok(()) => temp_backup,
+            Err(_) => {
+                let local_backup = dir.join(".foliolab-old.exe");
+                let _ = std::fs::remove_file(&local_backup);
+                std::fs::rename(&current_exe, &local_backup)
+                    .map_err(|e| format!("无法备份旧版程序（请检查文件夹写入权限）：{e}"))?;
+                set_windows_file_hidden(&local_backup, true);
+                local_backup
+            }
+        };
+
         if target_exe != current_exe && target_exe.exists() {
             let _ = std::fs::remove_file(&target_exe);
         }
@@ -371,12 +455,14 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
             }
         };
         if let Err(err) = moved {
-            // Roll back so the original executable is never lost.
+            // Roll back so the original executable is never lost or left hidden.
             let _ = std::fs::rename(&old_backup, &current_exe);
+            set_windows_file_hidden(&current_exe, false);
             return Err(err);
         }
 
         std::process::Command::new(&target_exe)
+            .env(CLEANUP_ENV_KEY, &old_backup)
             .spawn()
             .map_err(|e| format!("新版已就绪，但自动重启失败：{e}"))?;
         Ok(())
@@ -390,7 +476,8 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, parse_release_from_atom};
+    use super::{is_newer_version, parse_release_from_atom, remove_files_with_retry};
+    use std::time::Duration;
 
     #[test]
     fn compares_semver_tags_correctly() {
@@ -414,5 +501,16 @@ mod tests {
         assert_eq!(info.version, "0.6.2");
         assert_eq!(info.title, "FolioLab v0.6.2 (Windows x64)");
         assert!(info.notes.contains("Bug fixes"));
+    }
+
+    #[test]
+    fn removes_stale_update_file_after_short_lock_release() {
+        let path = std::env::temp_dir().join(format!(
+            "foliolab-test-stale-{}.tmp",
+            std::process::id()
+        ));
+        std::fs::write(&path, b"old-exe").expect("create temp file");
+        remove_files_with_retry(vec![path.clone()], 5, Duration::from_millis(20));
+        assert!(!path.exists());
     }
 }

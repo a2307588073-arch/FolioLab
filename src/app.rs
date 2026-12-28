@@ -3,7 +3,7 @@ use crate::i18n::{text as tr, Language};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::models::{Annotation, Collection, Paper, SortOrder, Tag};
 use crate::theme::{
-    apply_theme, citation_preview_box, danger_button, mode_tab_button, primary_button,
+    apply_theme, citation_preview_box, clean_checkbox, danger_button, primary_button,
     primary_button_state, secondary_button, secondary_button_state, section_header,
     sidebar_footer_item, sidebar_nav_item, status_badge,
 };
@@ -95,6 +95,38 @@ struct LibraryCounts {
     collections: HashMap<i64, usize>,
 }
 
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct PaperTableColumns {
+    pub show_authors: bool,
+    pub show_year: bool,
+    pub show_journal: bool,
+    pub show_status: bool,
+    pub show_rating: bool,
+    pub authors_w: f32,
+    pub year_w: f32,
+    pub journal_w: f32,
+    pub status_w: f32,
+    pub rating_w: f32,
+}
+
+impl Default for PaperTableColumns {
+    fn default() -> Self {
+        Self {
+            show_authors: true,
+            show_year: true,
+            show_journal: true,
+            show_status: true,
+            show_rating: false,
+            authors_w: 145.0,
+            year_w: 48.0,
+            journal_w: 165.0,
+            status_w: 72.0,
+            rating_w: 64.0,
+        }
+    }
+}
+
 pub(crate) struct PaperApp {
     db: Connection,
     data_dir: PathBuf,
@@ -157,6 +189,9 @@ pub(crate) struct PaperApp {
     loaded_tag_filter: Option<String>,
     rename_tag_id: Option<i64>,
     rename_tag_name: String,
+    rename_paper_id: Option<i64>,
+    rename_paper_title: String,
+    rename_paper_focus_pending: bool,
     dark_mode: bool,
     app_mode: AppMode,
     target_engine: TargetEngine,
@@ -164,6 +199,7 @@ pub(crate) struct PaperApp {
     sidebar_collapsed: bool,
     left_sidebar_width: f32,
     right_panel_width: f32,
+    table_columns: PaperTableColumns,
     sidebar_library_open: bool,
     sidebar_groups_open: bool,
     sidebar_collections_open: bool,
@@ -281,6 +317,9 @@ impl PaperApp {
             loaded_tag_filter: None,
             rename_tag_id: None,
             rename_tag_name: String::new(),
+            rename_paper_id: None,
+            rename_paper_title: String::new(),
+            rename_paper_focus_pending: false,
             dark_mode: false,
             applied_theme_mode: None,
             applied_window_title: String::new(),
@@ -290,6 +329,7 @@ impl PaperApp {
             sidebar_collapsed: false,
             left_sidebar_width: 232.0,
             right_panel_width: 345.0,
+            table_columns: PaperTableColumns::default(),
             sidebar_library_open: true,
             sidebar_groups_open: true,
             sidebar_collections_open: true,
@@ -418,6 +458,11 @@ impl PaperApp {
         if let Some(tag) = self.get_pref("dismissed_update_tag") {
             self.dismissed_update_tag = tag;
         }
+        if let Some(raw) = self.get_pref("table_columns") {
+            if let Ok(cols) = serde_json::from_str::<PaperTableColumns>(&raw) {
+                self.table_columns = cols;
+            }
+        }
     }
 
     fn save_prefs(&self) {
@@ -455,6 +500,9 @@ impl PaperApp {
         self.set_pref("wallpaper_center", if self.wallpaper.apply_center { "1" } else { "0" });
         self.set_pref("wallpaper_right", if self.wallpaper.apply_right { "1" } else { "0" });
         self.set_pref("dismissed_update_tag", &self.dismissed_update_tag);
+        if let Ok(json) = serde_json::to_string(&self.table_columns) {
+            self.set_pref("table_columns", &json);
+        }
     }
 
     pub(super) fn check_for_updates(&mut self, manual: bool) {
@@ -646,10 +694,9 @@ impl PaperApp {
     fn apply_online_metadata(&mut self, paper_id: i64, meta: pdf_tools::ScannedMetadata) {
         if let Some(paper) = self.selected.as_mut().filter(|p| p.id == paper_id) {
             if let Some(t) = meta.title {
-                if paper.title.trim().is_empty()
-                    || paper.title.eq_ignore_ascii_case("untitled paper")
-                {
-                    paper.title = t;
+                let cleaned = pdf_tools::clean_metadata_title(&t);
+                if !cleaned.is_empty() {
+                    paper.title = cleaned;
                 }
             }
             if let Some(v) = meta.authors {

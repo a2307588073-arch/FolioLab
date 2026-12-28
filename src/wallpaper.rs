@@ -204,8 +204,21 @@ impl WallpaperEngine {
                             egui::pos2(1.0 - (1.0 - uv_w) * 0.5, 1.0 - (1.0 - uv_h) * 0.5),
                         );
                         let alpha = (strength * 255.0).round().clamp(12.0, 155.0) as u8;
-                        let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+                        let tint = if dark {
+                            egui::Color32::from_rgba_unmultiplied(150, 148, 145, alpha)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+                        };
                         painter.image(tex.id(), rect, uv, tint);
+                        if dark {
+                            // Dark frosted veil ensures light text & icons stay readable even over white wallpapers.
+                            let veil_alpha = (105.0 + strength * 70.0).round().clamp(105.0, 150.0) as u8;
+                            painter.rect_filled(
+                                rect,
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_rgba_unmultiplied(18, 17, 15, veil_alpha),
+                            );
+                        }
                     }
                 }
             }

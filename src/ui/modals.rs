@@ -322,6 +322,9 @@ impl PaperApp {
 
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_rail_scroll")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.set_width(rail_w_inner);
@@ -551,6 +554,9 @@ impl PaperApp {
                             ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
                             egui::ScrollArea::vertical()
                                 .id_salt("settings_content_scroll")
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     let inner_w = (ui.available_width() - 8.0).max(320.0);
@@ -700,12 +706,11 @@ impl PaperApp {
                                     .show(ui, |ui| {
                                         ui.set_width((card_w - 68.0).max(260.0));
                                         ui.style_mut().spacing.scroll.floating = true;
-                                        ui.style_mut().spacing.scroll.bar_width = 5.0;
                                         egui::ScrollArea::vertical()
                                             .id_salt("update_notes_scroll")
                                             .max_height(240.0)
                                             .scroll_bar_visibility(
-                                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                                             )
                                             .show(ui, |ui| {
                                                 let body = if info.notes.is_empty() {
@@ -852,6 +857,80 @@ impl PaperApp {
                         }
                     });
                 });
+        }
+        if let Some(paper_id) = self.rename_paper_id {
+            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = esc || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if escape {
+                self.rename_paper_id = None;
+                self.rename_paper_title.clear();
+                self.rename_paper_focus_pending = false;
+            } else {
+                let mut open = true;
+                let mut submit = enter;
+                let mut cancel = false;
+                egui::Window::new(if is_zh { "重命名文献" } else { "Rename Paper" })
+                    .order(egui::Order::Foreground)
+                    .collapsible(false)
+                    .resizable(false)
+                    .open(&mut open)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        ui.set_min_width(420.0);
+                        ui.label(
+                            egui::RichText::new(if is_zh {
+                                "请输入新的文献标题（Enter 保存，Esc 取消）："
+                            } else {
+                                "Enter new paper title (Enter to save, Esc to cancel):"
+                            })
+                            .size(12.5)
+                            .color(p.muted),
+                        );
+                        ui.add_space(6.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.rename_paper_title)
+                                .desired_width(420.0),
+                        );
+                        if self.rename_paper_focus_pending {
+                            resp.request_focus();
+                            self.rename_paper_focus_pending = false;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            submit = true;
+                        }
+                        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            cancel = true;
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, &p, if is_zh { "保存" } else { "Save" }).clicked()
+                            {
+                                submit = true;
+                            }
+                            if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                if cancel || !open {
+                    self.rename_paper_id = None;
+                    self.rename_paper_title.clear();
+                    self.rename_paper_focus_pending = false;
+                } else if submit {
+                    let title = self.rename_paper_title.clone();
+                    match self.rename_paper(paper_id, &title) {
+                        Ok(()) => self.set_notice(
+                            NoticeKind::Success,
+                            if is_zh {
+                                "已重命名文献。"
+                            } else {
+                                "Paper renamed."
+                            },
+                        ),
+                        Err(err) => self.set_notice(NoticeKind::Error, err),
+                    }
+                }
+            }
         }
         if self.delete_confirmation {
             if esc {

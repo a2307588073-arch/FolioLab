@@ -648,9 +648,39 @@ impl PaperApp {
                         }
                     }
                     response.clone().on_hover_text(&paper.title);
-                    response.context_menu(|ui| self.paper_actions(ui, paper, owner));
+                    response.context_menu(|ui| {
+                        if self.paper_actions(ui, paper, owner) {
+                            ui.close_menu();
+                        }
+                    });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.menu_button("更多", |ui| self.paper_actions(ui, paper, owner));
+                        let more_btn = secondary_button(ui, p, "更多");
+                        let more_popup_id = ui.make_persistent_id(("group_more_popup", &paper.id));
+                        if more_btn.clicked() {
+                            ui.memory_mut(|m| m.toggle_popup(more_popup_id));
+                        }
+                        if ui.memory(|m| m.is_popup_open(more_popup_id)) {
+                            let area_resp = egui::Area::new(more_popup_id)
+                                .order(egui::Order::Foreground)
+                                .pivot(egui::Align2::RIGHT_TOP)
+                                .fixed_pos(egui::pos2(
+                                    more_btn.rect.right(),
+                                    more_btn.rect.bottom() + 4.0,
+                                ))
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                        ui.set_min_width(140.0);
+                                        if self.paper_actions(ui, paper, owner) {
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                    });
+                                });
+                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                                || (!more_btn.clicked() && area_resp.response.clicked_elsewhere())
+                            {
+                                ui.memory_mut(|m| m.close_popup());
+                            }
+                        }
                         if trash {
                             if owner && secondary_button(ui, p, "恢复").clicked() {
                                 self.group_trash(paper, false);
@@ -677,21 +707,22 @@ impl PaperApp {
         self.submit_notice(&paper.group_id, SyncPayload::PaperUpsert { paper: moved });
     }
 
-    fn paper_actions(&mut self, ui: &mut egui::Ui, paper: &GroupPaper, owner: bool) {
+    fn paper_actions(&mut self, ui: &mut egui::Ui, paper: &GroupPaper, owner: bool) -> bool {
+        let mut acted = false;
         if paper.deleted_at.is_some() {
             if owner {
                 if ui.button("恢复到原文件夹").clicked() {
                     self.group_trash(paper, false);
-                    ui.close_menu();
+                    acted = true;
                 }
                 if ui.button("彻底删除…").clicked() {
                     self.lan.dialog = Some(Dialog::Purge(Box::new(paper.clone())));
-                    ui.close_menu();
+                    acted = true;
                 }
             } else {
                 ui.weak("仅群主或上传者可以恢复和删除。");
             }
-            return;
+            return acted;
         }
         for (label, action) in [
             ("打开 PDF", Download::Read),
@@ -701,13 +732,13 @@ impl PaperApp {
         ] {
             if ui.button(label).clicked() {
                 self.download_pdf(paper.clone(), action);
-                ui.close_menu();
+                acted = true;
             }
         }
-        ui.menu_button("移动到…", |ui| {
+        ui.collapsing("移动到…", |ui| {
             if ui.button("根目录").clicked() {
                 self.move_group_paper(paper, None);
-                ui.close_menu();
+                acted = true;
             }
             for folder in self.lan.folders.clone() {
                 if ui
@@ -715,13 +746,14 @@ impl PaperApp {
                     .clicked()
                 {
                     self.move_group_paper(paper, Some(folder.id));
-                    ui.close_menu();
+                    acted = true;
                 }
             }
         });
         if owner && ui.button("移到群组回收站").clicked() {
             self.group_trash(paper, true);
-            ui.close_menu();
+            acted = true;
         }
+        acted
     }
 }

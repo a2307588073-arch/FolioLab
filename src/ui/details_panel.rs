@@ -6,6 +6,7 @@ impl PaperApp {
         if self.show_details_panel {
             let panel_resp = egui::SidePanel::right("details")
                 .resizable(false)
+                .show_separator_line(false)
                 .exact_width(self.right_panel_width.clamp(240.0, 560.0))
                 .frame(
                     egui::Frame::NONE
@@ -79,7 +80,7 @@ impl PaperApp {
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
                             .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                             )
                             .show(ui, |ui| {
                                 ui.set_max_width(panel_w);
@@ -442,12 +443,11 @@ impl PaperApp {
                 .show(ui, |ui| {
                     ui.set_width((input_w - 12.0).max(160.0));
                     ui.style_mut().spacing.scroll.floating = true;
-                    ui.style_mut().spacing.scroll.bar_width = 5.0;
                     egui::ScrollArea::vertical()
                         .id_salt("abstract_scroll")
                         .max_height(180.0)
                         .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
                         )
                         .show(ui, |ui| {
                             ui.add(

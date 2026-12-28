@@ -17,8 +17,8 @@
 - **保留排版的双语对照翻译**：支持 Google 翻译与自定义 AI 翻译，支持右侧栏划词译文以及「左右 / 上下」双语分屏对照，尽量保持原论文分栏与段落排版，且双侧均支持批注与同步滚动。
 
 ### 2. 联网一键补全元数据
-- 基于 DOI 或论文标题自动联网检索 **OpenAlex** 与 **Crossref**，一键补全作者、期刊/会议、年份、卷期页码、DOI 与摘要信息。
-- 导入 PDF 时保留原始中英文文件名，支持右键「打开所在文件夹」直接在资源管理器中定位选中原文件，便于快速分享。
+- 基于 DOI、arXiv ID 或论文标题自动联网检索 **Semantic Scholar / DBLP / OpenAlex / Crossref / arXiv**，一键补全并清洗标题、作者、期刊/会议、年份、卷期页码、DOI 与摘要信息（自动解码 HTML 实体并过滤无效 PDF 对象标题）。
+- 支持表格列宽自由拖拽、自定义显示/隐藏列、列表内一键切换阅读状态，以及右键快速重命名、加入合集、打开原文件所在文件夹与删除。
 
 ### 3. 接入自定义 AI（OpenAI 兼容 API）
 - **零绑定自由接入**：支持任意 OpenAI 兼容接口（填入自己的 Base URL、API Key 与模型即可），Windows 下支持本地加密保存 API Key。
@@ -54,7 +54,7 @@
 ## 快速开始 / Quick Start
 
 ### 直接下载运行（Windows x64 推荐）
-前往右侧 **[Releases](https://github.com/shiscool/FolioLab/releases)** 直接下载单个 `FolioLab-vX.X.X-windows-x64.exe`（已内嵌 `pdfium.dll` 与图标，免安装、免解压，双击即可使用）。
+前往右侧 **[Releases](https://github.com/shiscool/FolioLab/releases)** 直接下载单个 `FolioLab.exe`（已内嵌 `pdfium.dll` 与图标，免安装、免解压，双击即可使用，支持应用内一键自动更新）。
 
 ### 从源码编译与运行
 - 环境要求：Rust 工具链（推荐 1.80+）；若需内置 PDF 渲染，可将 `pdfium.dll`（来自 [pdfium-binaries](https://github.com/bblanchon/pdfium-binaries)）放在 `runtime/windows-x64/pdfium.dll` 后再编译。
