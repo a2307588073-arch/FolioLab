@@ -536,7 +536,7 @@ impl PaperApp {
                 } else {
                     "Select at least one paper first"
                 };
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if secondary_button_state(
                         ui,
                         &p,

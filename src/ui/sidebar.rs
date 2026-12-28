@@ -5,9 +5,10 @@ impl PaperApp {
         // Left navigation rail: completely hides (0 px!) when collapsed, just like Antigravity
         if !self.sidebar_collapsed {
             egui::SidePanel::left("collections")
-                .resizable(false)
+                .resizable(true)
                 .default_width(232.0)
-                .max_width(248.0)
+                .min_width(172.0)
+                .max_width(360.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
@@ -517,7 +518,7 @@ impl PaperApp {
                                             egui::TextEdit::singleline(
                                                 &mut self.new_subcollection_name,
                                             )
-                                            .desired_width(114.0)
+                                            .desired_width((ui.available_width() - 56.0).max(60.0))
                                             .hint_text(if is_zh {
                                                 "子合集名称…"
                                             } else {
@@ -546,15 +547,17 @@ impl PaperApp {
                             }
                             ui.add_space(6.0);
                             ui.horizontal(|ui| {
-                                let te = ui.add(
-                                    egui::TextEdit::singleline(&mut self.new_collection)
-                                        .desired_width(164.0)
-                                        .hint_text(if is_zh {
-                                            "新建合集…"
-                                        } else {
-                                            "New collection…"
-                                        }),
-                                );
+                                let te = ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut self.new_collection)
+                                            .desired_width((ui.available_width() - 34.0).max(80.0))
+                                            .hint_text("..."),
+                                    )
+                                    .on_hover_text(if is_zh {
+                                        "新建合集"
+                                    } else {
+                                        "New collection"
+                                    });
                                 let enter = te.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                 if icon_button(ui, Icon::Plus, p.ink, p.surface_card, None, 26.0)

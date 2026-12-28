@@ -372,18 +372,51 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             painter.circle_stroke(inner, r * 0.04, thin);
         }
         Icon::Quote => {
-            // Crisp academic quote marks
-            for dx in [-s * 0.16, s * 0.16] {
-                let q = Pos2::new(c.x + dx, c.y - s * 0.08);
-                painter.circle_filled(q, s * 0.11, color);
-                painter.line_segment(
-                    [
-                        Pos2::new(q.x + s * 0.06, q.y + s * 0.04),
-                        Pos2::new(q.x - s * 0.04, q.y + s * 0.28),
-                    ],
-                    stroke,
-                );
-            }
+            // Crisp academic citation brackets `[≡]` — unmistakably a citation icon, not punctuation
+            let l = c.x - s * 0.34;
+            let r = c.x + s * 0.34;
+            let t = c.y - s * 0.34;
+            let b = c.y + s * 0.34;
+            let hook = s * 0.14;
+            // Left bracket `[`
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(l + hook, t),
+                    Pos2::new(l, t),
+                    Pos2::new(l, b),
+                    Pos2::new(l + hook, b),
+                ],
+                stroke,
+            ));
+            // Right bracket `]`
+            painter.add(egui::Shape::line(
+                vec![
+                    Pos2::new(r - hook, t),
+                    Pos2::new(r, t),
+                    Pos2::new(r, b),
+                    Pos2::new(r - hook, b),
+                ],
+                stroke,
+            ));
+            // Centered reference bar `1` / citation lines inside brackets
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - s * 0.18), Pos2::new(c.x, c.y + s * 0.18)],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.08, c.y - s * 0.11),
+                    Pos2::new(c.x, c.y - s * 0.18),
+                ],
+                thin,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - s * 0.08, c.y + s * 0.18),
+                    Pos2::new(c.x + s * 0.09, c.y + s * 0.18),
+                ],
+                thin,
+            );
         }
         Icon::FileText => {
             let r = Rect::from_center_size(c, Vec2::new(s * 0.64, s * 0.78));

@@ -137,23 +137,55 @@ impl PaperApp {
                                     }
 
                                     let open_tabs = self.reader_tab_count();
-                                    if open_tabs > 0 && self.reader_hidden {
-                                        if icon_button(
-                                            ui,
-                                            Icon::BookOpen,
-                                            p.accent_teal,
-                                            p.surface_input,
-                                            Some(p.accent_teal_tint),
-                                            24.0,
-                                        )
-                                        .on_hover_text(if is_zh {
+                                    let reader_active = open_tabs > 0;
+                                    if icon_button(
+                                        ui,
+                                        Icon::BookOpen,
+                                        if reader_active { p.accent_teal } else { p.muted },
+                                        p.surface_input,
+                                        reader_active.then_some(p.accent_teal_tint),
+                                        24.0,
+                                    )
+                                    .on_hover_text(if reader_active {
+                                        if is_zh {
                                             format!("返回阅读中 ({open_tabs} 篇)")
                                         } else {
                                             format!("Return to open PDFs ({open_tabs})")
-                                        })
-                                        .clicked()
-                                        {
+                                        }
+                                    } else if is_zh {
+                                        "进入阅读模式".to_owned()
+                                    } else {
+                                        "Open Reader".to_owned()
+                                    })
+                                    .clicked()
+                                    {
+                                        if open_tabs > 0 {
                                             self.reader_hidden = false;
+                                        } else {
+                                            let target = self
+                                                .selected
+                                                .clone()
+                                                .filter(|p| !p.pdf_path.trim().is_empty())
+                                                .or_else(|| {
+                                                    self.papers
+                                                        .iter()
+                                                        .find(|p| !p.pdf_path.trim().is_empty())
+                                                        .cloned()
+                                                });
+                                            if let Some(paper) = target {
+                                                if let Err(err) = self.open_paper(&paper) {
+                                                    self.set_notice(NoticeKind::Error, err);
+                                                }
+                                            } else {
+                                                self.set_notice(
+                                                    NoticeKind::Info,
+                                                    if is_zh {
+                                                        "请先选择或导入一篇含 PDF 附件的文献。"
+                                                    } else {
+                                                        "Select or import a paper with a PDF first."
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 },
@@ -363,14 +395,31 @@ impl PaperApp {
 
     pub(super) fn status_bar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Unified bottom status / task bar (exact 32px height aligned with left sidebar Settings footer)
+        let center_wp = self
+            .wallpaper
+            .is_active_on(crate::wallpaper::WallpaperRegion::Center);
         egui::TopBottomPanel::bottom("status_bar")
+            .show_separator_line(!center_wp)
             .exact_height(32.0)
             .frame(
                 egui::Frame::NONE
-                    .fill(p.sidebar)
+                    .fill(if center_wp { p.canvas } else { p.sidebar })
                     .inner_margin(egui::Margin::symmetric(16, 0)),
             )
             .show(ctx, |ui| {
+                self.wallpaper.paint_on_region(
+                    ctx,
+                    ui.painter(),
+                    ui.max_rect().expand2(egui::vec2(16.0, 0.0)),
+                    crate::wallpaper::WallpaperRegion::Center,
+                    &p,
+                    self.dark_mode,
+                );
+                let p = if center_wp {
+                    crate::theme::apply_wallpaper_panel_visuals(ui, &p, self.dark_mode)
+                } else {
+                    p
+                };
                 ui.horizontal_centered(|ui| {
                     ui.label(
                         egui::RichText::new(format!(

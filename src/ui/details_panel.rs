@@ -6,9 +6,9 @@ impl PaperApp {
         if self.show_details_panel {
             egui::SidePanel::right("details")
                 .resizable(true)
-                .default_width(355.0)
-                .min_width(305.0)
-                .max_width(420.0)
+                .default_width(345.0)
+                .min_width(240.0)
+                .max_width(560.0)
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
@@ -79,12 +79,13 @@ impl PaperApp {
                         );
                     } else {
                         egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                             )
                             .show(ui, |ui| {
                                 ui.set_max_width(panel_w);
-                                let form_w = (ui.available_width() - 4.0).max(180.0);
+                                let form_w = (ui.available_width() - 4.0).max(120.0);
                                 match self.app_mode {
                                     AppMode::InsertCitation => {
                                         self.citation_panel(ui, p, is_zh, form_w)
@@ -539,7 +540,7 @@ impl PaperApp {
             let mut save_details = false;
             let has_pdf = !paper.pdf_path.trim().is_empty();
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if primary_button_state(
                     ui,
                     &p,
