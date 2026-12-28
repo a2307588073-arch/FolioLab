@@ -247,21 +247,33 @@ fn model_list_summary_selection_and_private_config() {
     app.summarize(app.selected.clone().unwrap());
     app.selected = app.papers.iter().find(|p| p.id == 2).cloned();
     wait(&mut app);
+    // AI summary is held in pending preview state without cluttering personal notes
     assert_eq!(app.selected.as_ref().unwrap().notes, "private text");
-    let text = &app.papers.iter().find(|p| p.id == 1).unwrap().notes;
     assert_eq!(
-        text,
-        "private text\n\n【AI 论文总结】\n研究问题、方法、结论"
+        app.ai.pending_summary,
+        Some((1, "研究问题、方法、结论".to_owned()))
     );
+    app.confirm_pending_summary().unwrap();
+    assert!(app.ai.pending_summary.is_none());
+    assert!(app.ai.summary_paper_ids.contains(&1));
+    assert_eq!(
+        app.read_paper_summary(1).as_deref(),
+        Some("研究问题、方法、结论")
+    );
+    // Test discard & undo on paper 2
     app.summarize(app.selected.clone().unwrap());
     app.selected.as_mut().unwrap().notes = "unsaved edit".into();
     wait(&mut app);
-    assert!(app
-        .selected
-        .as_ref()
-        .unwrap()
-        .notes
-        .starts_with("unsaved edit\n\n"));
+    assert_eq!(app.selected.as_ref().unwrap().notes, "unsaved edit");
+    assert_eq!(
+        app.ai.pending_summary,
+        Some((2, "研究问题、方法、结论".to_owned()))
+    );
+    app.confirm_pending_summary().unwrap();
+    assert!(app.ai.summary_paper_ids.contains(&2));
+    app.undo_last_summary().unwrap();
+    assert!(!app.ai.summary_paper_ids.contains(&2));
+    assert!(app.read_paper_summary(2).is_none());
     app.ai.explain("term".into(), false, false);
     wait(&mut app);
     assert_eq!(
@@ -274,10 +286,11 @@ fn model_list_summary_selection_and_private_config() {
     if cfg!(windows) {
         assert_eq!(reopened.ai.client.config.api_key, "local-test-value");
     }
-    assert!(reopened
-        .papers
-        .iter()
-        .all(|p| p.notes.contains("研究问题、方法、结论")));
+    assert!(reopened.ai.summary_paper_ids.contains(&1));
+    assert_eq!(
+        reopened.read_paper_summary(1).as_deref(),
+        Some("研究问题、方法、结论")
+    );
 }
 
 #[test]

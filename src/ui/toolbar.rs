@@ -497,7 +497,66 @@ impl PaperApp {
                         NoticeKind::Error => (p.error, p.error_tint, p.error),
                         NoticeKind::Info => (p.muted, egui::Color32::TRANSPARENT, p.muted_soft),
                     };
-                    if self.ai.job.is_some() {
+                    if let Some(batch) = &self.batch_enrich {
+                        let ratio = if batch.total > 0 {
+                            (batch.done as f32 / batch.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.spinner();
+                        let status_text = if is_zh {
+                            format!(
+                                "联网补全 {}/{}（已更新 {}）· {}",
+                                batch.done, batch.total, batch.updated, batch.current_title
+                            )
+                        } else {
+                            format!(
+                                "Enriching {}/{} ({} updated) · {}",
+                                batch.done, batch.total, batch.updated, batch.current_title
+                            )
+                        };
+                        let reserve = if self.available_update.is_some() { 220.0 } else { 110.0 };
+                        let label_w = (ui.available_width() - reserve).max(90.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_w, 20.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.set_max_width(label_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(status_text)
+                                            .size(12.0)
+                                            .color(p.ink),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        let (bar_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(64.0, 5.0), egui::Sense::hover());
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            egui::CornerRadius::same(3),
+                            p.hairline,
+                        );
+                        let fill_rect = egui::Rect::from_min_size(
+                            bar_rect.min,
+                            egui::vec2(bar_rect.width() * ratio, bar_rect.height()),
+                        );
+                        ui.painter().rect_filled(
+                            fill_rect,
+                            egui::CornerRadius::same(3),
+                            p.primary,
+                        );
+                        if ui
+                            .small_button(if is_zh { "停止" } else { "Stop" })
+                            .clicked()
+                        {
+                            batch
+                                .cancel
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        }
+                    } else if self.ai.job.is_some() {
                         self.ai_status(ui, &p, is_zh);
                     } else if let Some(job) = self.lan.current_job() {
                         let progress = job.progress.load(std::sync::atomic::Ordering::Relaxed);

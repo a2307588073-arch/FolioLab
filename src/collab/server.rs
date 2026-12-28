@@ -36,6 +36,66 @@ pub(super) struct HubState {
 }
 
 impl HubState {
+    pub(super) fn open(
+        group: GroupInfo,
+        owner_id: String,
+        root: PathBuf,
+    ) -> Result<Self, String> {
+        let store = HubStore::open(&root, group, owner_id)?;
+        let (tx, _) = broadcast::channel(512);
+        Ok(Self {
+            inner: Arc::new(Mutex::new(HubInner {
+                store,
+                members: HashMap::new(),
+                attempts: HashMap::new(),
+            })),
+            tx,
+        })
+    }
+
+    pub(super) fn group_pin(&self) -> String {
+        self.inner.lock().unwrap().store.group.pin.clone()
+    }
+
+    pub(super) fn is_owner_token(&self, token: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        !token.is_empty() && inner.store.group.access_token == token
+    }
+
+    pub(super) fn account_group_record(
+        &self,
+        user_id: &str,
+    ) -> Option<crate::collab::protocol::AccountGroupRecord> {
+        let inner = self.inner.lock().ok()?;
+        let store = &inner.store;
+        let is_owner = store.owner == user_id;
+        let access_token = if is_owner {
+            store.group.access_token.clone()
+        } else {
+            store.member_token(user_id)?
+        };
+        Some(crate::collab::protocol::AccountGroupRecord {
+            group_id: store.group.id.clone(),
+            group_name: store.group.name.clone(),
+            role: if is_owner {
+                "cloud_host".to_owned()
+            } else {
+                "member".to_owned()
+            },
+            pin: if is_owner {
+                store.group.pin.clone()
+            } else {
+                String::new()
+            },
+            access_token,
+            current_seq: store.next_seq,
+            route_prefix: format!("/g/{}", store.group.id),
+            created_at: store.group.created_at.clone(),
+        })
+    }
+
     pub fn files(&self, headers: &HeaderMap) -> Option<PathBuf> {
         let token = headers.get("x-group-token")?.to_str().ok()?;
         let inner = self.inner.lock().ok()?;
@@ -178,7 +238,7 @@ pub(crate) fn start_hub(
                 .route("/ws", get(handle_ws))
                 .with_state(state);
 
-            #[cfg(windows)]
+            #[cfg(all(windows, not(feature = "server-only")))]
             if let Err(err) = super::transport::local::serve(actual_port, app.clone()) {
                 let _ = ready_tx.send(Err(err));
                 beacon_handle.abort();
@@ -206,29 +266,31 @@ pub(crate) fn start_hub(
     })
 }
 
-async fn handle_join(
-    State(state): State<HubState>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
-    Json(req): Json<JoinRequest>,
-) -> impl IntoResponse {
+pub(super) async fn handle_join_with_prefix(
+    state: HubState,
+    client_ip: std::net::IpAddr,
+    req: JoinRequest,
+    route_prefix: Option<String>,
+) -> axum::response::Response {
     let mut inner = state.inner.lock().unwrap();
     let start = Instant::now();
     inner
         .attempts
         .retain(|_, (at, _)| start.duration_since(*at) < Duration::from_secs(60));
-    let attempts = inner.attempts.entry(addr.ip()).or_insert((start, 0));
+    let attempts = inner.attempts.entry(client_ip).or_insert((start, 0));
     if attempts.1 >= 10 {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     attempts.1 += 1;
     match inner.store.admit(&req) {
         Ok(token) => {
-            inner.attempts.remove(&addr.ip());
+            inner.attempts.remove(&client_ip);
             Json(JoinResponse {
                 group_id: inner.store.group.id.clone(),
                 group_name: inner.store.group.name.clone(),
                 token,
                 current_seq: inner.store.next_seq,
+                route_prefix,
             })
             .into_response()
         }
@@ -236,16 +298,24 @@ async fn handle_join(
     }
 }
 
+async fn handle_join(
+    State(state): State<HubState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    Json(req): Json<JoinRequest>,
+) -> impl IntoResponse {
+    handle_join_with_prefix(state, addr.ip(), req, None).await
+}
+
 #[derive(Deserialize)]
-struct SyncQuery {
+pub(super) struct SyncQuery {
     since: Option<i64>,
 }
 
-async fn handle_sync(
+pub(super) async fn handle_sync(
     State(state): State<HubState>,
     headers: HeaderMap,
     Query(q): Query<SyncQuery>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if state.files(&headers).is_none() {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -257,18 +327,18 @@ async fn handle_sync(
 }
 
 #[derive(Deserialize)]
-struct WsQuery {
+pub(super) struct WsQuery {
     token: String,
     user_id: String,
     user_name: String,
     user_color: String,
 }
 
-async fn handle_ws(
+pub(super) async fn handle_ws(
     State(state): State<HubState>,
     Query(q): Query<WsQuery>,
     ws: WebSocketUpgrade,
-) -> impl IntoResponse {
+) -> axum::response::Response {
     if !valid_profile(&q.user_id, &q.user_name, &q.user_color)
         || state
             .inner

@@ -80,12 +80,28 @@ impl HubStore {
             .ok()
     }
 
+    pub fn member_token(&self, user_id: &str) -> Option<String> {
+        self.db
+            .query_row(
+                "SELECT token FROM hub_members WHERE user_id=?1",
+                [user_id],
+                |r| r.get(0),
+            )
+            .ok()
+    }
+
     pub fn admit(&self, req: &JoinRequest) -> Result<String, String> {
         if req.pin.trim() != self.group.pin
-            || req.user_id == self.owner
             || !valid_profile(&req.user_id, &req.user_name, &req.user_color)
         {
             return Err("邀请码或成员身份无效".into());
+        }
+        if req.user_id == self.owner {
+            return if req.resume_token.as_ref() == Some(&self.group.access_token) {
+                Ok(self.group.access_token.clone())
+            } else {
+                Err("邀请码或成员身份无效".into())
+            };
         }
         let token: Option<String> = self
             .db

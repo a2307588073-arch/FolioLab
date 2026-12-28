@@ -51,6 +51,7 @@ impl PaperApp {
 
     pub(super) fn reload(&mut self) -> Result<(), String> {
         self.refresh_counts();
+        self.refresh_summary_index();
         self.tags = {
             let mut stmt = self
                 .db
@@ -399,6 +400,7 @@ impl PaperApp {
         self.db
             .execute("DELETE FROM papers WHERE id=?1", [paper_id])
             .map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(self.summary_path(paper_id));
         if let Some(path) = path {
             let still_used: bool = self
                 .db
@@ -678,6 +680,25 @@ impl PaperApp {
         self.db
             .execute("UPDATE tags SET color=?1 WHERE id=?2", params![color, id])
             .map_err(|e| e.to_string())?;
+        self.reload()
+    }
+
+    pub(super) fn delete_tag(&mut self, id: i64) -> Result<(), String> {
+        let removed_name = self
+            .tags
+            .iter()
+            .find(|t| t.id == id)
+            .map(|t| t.name.clone());
+        self.db
+            .execute("DELETE FROM tags WHERE id=?1", [id])
+            .map_err(|e| e.to_string())?;
+        if self.rename_tag_id == Some(id) {
+            self.rename_tag_id = None;
+            self.rename_tag_name.clear();
+        }
+        if removed_name.is_some() && self.tag_filter == removed_name {
+            self.tag_filter = None;
+        }
         self.reload()
     }
 

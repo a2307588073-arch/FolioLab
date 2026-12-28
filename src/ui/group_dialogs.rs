@@ -12,7 +12,28 @@ impl PaperApp {
             return;
         };
         let title = match &dialog {
-            Dialog::Create(_) => {
+            Dialog::GroupNickname { .. } => {
+                if zh {
+                    "修改本群用户名"
+                } else {
+                    "Group nickname"
+                }
+            }
+            Dialog::Dissolve(id) => {
+                let is_owner = self
+                    .groups
+                    .iter()
+                    .find(|g| &g.id == id)
+                    .is_some_and(|g| matches!(g.role.as_str(), "host" | "cloud_host"));
+                if is_owner {
+                    if zh { "解散群组" } else { "Dissolve group" }
+                } else if zh {
+                    "退出群组"
+                } else {
+                    "Leave group"
+                }
+            }
+            Dialog::Create { .. } => {
                 if zh {
                     "创建群组"
                 } else {
@@ -50,74 +71,367 @@ impl PaperApp {
                 ui.set_width(425.);
                 ui.add_space(6.);
                 match &mut dialog{
-                    Dialog::Create(name)=>{
-                        ui.label("群组名称");
-                        ui.add(egui::TextEdit::singleline(name).hint_text("例如 视觉计算课题组").char_limit(80).desired_width(f32::INFINITY));
-                        ui.add_space(10.);
-                        ui.label("这台电脑将托管公共论文库。软件运行时，成员可通过局域网地址和 6 位 PIN 加入。");
-                        ui.weak("仅在可信局域网使用。普通 HTTP / WebSocket 传输未加密。");
-                        ui.add_space(12.);
-                        if primary_button_state(ui,p,"创建并启动",!name.trim().is_empty(),None,None).clicked(){
-                            self.create_group(name);done=true;
-                        }
-                    }
-                    Dialog::Join{addr,pin,previous}=>{
-                        ui.horizontal(|ui|{
-                            section_header(ui,p,"局域网发现");
-                            if self.lan.jobs.contains_key("scan"){ui.spinner();}
-                            else if ui.small_button("重新发现").clicked(){self.lan.scan();}
-                        });
-                        if self.lan.discovered.is_empty(){
-                            ui.weak("若校园网限制广播，可直接输入群主提供的 IP 和端口。");
-                        }
-                        egui::ScrollArea::vertical().max_height(124.).show(ui,|ui|{
-                            for g in &self.lan.discovered {
-                                if previous.as_ref().is_some_and(|id|id!=&g.group_id){continue;}
-                                if ui.selectable_label(*addr==g.host_addr,format!("{}  ·  {}　{}",g.group_name,g.host_name,g.host_addr)).clicked(){
-                                    *addr=g.host_addr.clone();
+                    Dialog::GroupNickname { group_id, name } => {
+                        let gname = self
+                            .groups
+                            .iter()
+                            .find(|g| &g.id == group_id)
+                            .map(|g| g.name.as_str())
+                            .unwrap_or("当前群组");
+                        ui.label(
+                            egui::RichText::new(format!("群组：{gname}"))
+                                .strong()
+                                .color(p.ink),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(format!(
+                            "本群专属用户名（留空则使用默认群组用户名「{}」）",
+                            self.identity.user_name
+                        ));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text(&self.identity.user_name)
+                                .char_limit(40)
+                                .desired_width(f32::INFINITY),
+                        );
+                        let enter = resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        ui.add_space(8.0);
+                        ui.weak("仅影响你在该群组的在线列表、群聊和新建批注中显示的名称，不影响账号用户名和其他群组。");
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(ui, p, "保存").clicked() || enter {
+                                match self.set_group_nickname(group_id, name) {
+                                    Ok(()) => done = true,
+                                    Err(e) => self.set_notice(NoticeKind::Error, e),
+                                }
+                            }
+                            if secondary_button(ui, p, "恢复默认").clicked() {
+                                match self.set_group_nickname(group_id, "") {
+                                    Ok(()) => done = true,
+                                    Err(e) => self.set_notice(NoticeKind::Error, e),
                                 }
                             }
                         });
-                        ui.add_space(10.);
-                        section_header(ui,p,"手动直连");
-                        ui.add(egui::TextEdit::singleline(addr).hint_text("192.168.1.42:19876").desired_width(f32::INFINITY));
-                        ui.add(egui::TextEdit::singleline(pin).password(true).char_limit(6).hint_text("6 位 PIN").desired_width(f32::INFINITY));
-                        ui.weak("仅加入可信群组。Windows 同机双开可使用 127.0.0.1 和群组端口。");
-                        ui.add_space(10.);
-                        let busy=self.lan.jobs.contains_key("join");
-                        if primary_button_state(ui,p,if busy{"正在加入…"}else{"加入群组"},!busy && !addr.is_empty()&&pin.len()==6,None,None).clicked(){
-                            if let Err(e)=self.join_group(addr,pin,previous.as_deref()){self.set_notice(NoticeKind::Error,e);}
-                        }
-                        if self.notice_kind==NoticeKind::Error {ui.colored_label(p.error,&self.notice);}
                     }
-                    Dialog::Info(id)=>{
-                        if let Some(g)=self.groups.iter().find(|g|&g.id==id).cloned(){
-                            ui.label(egui::RichText::new(&g.name).color(p.ink).size(19.));
-                            ui.label(if g.role=="host"{"我是群主"}else{"我是成员"});
-                            ui.separator();
-                            ui.horizontal(|ui|{
-                                ui.label("IP:Port");
-                                ui.monospace(&g.host_addr);
-                                if ui.small_button("复制地址").clicked(){ctx.copy_text(g.host_addr.clone());}
+                    Dialog::Dissolve(id) => {
+                        if let Some(g) = self.groups.iter().find(|g| &g.id == id).cloned() {
+                            let is_owner = matches!(g.role.as_str(), "host" | "cloud_host");
+                            ui.label(
+                                egui::RichText::new(format!("群组：{}", g.name))
+                                    .strong()
+                                    .size(15.0)
+                                    .color(p.ink),
+                            );
+                            ui.add_space(6.0);
+                            if g.role == "cloud_host" {
+                                ui.label("解散后将从云端服务器永久删除该群组房间、共享 PDF、批注与聊天记录，所有成员都将无法再同步此群组，且不可恢复。");
+                            } else if g.role == "host" {
+                                ui.label("解散后将停止本机托管并删除本机群组托管数据，成员将无法再连接到此群组。");
+                            } else {
+                                ui.label("退出后将从你的左侧栏移除该群组及本地群组缓存（不会删除服务器上的群组，也不会影响已收藏到个人文库的文献）。");
+                            }
+                            ui.add_space(12.0);
+                            let busy = self.lan.jobs.contains_key(&format!("dissolve:{}", g.id));
+                            ui.horizontal(|ui| {
+                                let label = if busy {
+                                    "处理中…"
+                                } else if is_owner {
+                                    "确认解散群组"
+                                } else {
+                                    "确认退出群组"
+                                };
+                                if !busy && danger_button(ui, p, label).clicked() {
+                                    self.dissolve_group(&g.id);
+                                    done = true;
+                                }
+                                if secondary_button(ui, p, "取消").clicked() {
+                                    done = true;
+                                }
                             });
-                            if g.role=="host"{
-                                ui.horizontal(|ui|{
-                                    ui.label("邀请 PIN");
-                                    ui.label(egui::RichText::new(&g.pin).size(23.).color(p.primary).monospace());
-                                    if ui.small_button("复制 PIN").clicked(){ctx.copy_text(g.pin.clone());}
-                                });
-                                if let Ok(addr)=g.host_addr.parse::<std::net::SocketAddr>(){
-                                    ui.weak(format!("本机双开可使用 127.0.0.1:{}",addr.port()));
-                                }
-                                ui.label("只把 PIN 发给可信成员。退出软件后本机停止托管，下次启动将恢复。");
-                                if !self.lan.connections.contains_key(id) && secondary_button(ui,p,"重启托管").clicked(){
-                                    self.start_group(g.clone(),false);
-                                }
-                            }else if secondary_button(ui,p,"更换地址并重新连接").clicked(){
-                                self.lan.join_dialog(Some(&g));done=true;
+                        } else {
+                            done = true;
+                        }
+                    }
+                    Dialog::Create {
+                        name,
+                        use_cloud,
+                        server_addr,
+                        server_key,
+                    } => {
+                        ui.horizontal(|ui| {
+                            if ui.radio(*use_cloud, "云服务器（公网推荐，免域名）").clicked() {
+                                *use_cloud = true;
                             }
-                            ui.weak(format!("已同步至事件 #{}",g.last_seq));
-                            if let Some(reason)=self.lan.status.get(id){ui.colored_label(p.warning,reason);}
+                            if ui.radio(!*use_cloud, "本机局域网托管").clicked() {
+                                *use_cloud = false;
+                            }
+                        });
+                        ui.add_space(8.);
+                        ui.label("群组名称");
+                        ui.add(
+                            egui::TextEdit::singleline(name)
+                                .hint_text("例如 视觉计算课题组")
+                                .char_limit(80)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if *use_cloud {
+                            ui.add_space(8.);
+                            ui.label("云服务器地址（公网 IP:端口，默认端口 19876）");
+                            ui.horizontal(|ui| {
+                                let test_busy = self.lan.jobs.contains_key("health");
+                                ui.add(
+                                    egui::TextEdit::singleline(server_addr)
+                                        .hint_text("例如 123.45.67.89:19876")
+                                        .desired_width(310.0),
+                                );
+                                if secondary_button_state(
+                                    ui,
+                                    p,
+                                    if test_busy { "测试中…" } else { "测试连接" },
+                                    !test_busy && !server_addr.trim().is_empty(),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    self.test_cloud_server(server_addr);
+                                }
+                            });
+                            if let Some(res) = &self.lan.health_feedback {
+                                match res {
+                                    Ok(ok) => ui.colored_label(p.success, ok),
+                                    Err(err) => ui.colored_label(p.error, err),
+                                };
+                            }
+                            ui.add_space(6.);
+                            ui.label("服务器创建口令（可选，若服务器未设置则留空）");
+                            ui.add(
+                                egui::TextEdit::singleline(server_key)
+                                    .password(true)
+                                    .hint_text("选填")
+                                    .desired_width(f32::INFINITY),
+                            );
+                            ui.add_space(6.);
+                            ui.weak("跨校园网、全天候在线：数据持久保存在你的云服务器上，创建后会生成 6 位 PIN 发给同学加入。");
+                            ui.add_space(10.);
+                            let busy = self.lan.jobs.contains_key("cloud_create");
+                            if primary_button_state(
+                                ui,
+                                p,
+                                if busy { "正在创建…" } else { "在云端创建群组" },
+                                !busy && !name.trim().is_empty() && !server_addr.trim().is_empty(),
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                if let Err(err) =
+                                    self.create_cloud_group(server_addr, name, server_key)
+                                {
+                                    self.set_notice(NoticeKind::Error, err);
+                                }
+                            }
+                            if self.notice_kind == NoticeKind::Error {
+                                ui.colored_label(p.error, &self.notice);
+                            }
+                        } else {
+                            ui.add_space(10.);
+                            ui.label("这台电脑将托管公共论文库。软件运行时，同局域网成员可通过本机 IP 和 6 位 PIN 加入。");
+                            ui.weak("提示：校园网常开启客户端隔离，跨网段推荐使用「云服务器」模式。");
+                            ui.add_space(12.);
+                            if primary_button_state(
+                                ui,
+                                p,
+                                "创建并启动",
+                                !name.trim().is_empty(),
+                                None,
+                                None,
+                            )
+                            .clicked()
+                            {
+                                self.create_group(name);
+                                done = true;
+                            }
+                        }
+                    }
+                    Dialog::Join {
+                        addr,
+                        pin,
+                        previous,
+                    } => {
+                        section_header(ui, p, "通过服务器地址与 PIN 加入（云端 / 局域网通用）");
+                        ui.add_space(4.);
+                        ui.label("服务器地址（公网 IP:19876、域名或局域网 IP）");
+                        ui.add(
+                            egui::TextEdit::singleline(addr)
+                                .hint_text("例如 123.45.67.89:19876")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(4.);
+                        ui.label("6 位邀请码（PIN）");
+                        ui.add(
+                            egui::TextEdit::singleline(pin)
+                                .password(true)
+                                .char_limit(6)
+                                .hint_text("输入 6 位数字 PIN")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.weak("提示：若不写端口号将自动使用默认端口 19876。");
+                        ui.add_space(10.);
+                        let busy = self.lan.jobs.contains_key("join");
+                        if primary_button_state(
+                            ui,
+                            p,
+                            if busy { "正在加入…" } else { "加入群组" },
+                            !busy && !addr.trim().is_empty() && pin.len() == 6,
+                            None,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            if let Err(e) = self.join_group(addr, pin, previous.as_deref()) {
+                                self.set_notice(NoticeKind::Error, e);
+                            }
+                        }
+                        if self.notice_kind == NoticeKind::Error {
+                            ui.colored_label(p.error, &self.notice);
+                        }
+                        ui.add_space(10.);
+                        ui.collapsing("局域网自动发现（同路由器直连）", |ui| {
+                            ui.horizontal(|ui| {
+                                if self.lan.jobs.contains_key("scan") {
+                                    ui.spinner();
+                                    ui.weak("正在扫描局域网…");
+                                } else if ui.small_button("扫描局域网群组").clicked() {
+                                    self.lan.scan();
+                                }
+                            });
+                            if self.lan.discovered.is_empty() {
+                                ui.weak("校园网通常禁用广播发现，直接填写上方服务器地址与 PIN 即可。");
+                            } else {
+                                egui::ScrollArea::vertical().max_height(100.).show(ui, |ui| {
+                                    for g in &self.lan.discovered {
+                                        if previous.as_ref().is_some_and(|id| id != &g.group_id) {
+                                            continue;
+                                        }
+                                        if ui
+                                            .selectable_label(
+                                                *addr == g.host_addr,
+                                                format!(
+                                                    "{}  ·  {}  {}",
+                                                    g.group_name, g.host_name, g.host_addr
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            *addr = g.host_addr.clone();
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    }
+                    Dialog::Info(id) => {
+                        if let Some(g) = self.groups.iter().find(|g| &g.id == id).cloned() {
+                            let is_owner = matches!(g.role.as_str(), "host" | "cloud_host");
+                            let is_cloud = g.role == "cloud_host" || g.host_addr.contains("/g/");
+                            let share_addr =
+                                crate::collab::client::display_server_addr(&g.host_addr);
+                            ui.label(egui::RichText::new(&g.name).color(p.ink).size(19.));
+                            ui.label(match g.role.as_str() {
+                                "cloud_host" => "云端群主（全天候在线）",
+                                "host" => "本机局域网群主",
+                                _ if is_cloud => "云端群组成员",
+                                _ => "局域网群组成员",
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(if is_cloud { "服务器" } else { "IP:Port" });
+                                ui.monospace(&share_addr);
+                                if ui.small_button("复制地址").clicked() {
+                                    ctx.copy_text(share_addr.clone());
+                                    self.set_notice(NoticeKind::Success, "已复制服务器地址。");
+                                }
+                            });
+                            if is_owner && !g.pin.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.label("邀请 PIN");
+                                    ui.label(
+                                        egui::RichText::new(&g.pin)
+                                            .size(23.)
+                                            .color(p.primary)
+                                            .monospace(),
+                                    );
+                                    if ui.small_button("复制 PIN").clicked() {
+                                        ctx.copy_text(g.pin.clone());
+                                        self.set_notice(NoticeKind::Success, "已复制邀请码。");
+                                    }
+                                });
+                                ui.add_space(4.);
+                                if primary_button(ui, p, "一键复制邀请信息（发给同学）")
+                                    .clicked()
+                                {
+                                    let invite = format!(
+                                        "FolioLab 共读群组「{}」\n服务器地址：{}\n邀请码（PIN）：{}",
+                                        g.name, share_addr, g.pin
+                                    );
+                                    ctx.copy_text(invite);
+                                    self.set_notice(
+                                        NoticeKind::Success,
+                                        "已复制邀请信息，可直接粘贴发送给同学。",
+                                    );
+                                }
+                            }
+                            if g.role == "host" {
+                                if let Ok(addr) = g.host_addr.parse::<std::net::SocketAddr>() {
+                                    ui.weak(format!("本机双开可使用 127.0.0.1:{}", addr.port()));
+                                }
+                                ui.label("退出软件后本机停止托管，下次启动将自动恢复。");
+                                if !self.lan.connections.contains_key(id)
+                                    && secondary_button(ui, p, "重启托管").clicked()
+                                {
+                                    self.start_group(g.clone(), false);
+                                }
+                            } else {
+                                ui.add_space(4.);
+                                if secondary_button(ui, p, "更换服务器地址并重连").clicked() {
+                                    self.lan.join_dialog(Some(&g), &self.cloud_server_addr);
+                                    done = true;
+                                }
+                            }
+                            ui.weak(format!("已同步至事件 #{}", g.last_seq));
+                            ui.add_space(6.);
+                            let cur_nick = self.identity_for_group(&g.id).user_name;
+                            ui.horizontal(|ui| {
+                                ui.label(format!("本群用户名：{cur_nick}"));
+                                if ui.small_button("修改…").clicked() {
+                                    let existing = self
+                                        .group_nicknames
+                                        .get(&g.id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    self.lan.dialog = Some(Dialog::GroupNickname {
+                                        group_id: g.id.clone(),
+                                        name: existing,
+                                    });
+                                    done = true;
+                                }
+                            });
+                            ui.add_space(6.);
+                            ui.separator();
+                            ui.add_space(4.);
+                            let dissolve_label = if is_owner {
+                                "解散群组…"
+                            } else {
+                                "退出群组…"
+                            };
+                            if danger_button(ui, p, dissolve_label).clicked() {
+                                self.lan.dialog = Some(Dialog::Dissolve(g.id.clone()));
+                                done = true;
+                            }
+                            if let Some(reason) = self.lan.status.get(id) {
+                                ui.colored_label(p.warning, reason);
+                            }
                         }
                     }
                     Dialog::Folder{group,id,parent,name}=>{

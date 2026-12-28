@@ -548,13 +548,90 @@ fn set_abstract_preferring_longer(meta: &mut ScannedMetadata, candidate: Option<
     }
 }
 
+pub(crate) fn normalize_search_query_title(input: &str) -> String {
+    let mut s = clean_metadata_title(input);
+    // Strip leading user-added bracket tags such as "[卷积]", "(数据集)", "（韩国134db）"
+    loop {
+        let trimmed = s.trim_start();
+        let next = if let Some(rest) = trimmed.strip_prefix('[') {
+            rest.split_once(']').map(|(_, tail)| tail)
+        } else if let Some(rest) = trimmed.strip_prefix('(') {
+            rest.split_once(')').map(|(_, tail)| tail)
+        } else if let Some(rest) = trimmed.strip_prefix('（') {
+            rest.split_once('）').map(|(_, tail)| tail)
+        } else if let Some(rest) = trimmed.strip_prefix('【') {
+            rest.split_once('】').map(|(_, tail)| tail)
+        } else {
+            None
+        };
+        match next {
+            Some(tail) if !tail.trim().is_empty() => s = tail.trim().to_owned(),
+            _ => break,
+        }
+    }
+    // Strip leading conference session numbering like "7.7_" or "7.8 "
+    let bytes = s.as_bytes();
+    if bytes.len() > 6 && bytes[0].is_ascii_digit() {
+        if let Some(pos) = s.find(['_', ' ']) {
+            let prefix = &s[..pos];
+            if prefix.len() <= 5
+                && prefix.contains('.')
+                && prefix.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                s = s[pos + 1..].trim().to_owned();
+            }
+        }
+    }
+    s.replace('_', " ")
+        .replace('：', ": ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn title_tokens(input: &str) -> Vec<String> {
+    input
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| {
+            tok.len() >= 3
+                && !matches!(
+                    *tok,
+                    "the" | "and" | "for" | "with" | "from" | "using" | "based" | "via"
+                )
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+fn titles_reasonably_match(query: &str, candidate: &str) -> bool {
+    let q_norm = normalize_search_query_title(query).to_ascii_lowercase();
+    let c_norm = clean_metadata_title(candidate).to_ascii_lowercase();
+    if q_norm.is_empty() || c_norm.is_empty() {
+        return false;
+    }
+    if q_norm == c_norm
+        || (q_norm.len() >= 14 && (c_norm.contains(&q_norm) || q_norm.contains(&c_norm)))
+    {
+        return true;
+    }
+    let q_tokens = title_tokens(&q_norm);
+    let c_tokens = title_tokens(&c_norm);
+    if q_tokens.is_empty() || c_tokens.is_empty() {
+        return false;
+    }
+    let hits = q_tokens.iter().filter(|t| c_tokens.contains(t)).count();
+    let denom = q_tokens.len().min(c_tokens.len());
+    hits >= 2 && (hits * 100 / denom) >= 45
+}
+
 /// 5-source scholarly metadata & full abstract lookup:
 /// 1. Semantic Scholar (published venue + full abstract, supports ARXIV:{id}, DOI, title)
 /// 2. DBLP (authoritative CS/EE conference & journal venue, skips CoRR/arXiv)
 /// 3. OpenAlex (scans ALL locations to prefer peer-reviewed venue over arXiv + full abstract)
 /// 4. Crossref (volume/issue/pages/DOI/container-title/JATS abstract)
 /// 5. Official arXiv Atom API (full `<summary>` abstract + `<arxiv:journal_ref>`)
-/// 6. Local PDF text fallback if offline/paywalled.
+/// 6. Local PDF text fallback if online match succeeded without an abstract.
 pub(crate) fn fetch_online_metadata(
     title: &str,
     doi: &str,
@@ -568,7 +645,7 @@ pub(crate) fn fetch_online_metadata(
         .trim_start_matches("http://doi.org/")
         .trim()
         .to_owned();
-    let clean_title = clean_metadata_title(title);
+    let clean_title = normalize_search_query_title(title);
     let mut arxiv_id = extract_arxiv_id(current_journal)
         .or_else(|| extract_arxiv_id(&clean_doi))
         .or_else(|| extract_arxiv_id(&clean_title));
@@ -599,6 +676,8 @@ pub(crate) fn fetch_online_metadata(
 
     let agent = http_agent();
     let mut meta = ScannedMetadata::default();
+    let mut found_online = false;
+    let has_exact_id = !clean_doi.is_empty() || arxiv_id.is_some();
     if !clean_doi.is_empty() {
         meta.doi = Some(clean_doi.clone());
     }
@@ -632,9 +711,15 @@ pub(crate) fn fetch_online_metadata(
             .ok()
             .and_then(|r| r.into_json::<serde_json::Value>().ok())
             .and_then(|v| v.pointer("/data/0").cloned())
+            .filter(|v| {
+                v.get("title")
+                    .and_then(|t| t.as_str())
+                    .is_some_and(|t| titles_reasonably_match(&clean_title, t))
+            })
     };
 
     if let Some(s2) = s2_paper {
+        found_online = true;
         if let Some(t) = s2.get("title").and_then(|v| v.as_str()) {
             let cleaned = clean_metadata_title(t);
             if !cleaned.is_empty() {
@@ -707,11 +792,22 @@ pub(crate) fn fetch_online_metadata(
                         let Some(info) = hit.get("info") else {
                             continue;
                         };
+                        let hit_title = info
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if !has_exact_id && !titles_reasonably_match(&search_title, hit_title) {
+                            continue;
+                        }
                         let venue = info
                             .get("venue")
                             .and_then(|v| v.as_str())
                             .unwrap_or_default();
                         if !is_preprint_venue(venue) {
+                            found_online = true;
+                            if meta.title.is_none() && !hit_title.trim().is_empty() {
+                                meta.title = Some(clean_metadata_title(hit_title).trim_end_matches('.').to_owned());
+                            }
                             set_venue_preferring_published(&mut meta, Some(venue.to_owned()));
                             if let Some(y) = info.get("year").and_then(|v| v.as_str()) {
                                 meta.year = Some(y.to_owned());
@@ -752,18 +848,26 @@ pub(crate) fn fetch_online_metadata(
     } else if !search_title.is_empty() {
         agent
             .get(&format!(
-                "https://api.openalex.org/works?search={}&per-page=1",
+                "https://api.openalex.org/works?search={}&per-page=3",
                 url_encode_query(&search_title)
             ))
             .call()
             .ok()
             .and_then(|r| r.into_json::<serde_json::Value>().ok())
-            .and_then(|v| v.pointer("/results/0").cloned())
+            .and_then(|v| v.get("results").and_then(|r| r.as_array()).cloned())
+            .and_then(|arr| {
+                arr.into_iter().find(|item| {
+                    item.get("title")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| titles_reasonably_match(&search_title, t))
+                })
+            })
     } else {
         None
     };
 
     if let Some(oa) = oa_work {
+        found_online = true;
         if meta.title.is_none() {
             if let Some(t) = oa.get("title").and_then(|v| v.as_str()) {
                 let cleaned = clean_metadata_title(t);
@@ -851,18 +955,26 @@ pub(crate) fn fetch_online_metadata(
     } else if !search_title.is_empty() {
         agent
             .get(&format!(
-                "https://api.crossref.org/works?query.title={}&rows=1",
+                "https://api.crossref.org/works?query.title={}&rows=3",
                 url_encode_query(&search_title)
             ))
             .call()
             .ok()
             .and_then(|r| r.into_json::<serde_json::Value>().ok())
-            .and_then(|v| v.pointer("/message/items/0").cloned())
+            .and_then(|v| v.pointer("/message/items").and_then(|r| r.as_array()).cloned())
+            .and_then(|arr| {
+                arr.into_iter().find(|item| {
+                    item.pointer("/title/0")
+                        .and_then(|t| t.as_str())
+                        .is_some_and(|t| titles_reasonably_match(&search_title, t))
+                })
+            })
     } else {
         None
     };
 
     if let Some(cr) = cr_item {
+        found_online = true;
         if meta.title.is_none() {
             if let Some(t) = cr.pointer("/title/0").and_then(|v| v.as_str()) {
                 let cleaned = clean_metadata_title(t);
@@ -933,6 +1045,7 @@ pub(crate) fn fetch_online_metadata(
             {
                 if let Ok(xml) = resp.into_string() {
                     if let Some(entry_start) = xml.find("<entry>") {
+                        found_online = true;
                         let entry = &xml[entry_start..];
                         if let Some(jref) =
                             extract_xml_between(entry, "<arxiv:journal_ref", "</arxiv:journal_ref>")
@@ -954,8 +1067,8 @@ pub(crate) fn fetch_online_metadata(
         }
     }
 
-    // 6. Local PDF abstract fallback (if online sources didn't return an abstract)
-    if meta.abstract_text.is_none() {
+    // 6. Local PDF abstract fallback (only if online lookup matched, so we never falsely report an online hit!)
+    if found_online && meta.abstract_text.is_none() {
         if let Some(path) = pdf_path.filter(|p| p.exists()) {
             if let Some(text) = extract_text(path, 20_000) {
                 set_abstract_preferring_longer(&mut meta, extract_abstract_from_text(&text));
@@ -963,12 +1076,14 @@ pub(crate) fn fetch_online_metadata(
         }
     }
 
-    if meta.authors.is_none()
-        && meta.journal.is_none()
-        && meta.year.is_none()
-        && meta.abstract_text.is_none()
+    if !found_online
+        || (meta.title.is_none()
+            && meta.authors.is_none()
+            && meta.journal.is_none()
+            && meta.year.is_none()
+            && meta.abstract_text.is_none())
     {
-        return Err("未在网上检索到该文献的元数据，请检查标题或补充 DOI 后重试。".to_owned());
+        return Err("未在网上检索到该文献的匹配元数据，请检查标题或补充 DOI 后重试。".to_owned());
     }
 
     Ok(meta)
@@ -1085,5 +1200,21 @@ mod tests {
         assert!(is_junk_pdf_title("orcid_button-web"));
         assert!(is_junk_pdf_title("Microsoft Word - paper.docx"));
         assert!(!is_junk_pdf_title("A 32×32 Flash LiDAR SPAD Sensor"));
+        assert_eq!(
+            normalize_search_query_title("(数据集)LED：A Large-scale Real-world Paired Dataset"),
+            "LED: A Large-scale Real-world Paired Dataset"
+        );
+        assert_eq!(
+            normalize_search_query_title("(韩国134db)7.7_A_Fully_Reconfigurable_Hybrid_SPAD"),
+            "A Fully Reconfigurable Hybrid SPAD"
+        );
+        assert!(titles_reasonably_match(
+            "LED: A Large-scale Real-world Paired Dataset",
+            "LED: A Large-scale Real-world Paired Dataset for Event-based Low-light Enhancement"
+        ));
+        assert!(!titles_reasonably_match(
+            "SciDVS: A Scientific Event Camera",
+            "Completely Unrelated Chemistry Synthesis Paper"
+        ));
     }
 }

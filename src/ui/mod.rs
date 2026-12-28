@@ -107,6 +107,9 @@ impl PaperApp {
             }
         }
 
+        // Poll async batch online metadata enrichment worker
+        self.poll_batch_enrich(ctx);
+
         // Auto-dismiss success notifications after 5 seconds
         if let Some(exp) = self.notice_expires_at {
             if Instant::now() >= exp {
@@ -206,6 +209,7 @@ impl PaperApp {
             || self.ai.job.is_some()
             || self.inserting
             || self.searching_online
+            || self.batch_enrich.is_some()
             || !self.lan.jobs.is_empty()
         {
             ctx.request_repaint_after(Duration::from_millis(50));

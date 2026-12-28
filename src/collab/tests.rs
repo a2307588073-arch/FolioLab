@@ -250,3 +250,215 @@ fn hub_http_auth_large_upload_hash_dedup_range_and_resumed_download() {
     assert_eq!(fs::read(dest).unwrap(), bytes);
     drop(hub);
 }
+
+#[test]
+fn cloud_server_multi_group_pin_join_pdf_transfer_and_restart() {
+    use super::client::{
+        check_server_health, create_cloud_group, display_server_addr, parse_endpoint,
+    };
+    use super::cloud_server::start_test_cloud_server;
+    use super::protocol::CreateGroupRequest;
+
+    // Endpoint parsing covers IP without port, IP:Port, domain:Port, and /g/<id>
+    assert_eq!(
+        parse_endpoint("123.45.67.89").unwrap().canonical(),
+        "123.45.67.89:19876"
+    );
+    assert_eq!(
+        display_server_addr("123.45.67.89:19876/g/room-1"),
+        "123.45.67.89:19876"
+    );
+    assert_eq!(
+        parse_endpoint("lab.example.com").unwrap().host_port,
+        "lab.example.com:19876"
+    );
+
+    let lab = Lab::new();
+    let cloud_dir = lab.root.join("cloud_data");
+    let srv = start_test_cloud_server(&cloud_dir, Some("secret-key".into())).unwrap();
+    let base_addr = srv.addr.clone();
+
+    assert!(check_server_health(&base_addr).unwrap().contains("0 个"));
+
+    // Wrong server key rejected
+    let bad_req = CreateGroupRequest {
+        group_name: "Vision Lab".into(),
+        user_id: lab.owner.user_id.clone(),
+        user_name: lab.owner.user_name.clone(),
+        user_color: lab.owner.user_color.clone(),
+        server_key: Some("wrong".into()),
+    };
+    assert!(create_cloud_group(&base_addr, &bad_req).is_err());
+
+    // Valid server key creates room 1 and room 2 on the same IP:Port
+    let mut create_req = bad_req;
+    create_req.server_key = Some("secret-key".into());
+    let (room1_addr, room1) = create_cloud_group(&base_addr, &create_req).unwrap();
+    assert!(room1_addr.contains(&format!("/g/{}", room1.group_id)));
+    create_req.group_name = "SPAD Group".into();
+    let (_room2_addr, room2) = create_cloud_group(&base_addr, &create_req).unwrap();
+    assert_ne!(room1.group_id, room2.group_id);
+    assert_ne!(room1.pin, room2.pin);
+    assert!(check_server_health(&base_addr).unwrap().contains("2 个"));
+
+    // Classmate joins room 1 using ONLY base IP:Port + 6-digit PIN
+    let join_req = JoinRequest {
+        pin: room1.pin.clone(),
+        resume_token: None,
+        user_id: lab.user.user_id.clone(),
+        user_name: lab.user.user_name.clone(),
+        user_color: lab.user.user_color.clone(),
+    };
+    let joined = join_group(&base_addr, &join_req).unwrap();
+    assert_eq!(joined.group_id, room1.group_id);
+    assert_eq!(
+        joined.route_prefix.as_deref(),
+        Some(format!("/g/{}", room1.group_id).as_str())
+    );
+
+    // Owner uploads PDF and classmate downloads it from the room route
+    let source = lab.root.join("cloud.pdf");
+    fs::write(&source, BYTES).unwrap();
+    let hash = crate::pdf_tools::file_hash(&source).unwrap();
+    upload_group_pdf(&room1_addr, &room1.token, &hash, &source, |_, _| {}).unwrap();
+    let dest = lab.root.join("downloaded.pdf");
+    download_group_pdf(&room1_addr, &joined.token, &hash, &dest, |_, _| {}).unwrap();
+    assert_eq!(fs::read(&dest).unwrap(), BYTES);
+
+    // Restart cloud server from disk and verify rooms + tokens + PDFs persist
+    drop(srv);
+    let srv2 = start_test_cloud_server(&cloud_dir, Some("secret-key".into())).unwrap();
+    assert!(check_server_health(&srv2.addr).unwrap().contains("2 个"));
+    let room1_restarted = format!("{}/g/{}", srv2.addr, room1.group_id);
+    assert!(fetch_sync_events(&room1_restarted, &joined.token, 0)
+        .unwrap()
+        .is_empty());
+    let dest2 = lab.root.join("downloaded2.pdf");
+    download_group_pdf(&room1_restarted, &joined.token, &hash, &dest2, |_, _| {}).unwrap();
+    assert_eq!(fs::read(&dest2).unwrap(), BYTES);
+    drop(srv2);
+}
+
+#[test]
+fn cloud_account_register_login_group_roaming_and_restart() {
+    use crate::collab::cloud_server::start_test_cloud_server;
+    let lab = Lab::new();
+    let cloud_dir = lab.root.join("cloud-data");
+    let srv = start_test_cloud_server(&cloud_dir, Some("xd".into())).unwrap();
+    let base_addr = srv.addr.clone();
+
+    // 1. Owner creates a cloud room BEFORE registering an account
+    let owner_id = Uuid::new_v4().to_string();
+    let (_, room) = create_cloud_group(
+        &base_addr,
+        &CreateGroupRequest {
+            group_name: "Vision Lab".into(),
+            user_id: owner_id.clone(),
+            user_name: "Alice".into(),
+            user_color: "#CC785C".into(),
+            server_key: Some("xd".into()),
+        },
+    )
+    .unwrap();
+
+    // 2. Owner registers account with existing_user_id -> adopts the previously created room
+    let (_, alice_reg) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "alice".into(),
+            password: "password123".into(),
+            display_name: "Alice".into(),
+            user_color: "#CC785C".into(),
+            existing_user_id: Some(owner_id.clone()),
+        },
+    )
+    .unwrap();
+    assert_eq!(alice_reg.user_id, owner_id);
+    assert_eq!(alice_reg.groups.len(), 1);
+    assert_eq!(alice_reg.groups[0].group_id, room.group_id);
+    assert_eq!(alice_reg.groups[0].role, "cloud_host");
+    assert_eq!(alice_reg.groups[0].pin, room.pin);
+    assert_eq!(alice_reg.groups[0].access_token, room.token);
+
+    // Duplicate username rejected
+    assert!(auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "Alice".into(),
+            password: "password456".into(),
+            display_name: "Other".into(),
+            user_color: "#2F7D6D".into(),
+            existing_user_id: None,
+        },
+    )
+    .is_err());
+
+    // 3. Classmate Bob registers and joins Alice's room via 6-digit PIN
+    let (_, bob_reg) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "bob".into(),
+            password: "bobpassword".into(),
+            display_name: "Bob".into(),
+            user_color: "#2F7D6D".into(),
+            existing_user_id: None,
+        },
+    )
+    .unwrap();
+    assert!(bob_reg.groups.is_empty());
+
+    let joined = join_group(
+        &base_addr,
+        &JoinRequest {
+            pin: room.pin.clone(),
+            resume_token: None,
+            user_id: bob_reg.user_id.clone(),
+            user_name: bob_reg.display_name.clone(),
+            user_color: bob_reg.user_color.clone(),
+        },
+    )
+    .unwrap();
+
+    // Wrong password rejected
+    assert!(auth_login(
+        &base_addr,
+        &AuthLoginRequest {
+            username: "bob".into(),
+            password: "wrong".into(),
+        },
+    )
+    .is_err());
+
+    // 4. Bob logs in on a brand-new PC -> automatically recovers the joined room and valid token
+    let (_, bob_login) = auth_login(
+        &base_addr,
+        &AuthLoginRequest {
+            username: "bob".into(),
+            password: "bobpassword".into(),
+        },
+    )
+    .unwrap();
+    assert_eq!(bob_login.user_id, bob_reg.user_id);
+    assert_eq!(bob_login.groups.len(), 1);
+    assert_eq!(bob_login.groups[0].group_id, room.group_id);
+    assert_eq!(bob_login.groups[0].role, "member");
+    assert_eq!(bob_login.groups[0].access_token, joined.token);
+
+    // 5. Restart server -> Bob's token and account survive, logout invalidates session
+    drop(srv);
+    let srv2 = start_test_cloud_server(&cloud_dir, Some("xd".into())).unwrap();
+    let (_, synced) = auth_groups(&srv2.addr, &bob_login.auth_token).unwrap();
+    assert_eq!(synced.groups.len(), 1);
+    let room_url = format!("{}{}", srv2.addr, synced.groups[0].route_prefix);
+    assert!(fetch_sync_events(&room_url, &synced.groups[0].access_token, 0).is_ok());
+
+    // Member cannot dissolve owner's room; owner can dissolve and room is gone permanently
+    assert!(dissolve_cloud_group(&room_url, &synced.groups[0].access_token).is_err());
+    dissolve_cloud_group(&room_url, &room.token).unwrap();
+    let (_, after_dissolve) = auth_groups(&srv2.addr, &bob_login.auth_token).unwrap();
+    assert!(after_dissolve.groups.is_empty());
+
+    auth_logout(&srv2.addr, &bob_login.auth_token).unwrap();
+    assert!(auth_groups(&srv2.addr, &bob_login.auth_token).is_err());
+    drop(srv2);
+}

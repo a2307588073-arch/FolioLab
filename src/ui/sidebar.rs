@@ -630,27 +630,81 @@ impl PaperApp {
                                 });
                                 let resp = response.inner;
                                 resp.context_menu(|ui| {
-                                    ui.label(if is_zh { "标签颜色" } else { "Tag color" });
-                                    for (name, color) in [
-                                        ("Terracotta", "#CC785C"),
-                                        ("Teal", "#3E8E7E"),
-                                        ("Green", "#3C8C52"),
-                                        ("Amber", "#C88D28"),
-                                        ("Slate", "#5A6B8C"),
-                                    ] {
-                                        if ui.button(name).clicked() {
-                                            if let Err(error) = self.set_tag_color(tag.id, color) {
-                                                self.set_notice(NoticeKind::Error, error);
+                                    ui.set_min_width(154.0);
+                                    ui.label(
+                                        egui::RichText::new(if is_zh {
+                                            "标签颜色"
+                                        } else {
+                                            "Tag color"
+                                        })
+                                        .size(11.5)
+                                        .color(p.muted),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        for (zh_name, en_name, hex) in [
+                                            ("陶土红", "Terracotta", "#CC785C"),
+                                            ("青碧", "Teal", "#3E8E7E"),
+                                            ("森绿", "Green", "#3C8C52"),
+                                            ("琥珀", "Amber", "#C88D28"),
+                                            ("石板蓝", "Slate", "#5A6B8C"),
+                                            ("梅紫", "Plum", "#8E5EA2"),
+                                        ] {
+                                            let swatch_col = parse_hex_color(hex);
+                                            let is_cur = tag.color.eq_ignore_ascii_case(hex);
+                                            let (rect, sw_resp) = ui.allocate_exact_size(
+                                                egui::vec2(18.0, 18.0),
+                                                egui::Sense::click(),
+                                            );
+                                            if ui.is_rect_visible(rect) {
+                                                let r = if sw_resp.hovered() { 8.0 } else { 7.0 };
+                                                ui.painter()
+                                                    .circle_filled(rect.center(), r, swatch_col);
+                                                if is_cur {
+                                                    ui.painter().circle_stroke(
+                                                        rect.center(),
+                                                        8.5,
+                                                        egui::Stroke::new(1.5_f32, p.ink),
+                                                    );
+                                                }
                                             }
-                                            ui.close_menu();
+                                            if sw_resp
+                                                .on_hover_text(if is_zh { zh_name } else { en_name })
+                                                .clicked()
+                                            {
+                                                if let Err(error) = self.set_tag_color(tag.id, hex)
+                                                {
+                                                    self.set_notice(NoticeKind::Error, error);
+                                                }
+                                                ui.close_menu();
+                                            }
                                         }
-                                    }
+                                    });
+                                    ui.add_space(2.0);
+                                    ui.separator();
                                     if ui
                                         .button(if is_zh { "重命名…" } else { "Rename…" })
                                         .clicked()
                                     {
                                         self.rename_tag_id = Some(tag.id);
                                         self.rename_tag_name = tag.name.clone();
+                                        ui.close_menu();
+                                    }
+                                    if ui
+                                        .button(
+                                            egui::RichText::new(if is_zh {
+                                                "删除标签"
+                                            } else {
+                                                "Delete tag"
+                                            })
+                                            .color(p.error),
+                                        )
+                                        .clicked()
+                                    {
+                                        if let Err(error) = self.delete_tag(tag.id) {
+                                            self.set_notice(NoticeKind::Error, error);
+                                        }
                                         ui.close_menu();
                                     }
                                 });

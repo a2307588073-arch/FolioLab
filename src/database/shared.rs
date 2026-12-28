@@ -68,6 +68,20 @@ pub(crate) fn save_group(db: &Connection, g: &GroupInfo) -> Result<()> {
     })
 }
 
+pub(crate) fn remove_group(db: &Connection, group: &str) -> Result<()> {
+    for sql in [
+        "DELETE FROM group_outbox WHERE group_id=?1",
+        "DELETE FROM group_chat WHERE group_id=?1",
+        "DELETE FROM group_papers WHERE group_id=?1",
+        "DELETE FROM group_folders WHERE group_id=?1",
+        "DELETE FROM pdf_annotations WHERE group_id=?1",
+        "DELETE FROM groups WHERE id=?1",
+    ] {
+        db.execute(sql, [group]).map_err(err)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn folders(db: &Connection, group: &str) -> Result<Vec<GroupFolder>> {
     let mut q = db
         .prepare(

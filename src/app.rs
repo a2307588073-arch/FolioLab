@@ -21,7 +21,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
 use std::time::{Duration, Instant};
 
 use crate::theme::ThemePalette;
@@ -95,6 +99,17 @@ struct LibraryCounts {
     collections: HashMap<i64, usize>,
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct CloudAuthDraft {
+    pub mode_register: bool,
+    pub server_addr: String,
+    pub username: String,
+    pub password: String,
+    pub confirm_password: String,
+    pub display_name: String,
+    pub initialized: bool,
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct PaperTableColumns {
@@ -124,6 +139,49 @@ impl Default for PaperTableColumns {
             status_w: 72.0,
             rating_w: 64.0,
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BatchEnrichScope {
+    All,
+    Selected,
+    Collection(i64),
+}
+
+pub(super) enum BatchEnrichEvent {
+    Started {
+        index: usize,
+        title: String,
+    },
+    Updated {
+        paper_id: i64,
+        meta: pdf_tools::ScannedMetadata,
+    },
+    Failed {
+        #[allow(dead_code)]
+        paper_id: i64,
+    },
+    Finished {
+        updated: usize,
+        failed: usize,
+        cancelled: bool,
+    },
+}
+
+pub(super) struct BatchEnrichState {
+    pub total: usize,
+    pub done: usize,
+    pub updated: usize,
+    pub failed: usize,
+    pub current_title: String,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Receiver<BatchEnrichEvent>,
+}
+
+impl Drop for BatchEnrichState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
     }
 }
 
@@ -200,6 +258,11 @@ pub(crate) struct PaperApp {
     left_sidebar_width: f32,
     right_panel_width: f32,
     table_columns: PaperTableColumns,
+    cloud_server_addr: String,
+    cloud_auth_token: String,
+    cloud_username: String,
+    cloud_auth_draft: CloudAuthDraft,
+    group_nicknames: HashMap<String, String>,
     sidebar_library_open: bool,
     sidebar_groups_open: bool,
     sidebar_collections_open: bool,
@@ -226,6 +289,11 @@ pub(crate) struct PaperApp {
     insert_rx: Option<Receiver<Result<InsertResult, String>>>,
     searching_online: bool,
     online_rx: Option<Receiver<(i64, Result<pdf_tools::ScannedMetadata, String>)>>,
+    batch_enrich: Option<BatchEnrichState>,
+    show_batch_enrich_modal: bool,
+    batch_enrich_scope: BatchEnrichScope,
+    batch_enrich_skip_complete: bool,
+    notes_preview_mode: bool,
     citation_history: Vec<CitationHistoryItem>,
     reader_prefs: crate::reader::ReaderPrefs,
     applied_theme_mode: Option<bool>,
@@ -330,6 +398,11 @@ impl PaperApp {
             left_sidebar_width: 232.0,
             right_panel_width: 345.0,
             table_columns: PaperTableColumns::default(),
+            cloud_server_addr: String::new(),
+            cloud_auth_token: String::new(),
+            cloud_username: String::new(),
+            cloud_auth_draft: CloudAuthDraft::default(),
+            group_nicknames: HashMap::new(),
             sidebar_library_open: true,
             sidebar_groups_open: true,
             sidebar_collections_open: true,
@@ -356,11 +429,17 @@ impl PaperApp {
             insert_rx: None,
             searching_online: false,
             online_rx: None,
+            batch_enrich: None,
+            show_batch_enrich_modal: false,
+            batch_enrich_scope: BatchEnrichScope::All,
+            batch_enrich_skip_complete: true,
+            notes_preview_mode: true,
             citation_history: Vec::new(),
             reader_prefs: crate::reader::ReaderPrefs::default(),
         };
         app.load_prefs();
         app.load_citation_history();
+        app.migrate_legacy_ai_summaries();
         app.reload()?;
         if app.selected.is_none() {
             if let Some(first) = app.papers.first().cloned() {
@@ -463,6 +542,20 @@ impl PaperApp {
                 self.table_columns = cols;
             }
         }
+        if let Some(addr) = self.get_pref("cloud_server_addr") {
+            self.cloud_server_addr = addr;
+        }
+        if let Some(tok) = self.get_pref("cloud_auth_token") {
+            self.cloud_auth_token = tok;
+        }
+        if let Some(user) = self.get_pref("cloud_username") {
+            self.cloud_username = user;
+        }
+        if let Some(raw) = self.get_pref("group_nicknames") {
+            if let Ok(map) = serde_json::from_str::<HashMap<String, String>>(&raw) {
+                self.group_nicknames = map;
+            }
+        }
     }
 
     fn save_prefs(&self) {
@@ -503,6 +596,23 @@ impl PaperApp {
         if let Ok(json) = serde_json::to_string(&self.table_columns) {
             self.set_pref("table_columns", &json);
         }
+        self.set_pref("cloud_server_addr", &self.cloud_server_addr);
+        self.set_pref("cloud_auth_token", &self.cloud_auth_token);
+        self.set_pref("cloud_username", &self.cloud_username);
+        if let Ok(json) = serde_json::to_string(&self.group_nicknames) {
+            self.set_pref("group_nicknames", &json);
+        }
+    }
+
+    pub(super) fn identity_for_group(&self, group_id: &str) -> crate::models::UserIdentity {
+        let mut id = self.identity.clone();
+        if let Some(custom) = self.group_nicknames.get(group_id) {
+            let trimmed = custom.trim();
+            if !trimmed.is_empty() {
+                id.user_name = trimmed.to_owned();
+            }
+        }
+        id
     }
 
     pub(super) fn check_for_updates(&mut self, manual: bool) {
@@ -735,6 +845,370 @@ impl PaperApp {
                     },
                 );
             }
+        }
+    }
+
+    pub(super) fn paper_needs_online_enrich(p: &Paper) -> bool {
+        let title = p.title.trim();
+        pdf_tools::is_junk_pdf_title(title)
+            || title.contains("&#")
+            || title.starts_with('[')
+            || title.starts_with('(')
+            || title.starts_with('（')
+            || p.authors.trim().is_empty()
+            || p.journal.trim().is_empty()
+            || p.year.trim().is_empty()
+            || p.doi.trim().is_empty()
+            || p.abstract_text.trim().is_empty()
+    }
+
+    pub(super) fn papers_for_batch_enrich(&self, scope: &BatchEnrichScope) -> Vec<Paper> {
+        let mut list: Vec<Paper> = match scope {
+            BatchEnrichScope::Selected => self
+                .papers
+                .iter()
+                .filter(|p| self.selected_ids.contains(&p.id))
+                .cloned()
+                .collect(),
+            BatchEnrichScope::All | BatchEnrichScope::Collection(_) => {
+                let mut rows = Vec::new();
+                let sql = match scope {
+                    BatchEnrichScope::Collection(_) => {
+                        "WITH RECURSIVE subcols(id) AS (
+                             SELECT ?1
+                             UNION ALL
+                             SELECT c.id FROM collections c JOIN subcols s ON c.parent_id = s.id
+                         )
+                         SELECT DISTINCT p.id, p.title, p.authors, p.year, p.journal,
+                                p.volume, p.issue, p.pages, p.doi, p.reading_status, p.rating,
+                                p.notes, p.abstract_text, p.pdf_path,
+                                COALESCE(p.source_path, ''), COALESCE(p.file_hash, ''),
+                                p.current_page, p.last_read_at
+                         FROM papers p
+                         JOIN paper_collections pc ON pc.paper_id = p.id
+                         WHERE p.deleted_at IS NULL AND pc.collection_id IN (SELECT id FROM subcols)
+                         ORDER BY p.id DESC"
+                    }
+                    _ => {
+                        "SELECT id, title, authors, year, journal,
+                                volume, issue, pages, doi, reading_status, rating,
+                                notes, abstract_text, pdf_path,
+                                COALESCE(source_path, ''), COALESCE(file_hash, ''),
+                                current_page, last_read_at
+                         FROM papers
+                         WHERE deleted_at IS NULL
+                         ORDER BY id DESC"
+                    }
+                };
+                if let Ok(mut stmt) = self.db.prepare(sql) {
+                    let map_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<Paper> {
+                        Ok(Paper {
+                            id: row.get(0)?,
+                            title: row.get(1)?,
+                            authors: row.get(2)?,
+                            year: row.get(3)?,
+                            journal: row.get(4)?,
+                            volume: row.get(5)?,
+                            issue: row.get(6)?,
+                            pages: row.get(7)?,
+                            doi: row.get(8)?,
+                            reading_status: row.get(9)?,
+                            rating: row.get(10)?,
+                            tags: String::new(),
+                            notes: row.get(11)?,
+                            abstract_text: row.get(12)?,
+                            pdf_path: row.get(13)?,
+                            source_path: row.get(14)?,
+                            file_hash: row.get(15)?,
+                            current_page: row.get(16)?,
+                            last_read_at: row.get(17)?,
+                            collection_ids: Vec::new(),
+                        })
+                    };
+                    if let BatchEnrichScope::Collection(cid) = scope {
+                        if let Ok(iter) = stmt.query_map([*cid], map_row) {
+                            rows.extend(iter.flatten());
+                        }
+                    } else if let Ok(iter) = stmt.query_map([], map_row) {
+                        rows.extend(iter.flatten());
+                    }
+                }
+                rows
+            }
+        };
+        if self.batch_enrich_skip_complete {
+            list.retain(Self::paper_needs_online_enrich);
+        }
+        list
+    }
+
+    pub(super) fn start_batch_online_enrich(&mut self, scope: BatchEnrichScope) {
+        if self.batch_enrich.is_some() {
+            return;
+        }
+        let targets = self.papers_for_batch_enrich(&scope);
+        if targets.is_empty() {
+            self.set_notice(
+                NoticeKind::Info,
+                if self.language == Language::Chinese {
+                    "当前范围内所有文献信息已完整，无需重复补全。"
+                } else {
+                    "All papers in scope already have complete metadata."
+                },
+            );
+            return;
+        }
+        let total = targets.len();
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        self.batch_enrich = Some(BatchEnrichState {
+            total,
+            done: 0,
+            updated: 0,
+            failed: 0,
+            current_title: targets[0].title.clone(),
+            cancel,
+            rx,
+        });
+        std::thread::spawn(move || {
+            let mut cancelled = false;
+            for (idx, paper) in targets.into_iter().enumerate() {
+                if cancel_worker.load(Ordering::Acquire) {
+                    cancelled = true;
+                    break;
+                }
+                let _ = tx.send(BatchEnrichEvent::Started {
+                    index: idx,
+                    title: paper.title.clone(),
+                });
+                let pdf_path = (!paper.pdf_path.trim().is_empty())
+                    .then(|| PathBuf::from(&paper.pdf_path));
+                match pdf_tools::fetch_online_metadata(
+                    &paper.title,
+                    &paper.doi,
+                    &paper.journal,
+                    pdf_path.as_deref(),
+                ) {
+                    Ok(meta) => {
+                        let _ = tx.send(BatchEnrichEvent::Updated {
+                            paper_id: paper.id,
+                            meta,
+                        });
+                    }
+                    Err(_) => {
+                        let _ = tx.send(BatchEnrichEvent::Failed { paper_id: paper.id });
+                    }
+                }
+                if cancel_worker.load(Ordering::Acquire) {
+                    cancelled = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(650));
+            }
+            let _ = tx.send(BatchEnrichEvent::Finished {
+                updated: 0,
+                failed: 0,
+                cancelled,
+            });
+        });
+    }
+
+    fn apply_batch_paper_metadata(&mut self, paper_id: i64, meta: pdf_tools::ScannedMetadata) -> bool {
+        let current: Option<(String, String, String, String, String, String, String, String, String)> =
+            self.db
+                .query_row(
+                    "SELECT title, authors, year, journal, volume, issue, pages, doi, abstract_text
+                     FROM papers WHERE id=?1",
+                    [paper_id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                        ))
+                    },
+                )
+                .optional()
+                .ok()
+                .flatten();
+        let Some((
+            mut title,
+            mut authors,
+            mut year,
+            mut journal,
+            mut volume,
+            mut issue,
+            mut pages,
+            mut doi,
+            mut abstract_text,
+        )) = current
+        else {
+            return false;
+        };
+        let orig = (
+            title.clone(),
+            authors.clone(),
+            year.clone(),
+            journal.clone(),
+            volume.clone(),
+            issue.clone(),
+            pages.clone(),
+            doi.clone(),
+            abstract_text.clone(),
+        );
+        if let Some(t) = meta.title {
+            let cleaned = pdf_tools::clean_metadata_title(&t);
+            if !cleaned.is_empty() {
+                title = cleaned;
+            }
+        }
+        if let Some(v) = meta.authors {
+            authors = v;
+        }
+        if let Some(v) = meta.year {
+            year = v;
+        }
+        if let Some(v) = meta.journal {
+            journal = v;
+        }
+        if let Some(v) = meta.volume {
+            volume = v;
+        }
+        if let Some(v) = meta.issue {
+            issue = v;
+        }
+        if let Some(v) = meta.pages {
+            pages = v;
+        }
+        if let Some(v) = meta.doi {
+            doi = v;
+        }
+        if let Some(v) = meta.abstract_text {
+            abstract_text = v;
+        }
+        let changed = (
+            &title,
+            &authors,
+            &year,
+            &journal,
+            &volume,
+            &issue,
+            &pages,
+            &doi,
+            &abstract_text,
+        ) != (
+            &orig.0, &orig.1, &orig.2, &orig.3, &orig.4, &orig.5, &orig.6, &orig.7, &orig.8,
+        );
+        if !changed {
+            return false;
+        }
+        let _ = self.db.execute(
+            "UPDATE papers
+             SET title=?1, authors=?2, year=?3, journal=?4, volume=?5, issue=?6, pages=?7, doi=?8, abstract_text=?9
+             WHERE id=?10",
+            params![
+                title,
+                authors,
+                year,
+                journal,
+                volume,
+                issue,
+                pages,
+                doi,
+                abstract_text,
+                paper_id
+            ],
+        );
+        for target in self
+            .papers
+            .iter_mut()
+            .filter(|p| p.id == paper_id)
+            .chain(self.selected.as_mut().filter(|p| p.id == paper_id))
+        {
+            target.title = title.clone();
+            target.authors = authors.clone();
+            target.year = year.clone();
+            target.journal = journal.clone();
+            target.volume = volume.clone();
+            target.issue = issue.clone();
+            target.pages = pages.clone();
+            target.doi = doi.clone();
+            target.abstract_text = abstract_text.clone();
+        }
+        true
+    }
+
+    pub(super) fn poll_batch_enrich(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        let mut finished_cancelled = None;
+        if let Some(state) = self.batch_enrich.as_mut() {
+            while let Ok(ev) = state.rx.try_recv() {
+                match ev {
+                    BatchEnrichEvent::Started { index, title } => {
+                        state.done = index;
+                        state.current_title = title;
+                    }
+                    BatchEnrichEvent::Updated { paper_id, meta } => {
+                        state.done = (state.done + 1).min(state.total);
+                        events.push((paper_id, meta));
+                    }
+                    BatchEnrichEvent::Failed { .. } => {
+                        state.done = (state.done + 1).min(state.total);
+                        state.failed += 1;
+                    }
+                    BatchEnrichEvent::Finished { cancelled, .. } => {
+                        finished_cancelled = Some(cancelled);
+                    }
+                }
+            }
+            ctx.request_repaint_after(Duration::from_millis(80));
+        }
+        let mut newly_updated = 0usize;
+        let mut newly_unchanged = 0usize;
+        for (pid, meta) in events {
+            if self.apply_batch_paper_metadata(pid, meta) {
+                newly_updated += 1;
+            } else {
+                newly_unchanged += 1;
+            }
+        }
+        if let Some(state) = self.batch_enrich.as_mut() {
+            state.updated += newly_updated;
+            state.failed += newly_unchanged;
+        }
+        if let Some(cancelled) = finished_cancelled {
+            let (updated, failed) = self
+                .batch_enrich
+                .take()
+                .map(|s| (s.updated, s.failed))
+                .unwrap_or((0, 0));
+            let _ = self.reload();
+            let msg = if self.language == Language::Chinese {
+                if cancelled {
+                    format!("已停止批量补全：实际更新 {updated} 篇，未命中/无变化 {failed} 篇。")
+                } else {
+                    format!("批量联网补全完成：实际更新 {updated} 篇，未命中/无变化 {failed} 篇。")
+                }
+            } else if cancelled {
+                format!("Batch enrichment stopped: updated {updated}, missed/unchanged {failed}.")
+            } else {
+                format!("Batch enrichment complete: updated {updated}, missed/unchanged {failed}.")
+            };
+            self.set_notice(
+                if updated > 0 {
+                    NoticeKind::Success
+                } else {
+                    NoticeKind::Info
+                },
+                msg,
+            );
         }
     }
 }

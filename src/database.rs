@@ -1,5 +1,8 @@
+#[cfg_attr(feature = "server-only", path = "database/annotations.rs")]
 mod annotations;
+#[cfg(not(feature = "server-only"))]
 pub(crate) mod organize;
+#[cfg_attr(feature = "server-only", path = "database/shared.rs")]
 pub(crate) mod shared;
 pub(crate) use annotations::{
     annotations, put_annotation, restore_private_annotation, soft_delete_annotation,

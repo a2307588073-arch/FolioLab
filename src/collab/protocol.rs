@@ -2,6 +2,74 @@ use crate::models::{ChatMessage, GroupFolder, GroupPaper, PdfAnnotation};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CreateGroupRequest {
+    pub group_name: String,
+    pub user_id: String,
+    pub user_name: String,
+    pub user_color: String,
+    #[serde(default)]
+    pub server_key: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AuthRegisterRequest {
+    pub username: String,
+    pub password: String,
+    pub display_name: String,
+    pub user_color: String,
+    #[serde(default)]
+    pub existing_user_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AuthLoginRequest {
+    pub username: String,
+    pub password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AuthProfileRequest {
+    pub display_name: String,
+    pub user_color: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AccountGroupRecord {
+    pub group_id: String,
+    pub group_name: String,
+    pub role: String,
+    #[serde(default)]
+    pub pin: String,
+    pub access_token: String,
+    pub current_seq: i64,
+    pub route_prefix: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AuthResponse {
+    pub auth_token: String,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub user_color: String,
+    #[serde(default)]
+    pub groups: Vec<AccountGroupRecord>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct CreateGroupResponse {
+    pub group_id: String,
+    pub group_name: String,
+    pub pin: String,
+    pub token: String,
+    pub current_seq: i64,
+    #[serde(default)]
+    pub route_prefix: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct JoinRequest {
     pub pin: String,
     #[serde(default)]
@@ -17,6 +85,8 @@ pub(crate) struct JoinResponse {
     pub group_name: String,
     pub token: String,
     pub current_seq: i64,
+    #[serde(default)]
+    pub route_prefix: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

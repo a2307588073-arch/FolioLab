@@ -187,7 +187,7 @@ impl PaperApp {
         };
         let hash = r.paper_sha256.clone();
         let title = r.paper_title.clone();
-        let me = self.identity.clone();
+        let me = self.identity_for_group(&group);
         if let Some(annotation) = action.new_annotation {
             if annotation.group_id.as_ref() != Some(&group)
                 || annotation.paper_sha256 != hash

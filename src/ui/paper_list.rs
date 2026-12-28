@@ -95,188 +95,235 @@ impl PaperApp {
                     });
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(170.0, 26.0),
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                egui::ComboBox::from_id_salt("sort_order")
-                                    .selected_text(match self.sort_order {
-                                        SortOrder::Title => tr(self.language, "sort_title"),
-                                        SortOrder::YearNewest => tr(self.language, "sort_year"),
-                                        SortOrder::RecentlyAdded => tr(self.language, "sort_recent"),
-                                        SortOrder::Rating => tr(self.language, "sort_rating"),
-                                    })
-                                    .show_ui(ui, |ui| {
-                                        ui.selectable_value(
-                                            &mut self.sort_order,
-                                            SortOrder::RecentlyAdded,
-                                            tr(self.language, "sort_recent"),
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.sort_order,
-                                            SortOrder::Title,
-                                            tr(self.language, "sort_title"),
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.sort_order,
-                                            SortOrder::YearNewest,
-                                            tr(self.language, "sort_year"),
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.sort_order,
-                                            SortOrder::Rating,
-                                            tr(self.language, "sort_rating"),
-                                        );
-                                    });
-                                ui.label(
-                                    egui::RichText::new(tr(self.language, "sort"))
-                                        .size(12.5)
-                                        .color(p.muted),
+                        ui.set_min_height(46.0);
+                        // Keep Sort always visible on the far right!
+                        egui::ComboBox::from_id_salt("sort_order")
+                            .selected_text(match self.sort_order {
+                                SortOrder::Title => tr(self.language, "sort_title"),
+                                SortOrder::YearNewest => tr(self.language, "sort_year"),
+                                SortOrder::RecentlyAdded => tr(self.language, "sort_recent"),
+                                SortOrder::Rating => tr(self.language, "sort_rating"),
+                            })
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.sort_order,
+                                    SortOrder::RecentlyAdded,
+                                    tr(self.language, "sort_recent"),
                                 );
-                            },
+                                ui.selectable_value(
+                                    &mut self.sort_order,
+                                    SortOrder::Title,
+                                    tr(self.language, "sort_title"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.sort_order,
+                                    SortOrder::YearNewest,
+                                    tr(self.language, "sort_year"),
+                                );
+                                ui.selectable_value(
+                                    &mut self.sort_order,
+                                    SortOrder::Rating,
+                                    tr(self.language, "sort_rating"),
+                                );
+                            });
+                        ui.label(
+                            egui::RichText::new(tr(self.language, "sort"))
+                                .size(12.5)
+                                .color(p.muted),
                         );
+                        if !self.selected_ids.is_empty() {
+                            ui.add_space(10.0);
+                            // Compact, auto-hugging batch pill to the left of Sort (no trailing black bar, no ×, zero layout shift!)
+                            egui::Frame::NONE
+                                .fill(p.surface_card)
+                                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                                .corner_radius(egui::CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{} {}",
+                                                self.selected_ids.len(),
+                                                tr(self.language, "selected")
+                                            ))
+                                            .strong()
+                                            .size(12.0)
+                                            .color(p.primary),
+                                        );
+                                        if self.show_trash {
+                                            if secondary_button(
+                                                ui,
+                                                &p,
+                                                tr(self.language, "restore_item"),
+                                            )
+                                            .clicked()
+                                            {
+                                                for id in self.selected_ids.clone() {
+                                                    if let Err(error) =
+                                                        self.restore_from_trash(id)
+                                                    {
+                                                        self.set_notice(NoticeKind::Error, error);
+                                                    }
+                                                }
+                                                self.selected_ids.clear();
+                                            }
+                                            if danger_button(
+                                                ui,
+                                                &p,
+                                                tr(self.language, "delete_forever"),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.delete_target = None;
+                                                self.delete_confirmation = true;
+                                            }
+                                        } else {
+                                            if secondary_button_state(
+                                                ui,
+                                                &p,
+                                                if is_zh { "联网补全" } else { "Enrich" },
+                                                self.batch_enrich.is_none()
+                                                    && !self.searching_online,
+                                                Some(if is_zh {
+                                                    "补全任务正在运行中"
+                                                } else {
+                                                    "Enrichment in progress"
+                                                }),
+                                            )
+                                            .on_hover_text(if is_zh {
+                                                "对所选文献批量联网补全（自动跳过信息已完整的文献）"
+                                            } else {
+                                                "Batch enrich selected papers (skips already complete papers)"
+                                            })
+                                            .clicked()
+                                            {
+                                                self.batch_enrich_skip_complete = true;
+                                                self.start_batch_online_enrich(
+                                                    BatchEnrichScope::Selected,
+                                                );
+                                            }
+                                            ui.menu_button(
+                                                egui::RichText::new(if is_zh {
+                                                    "设状态"
+                                                } else {
+                                                    "Status"
+                                                })
+                                                .size(12.0)
+                                                .color(p.ink),
+                                                |ui| {
+                                                    for (status, key) in [
+                                                        ("To read", "status_to_read"),
+                                                        ("Reading", "status_reading"),
+                                                        ("Read", "status_read"),
+                                                    ] {
+                                                        if ui
+                                                            .button(tr(self.language, key))
+                                                            .clicked()
+                                                        {
+                                                            if let Err(error) =
+                                                                self.batch_set_status(status)
+                                                            {
+                                                                self.set_notice(
+                                                                    NoticeKind::Error,
+                                                                    error,
+                                                                );
+                                                            }
+                                                            ui.close_menu();
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                            ui.menu_button(
+                                                egui::RichText::new(if is_zh {
+                                                    "引用"
+                                                } else {
+                                                    "Cite"
+                                                })
+                                                .size(12.0)
+                                                .color(p.ink),
+                                                |ui| {
+                                                    if ui
+                                                        .button(if is_zh {
+                                                            "插入 WordCraft (.docx)"
+                                                        } else {
+                                                            "WordCraft (.docx)"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        let targets = self.papers_for_action();
+                                                        self.cite_in_wordcraft(&targets);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button(if is_zh {
+                                                            "插入 Microsoft Word"
+                                                        } else {
+                                                            "Microsoft Word"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        let targets = self.papers_for_action();
+                                                        self.cite_in_ms_word(&targets);
+                                                        ui.close_menu();
+                                                    }
+                                                },
+                                            );
+                                            ui.menu_button(
+                                                egui::RichText::new(if is_zh {
+                                                    "导出"
+                                                } else {
+                                                    "Export"
+                                                })
+                                                .size(12.0)
+                                                .color(p.ink),
+                                                |ui| {
+                                                    if ui
+                                                        .button(if is_zh {
+                                                            "导出 EndNote (.enw)"
+                                                        } else {
+                                                            "Export .enw"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        let targets = self.papers_for_action();
+                                                        self.export_endnote_enw(&targets);
+                                                        ui.close_menu();
+                                                    }
+                                                    if ui
+                                                        .button(if is_zh {
+                                                            "导出 CSV"
+                                                        } else {
+                                                            "Export CSV"
+                                                        })
+                                                        .clicked()
+                                                    {
+                                                        self.export_selected_csv();
+                                                        ui.close_menu();
+                                                    }
+                                                },
+                                            );
+                                            if secondary_button(
+                                                ui,
+                                                &p,
+                                                tr(self.language, "move_trash"),
+                                            )
+                                            .clicked()
+                                            {
+                                                if let Err(error) = self.batch_trash() {
+                                                    self.set_notice(NoticeKind::Error, error);
+                                                }
+                                            }
+                                        }
+                                    });
+                                });
+                        }
                     });
                 });
 
                 ui.add_space(10.0);
-
-                if !self.selected_ids.is_empty() {
-                    egui::Frame::NONE
-                        .fill(p.surface_card)
-                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(10, 5))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.set_min_height(26.0);
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} {}",
-                                        self.selected_ids.len(),
-                                        tr(self.language, "selected")
-                                    ))
-                                    .strong()
-                                    .size(12.5)
-                                    .color(p.ink),
-                                );
-                                ui.separator();
-                                if secondary_button(
-                                    ui,
-                                    &p,
-                                    if is_zh {
-                                        "插入 WordCraft"
-                                    } else {
-                                        "WordCraft"
-                                    },
-                                )
-                                .clicked()
-                                {
-                                    let targets = self.papers_for_action();
-                                    self.cite_in_wordcraft(&targets);
-                                }
-                                if secondary_button(
-                                    ui,
-                                    &p,
-                                    if is_zh { "插入 Word" } else { "Word" },
-                                )
-                                .clicked()
-                                {
-                                    let targets = self.papers_for_action();
-                                    self.cite_in_ms_word(&targets);
-                                }
-                                ui.menu_button(
-                                    egui::RichText::new(if is_zh { "导出" } else { "Export" })
-                                        .size(12.5)
-                                        .color(p.ink),
-                                    |ui| {
-                                        if ui
-                                            .button(if is_zh {
-                                                "导出 EndNote"
-                                            } else {
-                                                "Export .enw"
-                                            })
-                                            .clicked()
-                                        {
-                                            let targets = self.papers_for_action();
-                                            self.export_endnote_enw(&targets);
-                                            ui.close_menu();
-                                        }
-                                        if ui
-                                            .button(if is_zh {
-                                                "导出 CSV"
-                                            } else {
-                                                "Export CSV"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.export_selected_csv();
-                                            ui.close_menu();
-                                        }
-                                    },
-                                );
-                                ui.menu_button(
-                                    egui::RichText::new(if is_zh { "设状态" } else { "Status" })
-                                        .size(12.5)
-                                        .color(p.ink),
-                                    |ui| {
-                                        for (status, key) in [
-                                            ("To read", "status_to_read"),
-                                            ("Reading", "status_reading"),
-                                            ("Read", "status_read"),
-                                        ] {
-                                            if ui.button(tr(self.language, key)).clicked() {
-                                                if let Err(error) = self.batch_set_status(status) {
-                                                    self.set_notice(NoticeKind::Error, error);
-                                                }
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    },
-                                );
-                                if self.show_trash {
-                                    if secondary_button(ui, &p, tr(self.language, "restore_item"))
-                                        .clicked()
-                                    {
-                                        for id in self.selected_ids.clone() {
-                                            if let Err(error) = self.restore_from_trash(id) {
-                                                self.set_notice(NoticeKind::Error, error);
-                                            }
-                                        }
-                                        self.selected_ids.clear();
-                                    }
-                                    if danger_button(ui, &p, tr(self.language, "delete_forever"))
-                                        .clicked()
-                                    {
-                                        self.delete_target = None;
-                                        self.delete_confirmation = true;
-                                    }
-                                } else if secondary_button(ui, &p, tr(self.language, "move_trash"))
-                                    .clicked()
-                                {
-                                    if let Err(error) = self.batch_trash() {
-                                        self.set_notice(NoticeKind::Error, error);
-                                    }
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .small_button("×")
-                                            .on_hover_text(if is_zh {
-                                                "取消选择"
-                                            } else {
-                                                "Clear selection"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.selected_ids.clear();
-                                        }
-                                    },
-                                );
-                            });
-                        });
-                    ui.add_space(6.0);
-                }
 
                 let avail_w = ui.available_width();
                 let active_cid = self.selected_collection;
@@ -288,7 +335,7 @@ impl PaperApp {
                 let review_w = if any_pending_in_view { 62.0 } else { 0.0 };
                 let compact = avail_w < 560.0;
                 let cols = self.table_columns.clone();
-                let manage_w = 24.0;
+                let manage_w = 28.0;
                 let item_gap = ui.spacing().item_spacing.x;
 
                 // Build active non-title columns with their clamped widths
@@ -685,6 +732,8 @@ impl PaperApp {
                 let mut reject_action: Option<(i64, i64)> = None;
                 let mut status_change_action: Option<(i64, &'static str)> = None;
                 let mut collection_toggle_action: Option<(i64, i64, String)> = None;
+                let mut open_summary_action: Option<i64> = None;
+                let pending_summary_id = self.ai.pending_summary.as_ref().map(|(pid, _)| *pid);
                 egui::ScrollArea::vertical()
                     .id_salt("personal_papers")
                     .scroll_bar_visibility(
@@ -714,6 +763,9 @@ impl PaperApp {
                             let mut row_clicked = false;
                             let mut row_double_clicked = false;
                             let mut badge_rect = egui::Rect::NOTHING;
+                            let mut md_badge_rect = egui::Rect::NOTHING;
+                            let is_pending_md = pending_summary_id == Some(paper.id);
+                            let has_saved_md = self.ai.summary_paper_ids.contains(&paper.id);
                             let row_inner = egui::Frame::NONE
                                 .fill(row_bg)
                                 .stroke(row_stroke)
@@ -901,6 +953,93 @@ impl PaperApp {
                                                         },
                                                     );
                                                 }
+                                                // Right-side slot directly below column-manager icon: clickable AI Markdown summary pill
+                                                ui.allocate_ui_with_layout(
+                                                    egui::vec2(manage_w, 24.),
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    )
+                                                    .with_main_align(egui::Align::Center),
+                                                    |ui| {
+                                                        ui.set_min_size(egui::vec2(manage_w, 24.));
+                                                        ui.set_max_width(manage_w);
+                                                        if is_pending_md || has_saved_md {
+                                                            let (fg, bg) = if is_pending_md {
+                                                                (p.primary, p.primary_tint)
+                                                            } else {
+                                                                (p.accent_teal, p.accent_teal_tint)
+                                                            };
+                                                            let pill = egui::Frame::NONE
+                                                                .fill(bg)
+                                                                .stroke(egui::Stroke::new(
+                                                                    0.9_f32, fg,
+                                                                ))
+                                                                .corner_radius(
+                                                                    egui::CornerRadius::same(5),
+                                                                )
+                                                                .inner_margin(
+                                                                    egui::Margin::symmetric(4, 1),
+                                                                )
+                                                                .show(ui, |ui| {
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                "MD",
+                                                                            )
+                                                                            .size(10.0)
+                                                                            .strong()
+                                                                            .color(fg),
+                                                                        )
+                                                                        .selectable(false),
+                                                                    );
+                                                                })
+                                                                .response;
+                                                            md_badge_rect = pill.rect;
+                                                        } else {
+                                                            let (slot_r, _) =
+                                                                ui.allocate_exact_size(
+                                                                    egui::vec2(26.0, 18.0),
+                                                                    egui::Sense::hover(),
+                                                                );
+                                                            if ui.rect_contains_pointer(slot_r)
+                                                                || is_selected
+                                                            {
+                                                                let hovered = ui
+                                                                    .rect_contains_pointer(slot_r);
+                                                                ui.painter().rect(
+                                                                    slot_r,
+                                                                    egui::CornerRadius::same(5),
+                                                                    if hovered {
+                                                                        p.surface_card
+                                                                    } else {
+                                                                        egui::Color32::TRANSPARENT
+                                                                    },
+                                                                    egui::Stroke::new(
+                                                                        0.8_f32,
+                                                                        if hovered {
+                                                                            p.primary
+                                                                        } else {
+                                                                            p.hairline
+                                                                        },
+                                                                    ),
+                                                                    egui::StrokeKind::Inside,
+                                                                );
+                                                                ui.painter().text(
+                                                                    slot_r.center(),
+                                                                    egui::Align2::CENTER_CENTER,
+                                                                    "+MD",
+                                                                    egui::FontId::proportional(9.5),
+                                                                    if hovered {
+                                                                        p.primary
+                                                                    } else {
+                                                                        p.muted_soft
+                                                                    },
+                                                                );
+                                                            }
+                                                            md_badge_rect = slot_r;
+                                                        }
+                                                    },
+                                                );
                                             }
                                         });
                                         let row_resp = ui.interact(
@@ -908,6 +1047,35 @@ impl PaperApp {
                                             ui.id().with(("paper_row_click", paper.id)),
                                             egui::Sense::click(),
                                         );
+                                        // Interactive AI Markdown summary badge (takes click priority over row_resp)
+                                        if md_badge_rect.is_positive() {
+                                            let md_resp = ui
+                                                .interact(
+                                                    md_badge_rect,
+                                                    ui.id().with(("md_badge_click", paper.id)),
+                                                    egui::Sense::click(),
+                                                )
+                                                .on_hover_text(if is_pending_md {
+                                                    if is_zh {
+                                                        "待确认的 AI Markdown 总结（点击预览/确认/撤销）"
+                                                    } else {
+                                                        "Pending AI Markdown summary (click to review)"
+                                                    }
+                                                } else if has_saved_md {
+                                                    if is_zh {
+                                                        "点击查看 / 编辑 AI Markdown 总结文档"
+                                                    } else {
+                                                        "Click to view / edit AI Markdown summary"
+                                                    }
+                                                } else if is_zh {
+                                                    "点击新建或 AI 生成该文献的 Markdown 总结"
+                                                } else {
+                                                    "Click to create or AI-generate Markdown summary"
+                                                });
+                                            if md_resp.clicked() {
+                                                open_summary_action = Some(paper.id);
+                                            }
+                                        }
                                         // Interactive status pill registered AFTER row_resp so clicks on it take priority.
                                         if badge_rect.is_positive() {
                                             let badge_resp = ui
@@ -1336,6 +1504,9 @@ impl PaperApp {
                             ui.add_space(2.0);
                         }
                     });
+                if let Some(pid) = open_summary_action {
+                    self.open_summary_viewer(pid);
+                }
                 if let Some((pid, status)) = status_change_action {
                     if let Err(err) = self.set_paper_status(pid, status) {
                         self.set_notice(NoticeKind::Error, err);

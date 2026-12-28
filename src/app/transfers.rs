@@ -39,7 +39,7 @@ impl PaperApp {
             .unwrap_or_default()
             .to_string_lossy()
             .to_string();
-        let owner = self.identity.clone();
+        let owner = self.identity_for_group(group);
         self.lan.spawn(
             format!("upload:{group}:{}", source.display()),
             format!("正在上传 {label}"),

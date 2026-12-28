@@ -51,6 +51,12 @@ pub(super) struct Intelligence {
     pub choose_scope: bool,
     pub preview: Option<Preview>,
     pub explanation: Option<(String, bool)>,
+    pub pending_summary: Option<(i64, String)>,
+    pub last_summary_undo: Option<(i64, Option<String>)>,
+    pub summary_viewer_paper_id: Option<i64>,
+    pub summary_viewer_draft: String,
+    pub summary_viewer_edit_mode: bool,
+    pub summary_paper_ids: HashSet<i64>,
     pub can_undo: bool,
     pub pending_ai_links: HashSet<(i64, i64)>,
     pub feedback: String,
@@ -549,17 +555,12 @@ impl PaperApp {
                     format!("已生成 {n} 篇文献的整理建议，确认后才会归类。"),
                 );
             }
-            Output::Summary(id, stamp, text) => {
-                // Persist only the generated note. Preserve every in-progress form
-                // edit even when the selected paper changed during inference.
-                let stored = organize::save_summary(&mut self.db, id, &stamp, &text)?;
-                if let Some(row) = self.papers.iter_mut().find(|p| p.id == id) {
-                    row.notes = stored;
-                }
-                if let Some(draft) = self.selected.as_mut().filter(|p| p.id == id) {
-                    draft.notes = organize::append_notes(&draft.notes, &text);
-                }
-                self.set_notice(NoticeKind::Success, "AI 论文总结已追加到个人笔记。");
+            Output::Summary(id, _stamp, text) => {
+                self.ai.pending_summary = Some((id, text));
+                self.set_notice(
+                    NoticeKind::Success,
+                    "AI Markdown 总结已生成，请在右侧预览后点击「确认保存」或「撤销」。",
+                );
             }
             Output::Selection(src, text, translate) => {
                 self.ai.selection_source = src;
@@ -775,5 +776,197 @@ impl PaperApp {
         self.reload()?;
         self.set_notice(NoticeKind::Info, "已拒绝归类，该文献已退回原位置。");
         Ok(())
+    }
+
+    pub(super) fn summary_path(&self, paper_id: i64) -> PathBuf {
+        self.data_dir
+            .join("summaries")
+            .join(format!("paper-{paper_id}.md"))
+    }
+
+    pub(super) fn refresh_summary_index(&mut self) {
+        let mut ids = HashSet::new();
+        let dir = self.data_dir.join("summaries");
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let s = name.to_string_lossy();
+                if let Some(id_str) = s
+                    .strip_prefix("paper-")
+                    .and_then(|rest| rest.strip_suffix(".md"))
+                {
+                    if let Ok(id) = id_str.parse::<i64>() {
+                        ids.insert(id);
+                    }
+                }
+            }
+        }
+        self.ai.summary_paper_ids = ids;
+    }
+
+    pub(super) fn read_paper_summary(&self, paper_id: i64) -> Option<String> {
+        fs::read_to_string(self.summary_path(paper_id))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+    }
+
+    pub(super) fn save_paper_summary(
+        &mut self,
+        paper_id: i64,
+        content: &str,
+    ) -> Result<PathBuf, String> {
+        let dir = self.data_dir.join("summaries");
+        fs::create_dir_all(&dir).map_err(|e| format!("无法创建 summaries 目录：{e}"))?;
+        let path = self.summary_path(paper_id);
+        let prev = fs::read_to_string(&path).ok();
+        fs::write(&path, content).map_err(|e| format!("无法写入 Markdown 总结文件：{e}"))?;
+        self.ai.last_summary_undo = Some((paper_id, prev));
+        self.ai.summary_paper_ids.insert(paper_id);
+        Ok(path)
+    }
+
+    pub(super) fn confirm_pending_summary(&mut self) -> Result<(), String> {
+        let Some((paper_id, content)) = self.ai.pending_summary.take() else {
+            return Ok(());
+        };
+        self.save_paper_summary(paper_id, &content)?;
+        self.set_notice(
+            NoticeKind::Success,
+            if self.language == Language::Chinese {
+                "已保存为 AI Markdown 总结文档（可在列表中点击 MD 图标查看，支持撤销）。"
+            } else {
+                "Saved AI Markdown summary (click MD icon in the list to view, undo available)."
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn discard_pending_summary(&mut self) {
+        self.ai.pending_summary = None;
+        self.set_notice(
+            NoticeKind::Info,
+            if self.language == Language::Chinese {
+                "已撤销本次待确认的 AI 总结。"
+            } else {
+                "Discarded pending AI summary."
+            },
+        );
+    }
+
+    pub(super) fn undo_last_summary(&mut self) -> Result<(), String> {
+        let Some((paper_id, prev)) = self.ai.last_summary_undo.take() else {
+            return Ok(());
+        };
+        let path = self.summary_path(paper_id);
+        match prev {
+            Some(old_text) => {
+                fs::write(&path, &old_text)
+                    .map_err(|e| format!("恢复上一版 Markdown 总结失败：{e}"))?;
+                self.ai.summary_paper_ids.insert(paper_id);
+                if self.ai.summary_viewer_paper_id == Some(paper_id) {
+                    self.ai.summary_viewer_draft = old_text;
+                }
+            }
+            None => {
+                let _ = fs::remove_file(&path);
+                self.ai.summary_paper_ids.remove(&paper_id);
+                if self.ai.summary_viewer_paper_id == Some(paper_id) {
+                    self.ai.summary_viewer_paper_id = None;
+                    self.ai.summary_viewer_draft.clear();
+                }
+            }
+        }
+        self.set_notice(
+            NoticeKind::Info,
+            if self.language == Language::Chinese {
+                "已撤销上次 AI Markdown 总结改动。"
+            } else {
+                "Undid last AI Markdown summary change."
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn delete_paper_summary(&mut self, paper_id: i64) -> Result<(), String> {
+        let path = self.summary_path(paper_id);
+        let prev = fs::read_to_string(&path).ok();
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("删除 Markdown 总结失败：{e}"))?;
+        }
+        self.ai.last_summary_undo = Some((paper_id, prev));
+        self.ai.summary_paper_ids.remove(&paper_id);
+        if self.ai.summary_viewer_paper_id == Some(paper_id) {
+            self.ai.summary_viewer_paper_id = None;
+            self.ai.summary_viewer_draft.clear();
+        }
+        self.set_notice(
+            NoticeKind::Info,
+            if self.language == Language::Chinese {
+                "已删除该文献的 Markdown 总结（可撤销）。"
+            } else {
+                "Deleted paper Markdown summary (undo available)."
+            },
+        );
+        Ok(())
+    }
+
+    /// One-time migration: extract legacy `【AI 论文总结】` blocks previously appended into
+    /// `papers.notes` into standalone `summaries/paper-{id}.md` files while preserving user notes.
+    pub(super) fn migrate_legacy_ai_summaries(&mut self) {
+        let rows: Vec<(i64, String)> = {
+            let Ok(mut stmt) = self
+                .db
+                .prepare("SELECT id, notes FROM papers WHERE notes LIKE '%【AI 论文总结】%'")
+            else {
+                return;
+            };
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .ok()
+                .map(|iter| iter.flatten().collect())
+                .unwrap_or_default()
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let dir = self.data_dir.join("summaries");
+        let _ = fs::create_dir_all(&dir);
+        for (pid, notes) in rows {
+            let Some(pos) = notes.find("【AI 论文总结】") else {
+                continue;
+            };
+            let before = notes[..pos].trim_end();
+            let summary_body = notes[pos..].trim();
+            if summary_body.is_empty() {
+                continue;
+            }
+            let path = self.summary_path(pid);
+            if !path.exists() {
+                let _ = fs::write(&path, summary_body);
+            }
+            let _ = self
+                .db
+                .execute("UPDATE papers SET notes=?1 WHERE id=?2", params![before, pid]);
+        }
+        self.refresh_summary_index();
+    }
+
+    pub(super) fn open_summary_viewer(&mut self, paper_id: i64) {
+        if let Some((pid, ref pending)) = self.ai.pending_summary {
+            if pid == paper_id {
+                self.ai.summary_viewer_paper_id = Some(paper_id);
+                self.ai.summary_viewer_draft = pending.clone();
+                self.ai.summary_viewer_edit_mode = false;
+                return;
+            }
+        }
+        if let Some(content) = self.read_paper_summary(paper_id) {
+            self.ai.summary_viewer_paper_id = Some(paper_id);
+            self.ai.summary_viewer_draft = content;
+            self.ai.summary_viewer_edit_mode = false;
+        } else {
+            self.ai.summary_viewer_paper_id = Some(paper_id);
+            self.ai.summary_viewer_draft.clear();
+            self.ai.summary_viewer_edit_mode = true;
+        }
     }
 }

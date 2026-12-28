@@ -47,20 +47,26 @@ impl PaperApp {
                         egui::RichText::new("+").size(14.0).strong().color(p.muted),
                         |ui| {
                             if ui.button(if zh { "创建群组" } else { "Create group" }).clicked() {
-                                self.lan.dialog = Some(Dialog::Create(String::new()));
+                                self.lan.health_feedback = None;
+                                self.lan.dialog = Some(Dialog::Create {
+                                    name: String::new(),
+                                    use_cloud: true,
+                                    server_addr: self.cloud_server_addr.clone(),
+                                    server_key: String::new(),
+                                });
                                 ui.close_menu();
                             }
                             if ui.button(if zh { "加入群组" } else { "Join group" }).clicked() {
-                                self.lan.join_dialog(None);
+                                self.lan.join_dialog(None, &self.cloud_server_addr);
                                 ui.close_menu();
                             }
                         },
                     )
                     .response
                     .on_hover_text(if zh {
-                        "创建或加入局域网共读群组"
+                        "创建或加入云端/局域网共读群组"
                     } else {
-                        "Create or join a LAN reading group"
+                        "Create or join a cloud or LAN reading group"
                     });
                 });
                 let (rect, resp) = ui.allocate_exact_size(
@@ -151,8 +157,36 @@ impl PaperApp {
                     self.lan.dialog = Some(Dialog::Info(g.id.clone()));
                     ui.close_menu();
                 }
-                if g.role == "member" && ui.button("更新地址并重连").clicked() {
-                    self.lan.join_dialog(Some(&g));
+                if ui.button("修改本群用户名…").clicked() {
+                    let current = self
+                        .group_nicknames
+                        .get(&g.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.lan.dialog = Some(Dialog::GroupNickname {
+                        group_id: g.id.clone(),
+                        name: current,
+                    });
+                    ui.close_menu();
+                }
+                if matches!(g.role.as_str(), "member" | "cloud_host")
+                    && ui.button("更新地址并重连").clicked()
+                {
+                    self.lan.join_dialog(Some(&g), &self.cloud_server_addr);
+                    ui.close_menu();
+                }
+                ui.separator();
+                let is_owner = matches!(g.role.as_str(), "host" | "cloud_host");
+                let label = if is_owner {
+                    "解散群组…"
+                } else {
+                    "退出群组…"
+                };
+                if ui
+                    .button(egui::RichText::new(label).color(p.error))
+                    .clicked()
+                {
+                    self.lan.dialog = Some(Dialog::Dissolve(g.id.clone()));
                     ui.close_menu();
                 }
             });
@@ -454,7 +488,11 @@ impl PaperApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(p.muted, &path);
                     ui.separator();
-                    ui.weak(if g.role == "host" { "群主" } else { "成员" });
+                    ui.weak(match g.role.as_str() {
+                        "cloud_host" => "云端群主",
+                        "host" => "群主",
+                        _ => "成员",
+                    });
                     if let Some(members) = self.lan.members.get(&g.id) {
                         ui.label(format!("{} 人在线", members.len()));
                         for member in members {
@@ -549,7 +587,7 @@ impl PaperApp {
                                     ui,
                                     p,
                                     paper,
-                                    g.role == "host"
+                                    matches!(g.role.as_str(), "host" | "cloud_host")
                                         || self.identity.user_id == paper.uploaded_by_id,
                                 );
                             });

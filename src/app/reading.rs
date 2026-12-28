@@ -337,6 +337,12 @@ impl PaperApp {
             })
             .collect();
 
+        let group_identity = self
+            .reader
+            .as_ref()
+            .and_then(|r| r.view.group_id.as_deref())
+            .map(|g| self.identity_for_group(g))
+            .unwrap_or_else(|| self.identity.clone());
         let (mut action, reader_sha, reader_paper_key) = {
             let Some(reader) = self.reader.as_mut() else {
                 return;
@@ -352,7 +358,7 @@ impl PaperApp {
                 };
             let display_models = self.ai.display_models();
             let data = ReaderContent {
-                identity: &self.identity,
+                identity: &group_identity,
                 annotations: &reader.annotations,
                 chat_messages: &reader.messages,
                 online_members: reader
@@ -361,10 +367,10 @@ impl PaperApp {
                     .as_ref()
                     .and_then(|g| self.lan.members.get(g))
                     .map_or(&[], Vec::as_slice),
-                can_moderate: self
-                    .groups
-                    .iter()
-                    .any(|g| Some(&g.id) == reader.view.group_id.as_ref() && g.role == "host"),
+                can_moderate: self.groups.iter().any(|g| {
+                    Some(&g.id) == reader.view.group_id.as_ref()
+                        && matches!(g.role.as_str(), "host" | "cloud_host")
+                }),
                 ai_messages,
                 ai_ready,
                 ai_busy,

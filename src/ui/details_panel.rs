@@ -150,11 +150,21 @@ impl PaperApp {
         });
         ui.add_space(6.0);
         let mut trigger_online_search = false;
+        let mut open_batch_modal = false;
+        let mut open_summary_id: Option<i64> = None;
+        let mut confirm_summary = false;
+        let mut discard_summary = false;
+        let mut undo_summary = false;
         let mut summary = None;
         let is_dirty = self.selected_is_dirty();
+        let has_batch_running = self.batch_enrich.is_some();
+        let pending_summary_clone = self.ai.pending_summary.clone();
+        let last_summary_undo_id = self.ai.last_summary_undo.as_ref().map(|(pid, _)| *pid);
         if let Some(paper) = &mut self.selected {
             let can_search_online = !self.searching_online
+                && !has_batch_running
                 && (!paper.doi.trim().is_empty()
+                    || !paper.pdf_path.trim().is_empty()
                     || (!paper.title.trim().is_empty()
                         && !paper.title.trim().eq_ignore_ascii_case("untitled paper")));
             let online_label = if self.searching_online {
@@ -168,32 +178,60 @@ impl PaperApp {
             } else {
                 "Fetch Metadata"
             };
-            if secondary_button_state(
-                ui,
-                &p,
-                online_label,
-                can_search_online,
-                Some(if self.searching_online {
-                    if is_zh {
-                        "正在联网检索中，请稍候"
+            ui.horizontal_wrapped(|ui| {
+                if secondary_button_state(
+                    ui,
+                    &p,
+                    online_label,
+                    can_search_online,
+                    Some(if self.searching_online {
+                        if is_zh {
+                            "正在联网检索中，请稍候"
+                        } else {
+                            "Search in progress"
+                        }
+                    } else if has_batch_running {
+                        if is_zh {
+                            "批量补全正在进行中"
+                        } else {
+                            "Batch enrichment in progress"
+                        }
+                    } else if is_zh {
+                        "请先填写标题、DOI 或关联 PDF"
                     } else {
-                        "Search in progress"
-                    }
-                } else if is_zh {
-                    "请先填写标题或 DOI"
+                        "Enter a title, DOI, or attach a PDF first"
+                    }),
+                )
+                .on_hover_text(if is_zh {
+                    "按 DOI、arXiv ID 或标题联网检索，自动补全并更新标题、作者、期刊、年份与摘要"
                 } else {
-                    "Enter a title or DOI first"
-                }),
-            )
-            .on_hover_text(if is_zh {
-                "按 DOI 或标题联网检索 OpenAlex + Crossref，自动补全作者、期刊、年份、DOI 与摘要"
-            } else {
-                "Search OpenAlex & Crossref by DOI or title to fill authors, journal, year, DOI & abstract"
-            })
-            .clicked()
-            {
-                trigger_online_search = true;
-            }
+                    "Search online by DOI, arXiv ID, or title to update title, authors, venue, year & abstract"
+                })
+                .clicked()
+                {
+                    trigger_online_search = true;
+                }
+                if secondary_button_state(
+                    ui,
+                    &p,
+                    if is_zh { "批量补全…" } else { "Batch Enrich…" },
+                    !has_batch_running && !self.searching_online,
+                    Some(if is_zh {
+                        "联网补全任务正在运行中"
+                    } else {
+                        "Enrichment already running"
+                    }),
+                )
+                .on_hover_text(if is_zh {
+                    "对全部文献、当前勾选项或指定合集批量联网补全元数据（状态栏实时显示进度）"
+                } else {
+                    "Batch fetch metadata for all papers, selected papers, or a specific collection"
+                })
+                .clicked()
+                {
+                    open_batch_modal = true;
+                }
+            });
             ui.add_space(6.0);
             ui.label(
                 egui::RichText::new(tr(self.language, "title"))
@@ -318,58 +356,6 @@ impl PaperApp {
                     }
                 });
             });
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 24.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    ui.label(
-                        egui::RichText::new(tr(self.language, "status"))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    egui::ComboBox::from_id_salt("reading_status")
-                        .selected_text(match paper.reading_status.as_str() {
-                            "To read" => tr(self.language, "status_to_read"),
-                            "Reading" => tr(self.language, "status_reading"),
-                            _ => tr(self.language, "status_read"),
-                        })
-                        .width(78.0)
-                        .show_ui(ui, |ui| {
-                            for (status, key) in [
-                                ("To read", "status_to_read"),
-                                ("Reading", "status_reading"),
-                                ("Read", "status_read"),
-                            ] {
-                                ui.selectable_value(
-                                    &mut paper.reading_status,
-                                    status.to_owned(),
-                                    tr(self.language, key),
-                                );
-                            }
-                        });
-                    ui.label(
-                        egui::RichText::new(tr(self.language, "rating"))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    ui.spacing_mut().item_spacing.x = 1.0;
-                    for value in 1..=5 {
-                        let filled = paper.rating >= value;
-                        if ui
-                            .selectable_label(
-                                false,
-                                egui::RichText::new(if filled { "★" } else { "☆" }).color(
-                                    if filled { p.warning } else { p.muted_soft },
-                                ),
-                            )
-                            .clicked()
-                        {
-                            paper.rating = if paper.rating == value { 0 } else { value };
-                        }
-                    }
-                },
-            );
             ui.label(
                 egui::RichText::new(tr(self.language, "tags"))
                     .size(12.0)
@@ -384,52 +370,183 @@ impl PaperApp {
                         "Comma-separated tags…"
                     }),
             );
-            ui.allocate_ui_with_layout(
-                egui::vec2(ui.available_width(), 28.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.label(
-                        egui::RichText::new(tr(self.language, "notes"))
-                            .size(12.0)
-                            .color(p.muted),
-                    );
-                    let ready = self.ai.job.is_none()
-                        && !self.show_trash
-                        && !(paper.title.trim().is_empty()
-                            && paper.abstract_text.trim().is_empty()
-                            && paper.pdf_path.trim().is_empty());
-                    if secondary_button_state(
-                        ui,
-                        &p,
-                        if is_zh {
-                            "AI 总结全文"
+            let has_md_summary = self.ai.summary_paper_ids.contains(&paper.id);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(tr(self.language, "notes"))
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                let ready = self.ai.job.is_none()
+                    && !self.show_trash
+                    && !(paper.title.trim().is_empty()
+                        && paper.abstract_text.trim().is_empty()
+                        && paper.pdf_path.trim().is_empty());
+                if secondary_button_state(
+                    ui,
+                    &p,
+                    if is_zh {
+                        "AI 总结全文"
+                    } else {
+                        "AI Summarize"
+                    },
+                    ready,
+                    Some("请检查论文内容或正在运行的任务"),
+                )
+                .on_hover_text(if is_zh {
+                    "读取整篇 PDF 正文，生成独立 Markdown 总结文档（预览后可确认保存或撤销）"
+                } else {
+                    "Read full PDF text and generate a standalone Markdown summary with confirm/undo"
+                })
+                .clicked()
+                {
+                    summary = Some(paper.clone());
+                }
+                if has_md_summary {
+                    if secondary_button(ui, &p, if is_zh { "MD 总结" } else { "MD Summary" })
+                        .on_hover_text(if is_zh {
+                            "打开该文献的 Markdown 总结预览与编辑器"
                         } else {
-                            "AI Summarize Full Paper"
-                        },
-                        ready,
-                        Some("请检查论文内容或正在运行的任务"),
-                    )
-                    .on_hover_text(if is_zh {
-                        "读取整篇 PDF 正文，按「设置 -> AI 模型与 API」中的提示词生成总结并追加到笔记"
-                    } else {
-                        "Read full PDF text and summarize into notes using your custom prompt in Settings"
-                    })
-                    .clicked()
+                            "Open Markdown summary preview & editor"
+                        })
+                        .clicked()
                     {
-                        summary = Some(paper.clone());
+                        open_summary_id = Some(paper.id);
                     }
-                },
-            );
-            ui.add(
-                egui::TextEdit::multiline(&mut paper.notes)
-                    .desired_width(input_w)
-                    .desired_rows(4)
-                    .hint_text(if is_zh {
-                        "记录想法、摘录和后续问题…"
-                    } else {
-                        "Ideas, quotes, and follow-up questions…"
-                    }),
-            );
+                }
+                if last_summary_undo_id == Some(paper.id)
+                    && pending_summary_clone.as_ref().map(|(pid, _)| *pid) != Some(paper.id)
+                {
+                    if ui
+                        .small_button(if is_zh { "撤销总结" } else { "Undo MD" })
+                        .clicked()
+                    {
+                        undo_summary = true;
+                    }
+                }
+                if !paper.notes.trim().is_empty() {
+                    if ui
+                        .small_button(if self.notes_preview_mode {
+                            if is_zh { "编辑" } else { "Edit" }
+                        } else if is_zh {
+                            "预览"
+                        } else {
+                            "Preview"
+                        })
+                        .clicked()
+                    {
+                        self.notes_preview_mode = !self.notes_preview_mode;
+                    }
+                }
+            });
+            // Pending AI Markdown summary preview card with Confirm & Undo buttons
+            if let Some((pid, ref pending_md)) = pending_summary_clone {
+                if pid == paper.id {
+                    egui::Frame::NONE
+                        .fill(p.primary_tint)
+                        .stroke(egui::Stroke::new(1.0_f32, p.primary))
+                        .corner_radius(egui::CornerRadius::same(8))
+                        .inner_margin(egui::Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width((input_w - 16.0).max(160.0));
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(if is_zh {
+                                        "AI 总结预览（待确认）"
+                                    } else {
+                                        "AI Summary Preview (Pending)"
+                                    })
+                                    .size(12.0)
+                                    .strong()
+                                    .color(p.primary),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .small_button(if is_zh {
+                                                "放大查看"
+                                            } else {
+                                                "Expand"
+                                            })
+                                            .clicked()
+                                        {
+                                            open_summary_id = Some(pid);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            egui::ScrollArea::vertical()
+                                .id_salt(("pending_summary_scroll", pid))
+                                .max_height(180.0)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    crate::theme::render_markdown_notes(ui, &p, pending_md);
+                                });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if primary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "确认保存为 MD"
+                                    } else {
+                                        "Confirm & Save MD"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    confirm_summary = true;
+                                }
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "撤销" } else { "Discard" },
+                                )
+                                .clicked()
+                                {
+                                    discard_summary = true;
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+            }
+            // Fixed-max-height scrollable Personal Notes (Markdown preview or edit)
+            egui::Frame::NONE
+                .fill(p.surface_input)
+                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 6))
+                .show(ui, |ui| {
+                    ui.set_width((input_w - 12.0).max(160.0));
+                    egui::ScrollArea::vertical()
+                        .id_salt(("notes_scroll", paper.id))
+                        .max_height(150.0)
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                        )
+                        .show(ui, |ui| {
+                            if self.notes_preview_mode && !paper.notes.trim().is_empty() {
+                                crate::theme::render_markdown_notes(ui, &p, &paper.notes);
+                            } else {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut paper.notes)
+                                        .frame(false)
+                                        .desired_width(ui.available_width())
+                                        .desired_rows(4)
+                                        .hint_text(if is_zh {
+                                            "记录想法、摘录和后续问题…"
+                                        } else {
+                                            "Ideas, quotes, and follow-up questions…"
+                                        }),
+                                );
+                            }
+                        });
+                });
             ui.label(
                 egui::RichText::new(tr(self.language, "abstract"))
                     .size(12.0)
@@ -643,8 +760,34 @@ impl PaperApp {
         if let Some(paper) = summary {
             self.summarize(paper);
         }
+        if confirm_summary {
+            if let Err(err) = self.confirm_pending_summary() {
+                self.set_notice(NoticeKind::Error, err);
+            }
+        }
+        if discard_summary {
+            self.discard_pending_summary();
+        }
+        if undo_summary {
+            if let Err(err) = self.undo_last_summary() {
+                self.set_notice(NoticeKind::Error, err);
+            }
+        }
+        if let Some(pid) = open_summary_id {
+            self.open_summary_viewer(pid);
+        }
         if trigger_online_search {
             self.start_online_metadata_search();
+        }
+        if open_batch_modal {
+            self.batch_enrich_scope = if !self.selected_ids.is_empty() {
+                BatchEnrichScope::Selected
+            } else if let Some(cid) = self.selected_collection {
+                BatchEnrichScope::Collection(cid)
+            } else {
+                BatchEnrichScope::All
+            };
+            self.show_batch_enrich_modal = true;
         }
         if let Some(id) = saved_id {
             match self.save_selected() {

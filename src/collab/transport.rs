@@ -65,26 +65,35 @@ pub(super) mod local {
     }
 }
 
-pub(super) async fn connect(addr: &str) -> Result<Box<dyn Stream>, String> {
-    let addr: SocketAddr = addr.parse().map_err(|_| "群组地址格式错误。")?;
+pub(super) async fn connect(host_port: &str) -> Result<Box<dyn Stream>, String> {
+    let trimmed = host_port.trim();
+    if trimmed.is_empty() {
+        return Err("群组地址格式错误。".into());
+    }
     #[cfg(windows)]
-    if addr.ip().is_loopback() {
-        use tokio::net::windows::named_pipe::ClientOptions;
-        // ERROR_PIPE_BUSY is transient during simultaneous HTTP and WS opens.
-        for _ in 0..100 {
-            match ClientOptions::new().open(pipe(addr.port())) {
-                Ok(client) => return Ok(Box::new(client)),
-                Err(e) if e.raw_os_error() == Some(231) => {
-                    tokio::time::sleep(Duration::from_millis(10)).await
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        if addr.ip().is_loopback() {
+            use tokio::net::windows::named_pipe::ClientOptions;
+            // ERROR_PIPE_BUSY is transient during simultaneous HTTP and WS opens.
+            for _ in 0..100 {
+                match ClientOptions::new().open(pipe(addr.port())) {
+                    Ok(client) => return Ok(Box::new(client)),
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await
+                    }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
         }
     }
-    let socket = tokio::time::timeout(Duration::from_secs(6), tokio::net::TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("无法连接 {addr}，请检查群主地址与局域网。"))?
-        .map_err(|e| format!("连接群主失败：{e}"))?;
+    // Supports IPv4:port, [IPv6]:port, and DNS hostnames like lab.example.com:19876.
+    let socket = tokio::time::timeout(
+        Duration::from_secs(8),
+        tokio::net::TcpStream::connect(trimmed),
+    )
+    .await
+    .map_err(|_| format!("无法连接 {trimmed}，请检查服务器地址、端口防火墙与网络。"))?
+    .map_err(|e| format!("连接服务器失败（{trimmed}）：{e}"))?;
     let _ = socket.set_nodelay(true);
     Ok(Box::new(socket))
 }

@@ -365,14 +365,14 @@ impl PaperApp {
                                         self.settings_tab = SettingsTab::Reader;
                                     }
                                     if matches_q(
-                                        "共读 身份 昵称 颜色",
-                                        "profile identity nickname color",
+                                        "账号 登录 注册 云端 共读 身份 昵称 用户名 颜色",
+                                        "account login register cloud profile identity nickname color",
                                     ) && sidebar_nav_item(
                                         ui,
                                         &p,
                                         Icon::Bookmark,
                                         self.settings_tab == SettingsTab::Profile,
-                                        if is_zh { "共读身份" } else { "Profile" },
+                                        if is_zh { "账号与群组身份" } else { "Account & Profile" },
                                         None,
                                     )
                                     .clicked()
@@ -463,7 +463,7 @@ impl PaperApp {
                         },
                     );
 
-                    // Bottom profile badge (exact Antigravity bottom-left avatar style)
+                    // Bottom profile & cloud account badge (clickable, Antigravity bottom-left style)
                     let badge_rect = egui::Rect::from_min_max(
                         egui::pos2(rail_inner.min.x, rail_inner.max.y - badge_h),
                         rail_inner.max,
@@ -473,9 +473,29 @@ impl PaperApp {
                         badge_rect.min.y,
                         egui::Stroke::new(1.0_f32, p.hairline),
                     );
+                    let badge_click_rect = badge_rect.shrink2(egui::vec2(0.0, 4.0));
+                    let badge_resp = ui.interact(
+                        badge_click_rect,
+                        ui.id().with("settings_bottom_account_badge"),
+                        egui::Sense::click(),
+                    );
+                    if badge_resp.hovered() || self.settings_tab == SettingsTab::Profile {
+                        ui.painter().rect_filled(
+                            badge_click_rect,
+                            egui::CornerRadius::same(8),
+                            if self.settings_tab == SettingsTab::Profile {
+                                p.surface_card
+                            } else {
+                                p.surface_card.gamma_multiply(0.6)
+                            },
+                        );
+                    }
+                    if badge_resp.clicked() {
+                        self.settings_tab = SettingsTab::Profile;
+                    }
                     ui.scope_builder(
                         egui::UiBuilder::new()
-                            .max_rect(badge_rect.shrink2(egui::vec2(2.0, 6.0)))
+                            .max_rect(badge_rect.shrink2(egui::vec2(6.0, 6.0)))
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         |ui| {
                             ui.set_clip_rect(badge_rect);
@@ -486,9 +506,14 @@ impl PaperApp {
                             );
                             let av_col = parse_hex_color(&self.identity.user_color);
                             ui.painter().circle_filled(av.center(), 14.0, av_col);
-                            let initial: String = self
-                                .identity
-                                .user_name
+                            let initial_src = if !self.cloud_auth_token.is_empty()
+                                && !self.cloud_username.is_empty()
+                            {
+                                self.cloud_username.as_str()
+                            } else {
+                                self.identity.user_name.as_str()
+                            };
+                            let initial: String = initial_src
                                 .chars()
                                 .next()
                                 .map(|c| c.to_uppercase().to_string())
@@ -502,17 +527,37 @@ impl PaperApp {
                             );
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 1.0;
+                                let top_name = if !self.cloud_auth_token.is_empty() {
+                                    self.cloud_username.as_str()
+                                } else {
+                                    self.identity.user_name.as_str()
+                                };
                                 ui.label(
-                                    egui::RichText::new(&self.identity.user_name)
+                                    egui::RichText::new(top_name)
                                         .strong()
                                         .size(12.5)
                                         .color(p.ink),
                                 );
-                                ui.label(
-                                    egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
+                                if !self.cloud_auth_token.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "已登录 · {}",
+                                            self.cloud_server_addr
+                                        ))
                                         .size(10.5)
-                                        .color(p.muted_soft),
-                                );
+                                        .color(p.success),
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(if is_zh {
+                                            "点击登录云端账号"
+                                        } else {
+                                            "Sign in to cloud"
+                                        })
+                                        .size(10.5)
+                                        .color(p.primary),
+                                    );
+                                }
                             });
                         },
                     );
@@ -929,6 +974,440 @@ impl PaperApp {
                         ),
                         Err(err) => self.set_notice(NoticeKind::Error, err),
                     }
+                }
+            }
+        }
+        if self.show_batch_enrich_modal {
+            if esc {
+                self.show_batch_enrich_modal = false;
+            } else {
+                let mut open = true;
+                let mut start_now = false;
+                let mut cancel = false;
+                egui::Window::new(if is_zh {
+                    "批量联网补全信息"
+                } else {
+                    "Batch Online Metadata Enrichment"
+                })
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            "选择要联网补全标题、作者、期刊、DOI 与摘要的文献范围："
+                        } else {
+                            "Choose which papers to enrich from online scholarly sources:"
+                        })
+                        .size(12.5)
+                        .color(p.muted),
+                    );
+                    ui.add_space(8.0);
+                    let all_active = matches!(self.batch_enrich_scope, BatchEnrichScope::All);
+                    if ui
+                        .radio(
+                            all_active,
+                            if is_zh {
+                                format!("全部文献（共 {} 篇）", self.counts.all)
+                            } else {
+                                format!("All papers ({})", self.counts.all)
+                            },
+                        )
+                        .clicked()
+                    {
+                        self.batch_enrich_scope = BatchEnrichScope::All;
+                    }
+                    let sel_count = self.selected_ids.len();
+                    let sel_active = matches!(self.batch_enrich_scope, BatchEnrichScope::Selected);
+                    ui.add_enabled_ui(sel_count > 0, |ui| {
+                        if ui
+                            .radio(
+                                sel_active,
+                                if is_zh {
+                                    format!("当前已勾选文献（{sel_count} 篇）")
+                                } else {
+                                    format!("Selected papers ({sel_count})")
+                                },
+                            )
+                            .clicked()
+                        {
+                            self.batch_enrich_scope = BatchEnrichScope::Selected;
+                        }
+                    });
+                    if !self.collections.is_empty() {
+                        let col_active =
+                            matches!(self.batch_enrich_scope, BatchEnrichScope::Collection(_));
+                        let current_cid = match self.batch_enrich_scope {
+                            BatchEnrichScope::Collection(cid) => cid,
+                            _ => self
+                                .selected_collection
+                                .unwrap_or(self.collections[0].id),
+                        };
+                        ui.horizontal(|ui| {
+                            if ui
+                                .radio(
+                                    col_active,
+                                    if is_zh { "指定合集：" } else { "Collection:" },
+                                )
+                                .clicked()
+                            {
+                                self.batch_enrich_scope =
+                                    BatchEnrichScope::Collection(current_cid);
+                            }
+                            let selected_label = self.collection_full_path(current_cid);
+                            egui::ComboBox::from_id_salt("batch_enrich_col_picker")
+                                .selected_text(selected_label)
+                                .width(200.0)
+                                .show_ui(ui, |ui| {
+                                    let cols = self.collections.clone();
+                                    for col in cols {
+                                        let label = self.collection_full_path(col.id);
+                                        if ui
+                                            .selectable_label(
+                                                self.batch_enrich_scope
+                                                    == BatchEnrichScope::Collection(col.id),
+                                                label,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.batch_enrich_scope =
+                                                BatchEnrichScope::Collection(col.id);
+                                        }
+                                    }
+                                });
+                        });
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let cb = clean_checkbox(ui, &p, self.batch_enrich_skip_complete, false);
+                        let lbl = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(if is_zh {
+                                    "跳过已有 DOI、作者、摘要且标题正常的文献"
+                                } else {
+                                    "Skip papers that already have DOI, authors, abstract & clean title"
+                                })
+                                .size(12.0)
+                                .color(p.body),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        if cb.clicked() || lbl.clicked() {
+                            self.batch_enrich_skip_complete = !self.batch_enrich_skip_complete;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let target_count = self
+                        .papers_for_batch_enrich(&self.batch_enrich_scope)
+                        .len();
+                    ui.label(
+                        egui::RichText::new(if is_zh {
+                            format!("预计处理 {target_count} 篇文献，补全进度将在底部状态栏实时显示。")
+                        } else {
+                            format!("Will process {target_count} papers; progress is shown in the bottom status bar.")
+                        })
+                        .size(11.5)
+                        .color(p.muted),
+                    );
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if primary_button_state(
+                            ui,
+                            &p,
+                            if is_zh { "开始补全" } else { "Start" },
+                            target_count > 0 && self.batch_enrich.is_none(),
+                            Some(if is_zh {
+                                "当前范围内没有可处理的文献"
+                            } else {
+                                "No papers to enrich"
+                            }),
+                            None,
+                        )
+                        .clicked()
+                        {
+                            start_now = true;
+                        }
+                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
+                });
+                if start_now {
+                    let scope = self.batch_enrich_scope.clone();
+                    self.show_batch_enrich_modal = false;
+                    self.start_batch_online_enrich(scope);
+                } else if cancel || !open {
+                    self.show_batch_enrich_modal = false;
+                }
+            }
+        }
+        if let Some(paper_id) = self.ai.summary_viewer_paper_id {
+            if esc {
+                self.ai.summary_viewer_paper_id = None;
+                self.ai.summary_viewer_edit_mode = false;
+            } else {
+                let is_pending = self
+                    .ai
+                    .pending_summary
+                    .as_ref()
+                    .is_some_and(|(pid, _)| *pid == paper_id);
+                let paper_title = self
+                    .papers
+                    .iter()
+                    .find(|item| item.id == paper_id)
+                    .or_else(|| self.selected.as_ref().filter(|item| item.id == paper_id))
+                    .map(|item| item.title.clone())
+                    .unwrap_or_else(|| format!("Paper #{paper_id}"));
+                let md_path = self.summary_path(paper_id);
+                let can_undo_md = self.ai.last_summary_undo.is_some();
+                let mut open = true;
+                let mut do_confirm = false;
+                let mut do_discard = false;
+                let mut do_save_edit = false;
+                let mut do_delete = false;
+                let mut do_undo = false;
+                let mut do_open_external = false;
+                let mut do_copy = false;
+                let mut do_ai_generate = false;
+                let target_paper = self
+                    .papers
+                    .iter()
+                    .find(|item| item.id == paper_id)
+                    .or_else(|| self.selected.as_ref().filter(|item| item.id == paper_id))
+                    .cloned();
+                egui::Window::new(if is_zh {
+                    if is_pending {
+                        "AI Markdown 总结预览（待确认）"
+                    } else {
+                        "AI Markdown 总结文档"
+                    }
+                } else if is_pending {
+                    "AI Markdown Summary (Pending)"
+                } else {
+                    "AI Markdown Summary"
+                })
+                .order(egui::Order::Foreground)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(640.0)
+                .default_height(500.0)
+                .open(&mut open)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(&paper_title)
+                            .size(14.0)
+                            .strong()
+                            .color(p.ink),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        if !is_pending {
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if self.ai.summary_viewer_edit_mode {
+                                    if is_zh { "预览排版" } else { "Preview" }
+                                } else if is_zh {
+                                    "编辑源码"
+                                } else {
+                                    "Edit Markdown"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.ai.summary_viewer_edit_mode =
+                                    !self.ai.summary_viewer_edit_mode;
+                            }
+                            if self.ai.summary_viewer_edit_mode
+                                && primary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "保存修改" } else { "Save" },
+                                )
+                                .clicked()
+                            {
+                                do_save_edit = true;
+                            }
+                            if self.ai.job.is_none() && target_paper.is_some() {
+                                if secondary_button(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "AI 生成总结"
+                                    } else {
+                                        "AI Summarize"
+                                    },
+                                )
+                                .clicked()
+                                {
+                                    do_ai_generate = true;
+                                }
+                            }
+                        }
+                        if secondary_button(
+                            ui,
+                            &p,
+                            if is_zh { "复制 Markdown" } else { "Copy" },
+                        )
+                        .clicked()
+                        {
+                            do_copy = true;
+                        }
+                        if !is_pending && md_path.exists() {
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if is_zh { "外部打开 .md" } else { "Open .md" },
+                            )
+                            .clicked()
+                            {
+                                do_open_external = true;
+                            }
+                        }
+                        if can_undo_md {
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if is_zh { "撤销上次改动" } else { "Undo" },
+                            )
+                            .clicked()
+                            {
+                                do_undo = true;
+                            }
+                        }
+                        if !is_pending
+                            && danger_button(
+                                ui,
+                                &p,
+                                if is_zh { "删除总结" } else { "Delete" },
+                            )
+                            .clicked()
+                        {
+                            do_delete = true;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    egui::Frame::NONE
+                        .fill(p.surface_input)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                        .corner_radius(egui::CornerRadius::same(10))
+                        .inner_margin(egui::Margin::symmetric(14, 12))
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt(("summary_viewer_scroll", paper_id))
+                                .max_height(380.0)
+                                .scroll_bar_visibility(
+                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
+                                )
+                                .show(ui, |ui| {
+                                    ui.set_min_width(580.0);
+                                    if self.ai.summary_viewer_edit_mode && !is_pending {
+                                        ui.add(
+                                            egui::TextEdit::multiline(
+                                                &mut self.ai.summary_viewer_draft,
+                                            )
+                                            .frame(false)
+                                            .desired_width(ui.available_width())
+                                            .desired_rows(18),
+                                        );
+                                    } else {
+                                        crate::theme::render_markdown_notes(
+                                            ui,
+                                            &p,
+                                            &self.ai.summary_viewer_draft,
+                                        );
+                                    }
+                                });
+                        });
+                    if is_pending {
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if primary_button(
+                                ui,
+                                &p,
+                                if is_zh {
+                                    "确认保存为 MD"
+                                } else {
+                                    "Confirm & Save MD"
+                                },
+                            )
+                            .clicked()
+                            {
+                                do_confirm = true;
+                            }
+                            if secondary_button(
+                                ui,
+                                &p,
+                                if is_zh { "撤销放弃" } else { "Discard" },
+                            )
+                            .clicked()
+                            {
+                                do_discard = true;
+                            }
+                        });
+                    }
+                });
+                if do_copy {
+                    ctx.copy_text(self.ai.summary_viewer_draft.clone());
+                    self.set_notice(
+                        NoticeKind::Success,
+                        if is_zh {
+                            "已复制 Markdown 总结到剪贴板。"
+                        } else {
+                            "Copied Markdown summary."
+                        },
+                    );
+                }
+                if do_open_external {
+                    if let Err(err) = open::that(&md_path) {
+                        self.set_notice(NoticeKind::Error, format!("打开 .md 文件失败：{err}"));
+                    }
+                }
+                if do_ai_generate {
+                    if let Some(paper) = target_paper {
+                        self.ai.summary_viewer_paper_id = None;
+                        self.ai.summary_viewer_edit_mode = false;
+                        self.summarize(paper);
+                    }
+                }
+                if do_confirm {
+                    if let Err(err) = self.confirm_pending_summary() {
+                        self.set_notice(NoticeKind::Error, err);
+                    }
+                } else if do_discard {
+                    self.discard_pending_summary();
+                    self.ai.summary_viewer_paper_id = None;
+                } else if do_save_edit {
+                    let text = self.ai.summary_viewer_draft.clone();
+                    match self.save_paper_summary(paper_id, &text) {
+                        Ok(_) => {
+                            self.ai.summary_viewer_edit_mode = false;
+                            self.set_notice(
+                                NoticeKind::Success,
+                                if is_zh {
+                                    "已保存 Markdown 总结修改。"
+                                } else {
+                                    "Saved Markdown summary."
+                                },
+                            );
+                        }
+                        Err(err) => self.set_notice(NoticeKind::Error, err),
+                    }
+                } else if do_delete {
+                    if let Err(err) = self.delete_paper_summary(paper_id) {
+                        self.set_notice(NoticeKind::Error, err);
+                    }
+                } else if do_undo {
+                    if let Err(err) = self.undo_last_summary() {
+                        self.set_notice(NoticeKind::Error, err);
+                    }
+                } else if !open {
+                    self.ai.summary_viewer_paper_id = None;
+                    self.ai.summary_viewer_edit_mode = false;
                 }
             }
         }
@@ -1536,21 +2015,216 @@ impl PaperApp {
 
     fn settings_profile(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
         ui.label(
-            egui::RichText::new(if is_zh { "共读身份" } else { "Reading Profile" })
-                .size(21.0)
-                .strong()
-                .color(p.ink),
+            egui::RichText::new(if is_zh {
+                "账号与群组身份"
+            } else {
+                "Account & Group Profile"
+            })
+            .size(21.0)
+            .strong()
+            .color(p.ink),
         );
         ui.label(
             egui::RichText::new(if is_zh {
-                "设置在局域网群组与论文共读聊天室中展示的昵称和专属批注颜色。"
+                "管理云端登录账号（换电脑自动恢复群组）以及各群组独立的显示用户名与批注颜色。"
             } else {
-                "Customize your nickname and highlight color for LAN group co-reading."
+                "Manage your cloud login account and per-group display nicknames."
             })
             .size(12.5)
             .color(p.muted),
         );
-        ui.add_space(16.0);
+        ui.add_space(14.0);
+
+        // Card 1: Cloud Account (账号用户名 / 登录 / 注册 / 同步)
+        if !self.cloud_auth_draft.initialized {
+            self.cloud_auth_draft.server_addr = self.cloud_server_addr.clone();
+            self.cloud_auth_draft.username = self.cloud_username.clone();
+            self.cloud_auth_draft.display_name = self.identity.user_name.clone();
+            self.cloud_auth_draft.initialized = true;
+        }
+        egui::Frame::NONE
+            .fill(p.surface_input)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(12))
+            .inner_margin(egui::Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((w - 32.0).max(200.0));
+                section_header(
+                    ui,
+                    p,
+                    if is_zh {
+                        "云端账号（账号用户名）"
+                    } else {
+                        "CLOUD ACCOUNT"
+                    },
+                );
+                ui.add_space(8.0);
+                let logged_in = !self.cloud_auth_token.is_empty();
+                if logged_in {
+                    let cloud_count = self
+                        .groups
+                        .iter()
+                        .filter(|g| g.host_addr.contains("/g/"))
+                        .count();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!("账号用户名：{}", self.cloud_username))
+                                .strong()
+                                .size(13.5)
+                                .color(p.ink),
+                        );
+                        ui.colored_label(p.success, "已登录");
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "云服务器：{}  ·  已同步云端群组：{} 个",
+                            self.cloud_server_addr, cloud_count
+                        ))
+                        .size(12.0)
+                        .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    ui.weak("换电脑或重装软件后，使用同一账号用户名登录即可自动恢复所有云端群组与批注。");
+                    if let Some(res) = &self.lan.auth_feedback {
+                        ui.add_space(6.0);
+                        match res {
+                            Ok(ok) => ui.colored_label(p.success, ok),
+                            Err(err) => ui.colored_label(p.error, err),
+                        };
+                    }
+                    ui.add_space(10.0);
+                    let syncing = self.lan.jobs.contains_key("auth_sync");
+                    ui.horizontal(|ui| {
+                        if primary_button_state(
+                            ui,
+                            p,
+                            if syncing {
+                                "正在同步…"
+                            } else {
+                                "同步云端群组"
+                            },
+                            !syncing,
+                            None,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            self.sync_cloud_account_groups(false);
+                        }
+                        if secondary_button(ui, p, "退出登录").clicked() {
+                            self.cloud_logout();
+                            self.cloud_auth_draft.password.clear();
+                            self.cloud_auth_draft.confirm_password.clear();
+                        }
+                    });
+                } else {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .radio(!self.cloud_auth_draft.mode_register, "登录已有账号")
+                            .clicked()
+                        {
+                            self.cloud_auth_draft.mode_register = false;
+                            self.lan.auth_feedback = None;
+                        }
+                        if ui
+                            .radio(self.cloud_auth_draft.mode_register, "注册新账号")
+                            .clicked()
+                        {
+                            self.cloud_auth_draft.mode_register = true;
+                            self.lan.auth_feedback = None;
+                        }
+                    });
+                    ui.add_space(8.0);
+                    let mode_reg = self.cloud_auth_draft.mode_register;
+                    ui.label("云服务器地址（公网 IP:端口，默认 19876）");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cloud_auth_draft.server_addr)
+                            .hint_text("例如 47.100.225.6:19876")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("账号用户名（用于登录，3–32 位字母、数字或中文，不能含空格）");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.cloud_auth_draft.username)
+                            .hint_text("例如 zhangsan")
+                            .char_limit(32)
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label("密码（至少 6 位）");
+                    let pw_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.cloud_auth_draft.password)
+                            .password(true)
+                            .char_limit(128)
+                            .desired_width(f32::INFINITY),
+                    );
+                    let mut enter_submit = !mode_reg
+                        && pw_resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if mode_reg {
+                        ui.add_space(6.0);
+                        ui.label("确认密码");
+                        let cpw_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.cloud_auth_draft.confirm_password)
+                                .password(true)
+                                .char_limit(128)
+                                .desired_width(f32::INFINITY),
+                        );
+                        if cpw_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            enter_submit = true;
+                        }
+                    }
+                    if let Some(res) = &self.lan.auth_feedback {
+                        ui.add_space(6.0);
+                        match res {
+                            Ok(ok) => ui.colored_label(p.success, ok),
+                            Err(err) => ui.colored_label(p.error, err),
+                        };
+                    }
+                    ui.add_space(6.0);
+                    ui.weak(if mode_reg {
+                        "注册后会自动绑定本机已创建的云端群组；账号用户名仅用于登录，群组里显示的用户名可在下方分别设置。"
+                    } else {
+                        "登录后将自动恢复你在该服务器上创建和加入过的所有云端群组。"
+                    });
+                    ui.add_space(10.0);
+                    let busy = self.lan.jobs.contains_key("auth");
+                    let can_submit = !busy
+                        && !self.cloud_auth_draft.server_addr.trim().is_empty()
+                        && !self.cloud_auth_draft.username.trim().is_empty()
+                        && !self.cloud_auth_draft.password.is_empty()
+                        && (!mode_reg || !self.cloud_auth_draft.confirm_password.is_empty());
+                    let btn_text = if busy {
+                        if mode_reg { "正在注册…" } else { "正在登录…" }
+                    } else if mode_reg {
+                        "注册并登录"
+                    } else {
+                        "登录并同步群组"
+                    };
+                    if primary_button_state(ui, p, btn_text, can_submit, None, None).clicked()
+                        || (enter_submit && can_submit)
+                    {
+                        let addr = self.cloud_auth_draft.server_addr.clone();
+                        let uname = self.cloud_auth_draft.username.clone();
+                        let pw = self.cloud_auth_draft.password.clone();
+                        let cpw = self.cloud_auth_draft.confirm_password.clone();
+                        let dname = self.identity.user_name.clone();
+                        let res = if mode_reg {
+                            self.cloud_register(&addr, &uname, &pw, &cpw, &dname)
+                        } else {
+                            self.cloud_login(&addr, &uname, &pw)
+                        };
+                        if let Err(err) = res {
+                            self.lan.auth_feedback = Some(Err(err));
+                        }
+                    }
+                }
+            });
+
+        ui.add_space(12.0);
+        // Card 2: Default Group Display Name & Color (群组默认用户名)
         egui::Frame::NONE
             .fill(p.surface_input)
             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -1560,6 +2234,66 @@ impl PaperApp {
                 ui.set_width((w - 32.0).max(200.0));
                 self.identity_settings(ui, p, is_zh);
             });
+
+        // Card 3: Per-group custom nicknames
+        if !self.groups.is_empty() {
+            ui.add_space(12.0);
+            egui::Frame::NONE
+                .fill(p.surface_input)
+                .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                .corner_radius(egui::CornerRadius::same(12))
+                .inner_margin(egui::Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width((w - 32.0).max(200.0));
+                    section_header(
+                        ui,
+                        p,
+                        if is_zh {
+                            "各群组独立用户名"
+                        } else {
+                            "PER-GROUP NICKNAMES"
+                        },
+                    );
+                    ui.add_space(4.0);
+                    ui.weak("可为每个群组单独设置群内显示的用户名（留空则沿用上方默认群组用户名）。");
+                    ui.add_space(8.0);
+                    let groups = self.groups.clone();
+                    for g in groups {
+                        let custom = self.group_nicknames.get(&g.id).cloned().unwrap_or_default();
+                        let shown = if custom.trim().is_empty() {
+                            format!("{}（默认）", self.identity.user_name)
+                        } else {
+                            custom.clone()
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(&g.name)
+                                    .strong()
+                                    .size(12.5)
+                                    .color(p.ink),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if secondary_button(ui, p, "修改").clicked() {
+                                        self.show_settings_modal = false;
+                                        self.lan.dialog = Some(crate::app::lan::Dialog::GroupNickname {
+                                            group_id: g.id.clone(),
+                                            name: custom,
+                                        });
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(shown)
+                                            .size(12.0)
+                                            .color(p.muted),
+                                    );
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                    }
+                });
+        }
     }
 
     fn settings_wordcraft(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
@@ -2013,9 +2747,9 @@ impl PaperApp {
             ui,
             p,
             if zh {
-                "共读身份"
+                "默认群组用户名与批注颜色"
             } else {
-                "READING PROFILE"
+                "DEFAULT GROUP NICKNAME"
             },
         );
         ui.add_space(6.0);
@@ -2024,7 +2758,7 @@ impl PaperApp {
             .get_or_insert_with(|| self.identity.clone());
         let mut apply = false;
         ui.horizontal(|ui| {
-            ui.label(if zh { "昵称" } else { "Name" });
+            ui.label(if zh { "群组用户名" } else { "Group name" });
             ui.add(
                 egui::TextEdit::singleline(&mut draft.user_name)
                     .char_limit(40)
@@ -2038,7 +2772,7 @@ impl PaperApp {
             apply = secondary_button_state(
                 ui,
                 p,
-                if zh { "保存身份" } else { "Apply" },
+                if zh { "保存" } else { "Apply" },
                 !draft.user_name.trim().is_empty()
                     && (self.identity.user_name != draft.user_name
                         || self.identity.user_color != draft.user_color),
@@ -2051,7 +2785,7 @@ impl PaperApp {
             match self.apply_identity(&edited.user_name, &edited.user_color) {
                 Ok(()) => {
                     self.identity_draft = None;
-                    self.set_notice(NoticeKind::Success, "共读身份已保存。");
+                    self.set_notice(NoticeKind::Success, "默认群组用户名已保存。");
                 }
                 Err(e) => self.set_notice(NoticeKind::Error, e),
             }

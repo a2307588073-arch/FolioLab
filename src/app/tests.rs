@@ -393,3 +393,52 @@ fn mouse_tools_write_all_five_kinds_and_edit_a_sticky_note() {
         .iter()
         .any(|a| a.kind == "note" && a.comment == "revised" && a.version == 2));
 }
+
+#[test]
+fn batch_enrich_scopes_and_legacy_summary_migration() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.db
+        .execute(
+            "INSERT INTO papers(id, title, authors, year, journal, doi, abstract_text, notes)
+             VALUES (1, 'Complete Paper Title', 'Alice; Bob', '2025', 'CVPR', '10.1000/test', 'Long abstract text here.', 'my note\n\n【AI 论文总结】\n## 1. Summary'),
+                    (2, 'orcid_button-web', '', '2025', '', '', '', '')",
+            [],
+        )
+        .unwrap();
+    app.new_collection = "Vision".into();
+    app.add_collection().unwrap();
+    let cid = app.collections[0].id;
+    app.db
+        .execute(
+            "INSERT INTO paper_collections(paper_id, collection_id) VALUES (2, ?1)",
+            [cid],
+        )
+        .unwrap();
+    drop(app);
+
+    // Reopen triggers legacy AI summary migration automatically
+    let mut app = profile.open();
+    assert!(app.ai.summary_paper_ids.contains(&1));
+    assert_eq!(
+        app.read_paper_summary(1).as_deref(),
+        Some("【AI 论文总结】\n## 1. Summary")
+    );
+    assert_eq!(
+        app.papers.iter().find(|p| p.id == 1).unwrap().notes,
+        "my note"
+    );
+
+    // Default skip_complete = true skips paper 1 (complete) and keeps paper 2 (incomplete)
+    assert!(app.batch_enrich_skip_complete);
+    let all_pending = app.papers_for_batch_enrich(&BatchEnrichScope::All);
+    assert_eq!(all_pending.len(), 1);
+    assert_eq!(all_pending[0].id, 2);
+
+    // Disabling skip_complete returns both papers in All scope
+    app.batch_enrich_skip_complete = false;
+    assert_eq!(app.papers_for_batch_enrich(&BatchEnrichScope::All).len(), 2);
+    let col_papers = app.papers_for_batch_enrich(&BatchEnrichScope::Collection(cid));
+    assert_eq!(col_papers.len(), 1);
+    assert_eq!(col_papers[0].id, 2);
+}

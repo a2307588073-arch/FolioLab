@@ -1,7 +1,10 @@
 use super::*;
 use crate::collab::{
     client::{self, CollabConnection, Incoming},
-    protocol::{DiscoveredGroup, JoinRequest, OnlineMember, SyncPayload, WsMessage},
+    protocol::{
+        AuthLoginRequest, AuthProfileRequest, AuthRegisterRequest, AuthResponse,
+        CreateGroupRequest, DiscoveredGroup, JoinRequest, OnlineMember, SyncPayload, WsMessage,
+    },
     server::{self, RunningHub},
 };
 use crate::database::shared;
@@ -10,7 +13,17 @@ use std::sync::{atomic::AtomicU64, Arc};
 use uuid::Uuid;
 
 pub(in crate::app) enum Dialog {
-    Create(String),
+    GroupNickname {
+        group_id: String,
+        name: String,
+    },
+    Dissolve(String),
+    Create {
+        name: String,
+        use_cloud: bool,
+        server_addr: String,
+        server_key: String,
+    },
     Join {
         addr: String,
         pin: String,
@@ -41,8 +54,13 @@ pub(in crate::app) enum Download {
 }
 
 pub(super) enum Outcome {
+    Authenticated(AuthResponse, String, bool),
+    LoggedOut,
+    Dissolved(String),
     Hosted(GroupInfo, RunningHub, bool),
-    Joined(GroupInfo),
+    CloudCreated(GroupInfo, String),
+    HealthChecked(String),
+    Joined(GroupInfo, String),
     Nearby(Vec<DiscoveredGroup>),
     Uploaded(GroupPaper),
     Received(GroupPaper, PathBuf, Download, bool),
@@ -65,6 +83,8 @@ pub(super) struct Lan {
     pub folders: Vec<GroupFolder>,
     pub papers: Vec<GroupPaper>,
     pub dialog: Option<Dialog>,
+    pub health_feedback: Option<Result<String, String>>,
+    pub auth_feedback: Option<Result<String, String>>,
     pub invitations: std::collections::VecDeque<super::coreading::Invitation>,
     pub discovered: Vec<DiscoveredGroup>,
     pub jobs: HashMap<String, Job>,
@@ -129,14 +149,18 @@ impl Lan {
             .max_by_key(|job| job.progress.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    pub fn join_dialog(&mut self, previous: Option<&GroupInfo>) {
+    pub fn join_dialog(&mut self, previous: Option<&GroupInfo>, default_server: &str) {
+        self.health_feedback = None;
+        let addr = previous
+            .map(|g| client::display_server_addr(&g.host_addr))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| default_server.to_owned());
         self.dialog = Some(Dialog::Join {
-            addr: previous.map(|g| g.host_addr.clone()).unwrap_or_default(),
+            addr,
             pin: String::new(),
             previous: previous.map(|g| g.id.clone()),
         });
         self.discovered.clear();
-        self.scan();
     }
 
     pub fn scan(&mut self) {
@@ -168,6 +192,295 @@ impl PaperApp {
                 self.connect_group(g);
             }
         }
+        if !self.cloud_auth_token.is_empty() && !self.cloud_server_addr.is_empty() {
+            self.sync_cloud_account_groups(true);
+        }
+    }
+
+    pub(super) fn set_group_nickname(
+        &mut self,
+        group_id: &str,
+        nickname: &str,
+    ) -> Result<(), String> {
+        let trimmed = nickname.trim();
+        if trimmed.is_empty() {
+            self.group_nicknames.remove(group_id);
+        } else {
+            if trimmed.chars().count() > 40 || trimmed.chars().any(char::is_control) {
+                return Err("群组用户名需为 1–40 个有效字符。".into());
+            }
+            self.group_nicknames
+                .insert(group_id.to_owned(), trimmed.to_owned());
+        }
+        self.save_prefs();
+        if let Some(g) = self.groups.iter().find(|g| g.id == group_id).cloned() {
+            if self.lan.connections.contains_key(group_id) {
+                self.connect_group(g);
+            }
+        }
+        self.set_notice(
+            NoticeKind::Success,
+            if trimmed.is_empty() {
+                "已恢复为默认群组用户名。".to_owned()
+            } else {
+                format!("本群用户名已修改为「{trimmed}」。")
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn dissolve_group(&mut self, group_id: &str) {
+        let Some(g) = self.groups.iter().find(|g| g.id == group_id).cloned() else {
+            return;
+        };
+        if g.role == "cloud_host" {
+            let gid = g.id.clone();
+            let addr = g.host_addr.clone();
+            let token = g.access_token.clone();
+            self.lan.spawn(
+                format!("dissolve:{gid}"),
+                format!("正在解散群组「{}」…", g.name),
+                move |_| {
+                    client::dissolve_cloud_group(&addr, &token)?;
+                    Ok(Outcome::Dissolved(gid))
+                },
+            );
+        } else if g.role == "host" {
+            self.lan.hubs.remove(group_id);
+            let hosted_dir = self.data_dir.join("hosted").join(group_id);
+            let _ = std::fs::remove_dir_all(&hosted_dir);
+            if let Err(e) = self.remove_local_group(group_id) {
+                self.set_notice(NoticeKind::Error, e);
+            } else {
+                self.set_notice(NoticeKind::Success, format!("已解散本机群组「{}」。", g.name));
+            }
+        } else {
+            if let Err(e) = self.remove_local_group(group_id) {
+                self.set_notice(NoticeKind::Error, e);
+            } else {
+                self.set_notice(NoticeKind::Info, format!("已退出群组「{}」。", g.name));
+            }
+        }
+    }
+
+    pub(super) fn remove_local_group(&mut self, group_id: &str) -> Result<(), String> {
+        self.lan.connections.remove(group_id);
+        self.lan.online.remove(group_id);
+        self.lan.members.remove(group_id);
+        self.lan.status.remove(group_id);
+        self.lan.hubs.remove(group_id);
+        self.group_nicknames.remove(group_id);
+        if self.lan.active.as_deref() == Some(group_id) {
+            self.lan.personal();
+        }
+        shared::remove_group(&self.db, group_id)?;
+        self.groups = database::groups(&self.db)?;
+        self.save_prefs();
+        Ok(())
+    }
+
+    pub(super) fn cloud_register(
+        &mut self,
+        server_addr: &str,
+        username: &str,
+        password: &str,
+        confirm_password: &str,
+        display_name: &str,
+    ) -> Result<(), String> {
+        let ep = client::parse_endpoint(server_addr)?;
+        let username = username.trim();
+        if username.chars().count() < 3 || username.chars().count() > 32 {
+            return Err("用户名长度需为 3–32 位。".into());
+        }
+        if password.len() < 6 {
+            return Err("密码至少需要 6 位。".into());
+        }
+        if password != confirm_password {
+            return Err("两次输入的密码不一致。".into());
+        }
+        let saved_server = ep.host_port;
+        let req = AuthRegisterRequest {
+            username: username.to_owned(),
+            password: password.to_owned(),
+            display_name: if display_name.trim().is_empty() {
+                username.to_owned()
+            } else {
+                display_name.trim().to_owned()
+            },
+            user_color: self.identity.user_color.clone(),
+            existing_user_id: Some(self.identity.user_id.clone()),
+        };
+        self.lan.auth_feedback = None;
+        self.lan.spawn(
+            "auth".into(),
+            "正在注册云端账号…".into(),
+            move |_| {
+                let (addr, resp) = client::auth_register(&saved_server, &req)?;
+                Ok(Outcome::Authenticated(resp, addr, false))
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn cloud_login(
+        &mut self,
+        server_addr: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(), String> {
+        let ep = client::parse_endpoint(server_addr)?;
+        let username = username.trim();
+        if username.is_empty() || password.is_empty() {
+            return Err("请输入用户名和密码。".into());
+        }
+        let saved_server = ep.host_port;
+        let req = AuthLoginRequest {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.lan.auth_feedback = None;
+        self.lan.spawn(
+            "auth".into(),
+            "正在登录云端账号…".into(),
+            move |_| {
+                let (addr, resp) = client::auth_login(&saved_server, &req)?;
+                Ok(Outcome::Authenticated(resp, addr, false))
+            },
+        );
+        Ok(())
+    }
+
+    pub(super) fn sync_cloud_account_groups(&mut self, silent: bool) {
+        if self.cloud_auth_token.is_empty() || self.cloud_server_addr.is_empty() {
+            return;
+        }
+        let server_addr = self.cloud_server_addr.clone();
+        let token = self.cloud_auth_token.clone();
+        if !silent {
+            self.lan.auth_feedback = None;
+        }
+        self.lan.spawn(
+            "auth_sync".into(),
+            "正在同步云端账号群组…".into(),
+            move |_| {
+                let (addr, resp) = client::auth_groups(&server_addr, &token)?;
+                Ok(Outcome::Authenticated(resp, addr, silent))
+            },
+        );
+    }
+
+    pub(super) fn cloud_logout(&mut self) {
+        let server_addr = self.cloud_server_addr.clone();
+        let token = self.cloud_auth_token.clone();
+        self.cloud_auth_token.clear();
+        self.cloud_username.clear();
+        self.save_prefs();
+        self.lan.auth_feedback = Some(Ok("已退出云端账号（本地已保存的群组数据不受影响）。".into()));
+        if !server_addr.is_empty() && !token.is_empty() {
+            self.lan.spawn(
+                "auth_logout".into(),
+                "正在退出登录…".into(),
+                move |_| {
+                    let _ = client::auth_logout(&server_addr, &token);
+                    Ok(Outcome::LoggedOut)
+                },
+            );
+        }
+    }
+
+    fn apply_authenticated(
+        &mut self,
+        resp: AuthResponse,
+        server_addr: String,
+        silent: bool,
+    ) -> Result<(), String> {
+        let ep = client::parse_endpoint(&server_addr)?;
+        let identity_changed = self.identity.user_id != resp.user_id
+            || self.identity.user_name != resp.display_name
+            || self.identity.user_color != resp.user_color;
+        self.cloud_server_addr = ep.host_port.clone();
+        self.cloud_auth_token = resp.auth_token;
+        self.cloud_username = resp.username.clone();
+        self.save_prefs();
+
+        if identity_changed {
+            let tx = self.db.transaction().map_err(|e| e.to_string())?;
+            for (k, v) in [
+                ("user_id", resp.user_id.as_str()),
+                ("user_name", resp.display_name.as_str()),
+                ("user_color", resp.user_color.as_str()),
+            ] {
+                tx.execute(
+                    "INSERT OR REPLACE INTO app_prefs(key,value) VALUES(?1,?2)",
+                    [k, v],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+            self.identity.user_id = resp.user_id;
+            self.identity.user_name = resp.display_name;
+            self.identity.user_color = resp.user_color;
+        }
+
+        let mut synced_groups = Vec::new();
+        let mut newly_added = 0usize;
+        for rec in &resp.groups {
+            let existing = self.groups.iter().find(|g| g.id == rec.group_id).cloned();
+            if existing.is_none() {
+                newly_added += 1;
+            }
+            let group = GroupInfo {
+                id: rec.group_id.clone(),
+                name: rec.group_name.clone(),
+                role: rec.role.clone(),
+                host_addr: ep.with_route_prefix(Some(&rec.route_prefix)),
+                pin: if !rec.pin.is_empty() {
+                    rec.pin.clone()
+                } else {
+                    existing.as_ref().map(|g| g.pin.clone()).unwrap_or_default()
+                },
+                access_token: rec.access_token.clone(),
+                last_seq: existing.as_ref().map_or(0, |g| g.last_seq),
+                created_at: if !rec.created_at.is_empty() {
+                    rec.created_at.clone()
+                } else {
+                    existing.as_ref().map(|g| g.created_at.clone()).unwrap_or_else(now)
+                },
+            };
+            shared::save_group(&self.db, &group)?;
+            synced_groups.push((group, existing.is_none()));
+        }
+
+        self.groups = database::groups(&self.db)?;
+        for (g, is_new) in synced_groups {
+            if is_new || identity_changed || !self.lan.connections.contains_key(&g.id) {
+                self.connect_group(g);
+            }
+        }
+
+        if !silent {
+            let msg = if resp.groups.is_empty() {
+                format!("已登录云端账号「{}」", resp.username)
+            } else if newly_added > 0 {
+                format!(
+                    "已登录「{}」，已自动恢复 {} 个云端群组（共 {} 个）",
+                    resp.username,
+                    newly_added,
+                    resp.groups.len()
+                )
+            } else {
+                format!(
+                    "已登录「{}」，已同步 {} 个云端群组",
+                    resp.username,
+                    resp.groups.len()
+                )
+            };
+            self.lan.auth_feedback = Some(Ok(msg.clone()));
+            self.set_notice(NoticeKind::Success, msg);
+            self.cloud_auth_draft.password.clear();
+            self.cloud_auth_draft.confirm_password.clear();
+        }
+        Ok(())
     }
 
     fn connect_group(&mut self, mut group: GroupInfo) {
@@ -179,9 +492,10 @@ impl PaperApp {
         self.lan.online.remove(&group.id);
         self.lan.members.remove(&group.id);
         self.lan.status.insert(group.id.clone(), "正在连接…".into());
+        let group_identity = self.identity_for_group(&group.id);
         self.lan.connections.insert(
             group.id.clone(),
-            CollabConnection::connect(group, self.identity.clone(), self.lan.wake.clone()),
+            CollabConnection::connect(group, group_identity, self.lan.wake.clone()),
         );
     }
 
@@ -205,6 +519,17 @@ impl PaperApp {
         tx.commit().map_err(|e| e.to_string())?;
         self.identity.user_name = name.into();
         self.identity.user_color = color.into();
+        if !self.cloud_auth_token.is_empty() && !self.cloud_server_addr.is_empty() {
+            let server_addr = self.cloud_server_addr.clone();
+            let token = self.cloud_auth_token.clone();
+            let req = AuthProfileRequest {
+                display_name: self.identity.user_name.clone(),
+                user_color: self.identity.user_color.clone(),
+            };
+            std::thread::spawn(move || {
+                let _ = client::auth_update_profile(&server_addr, &token, &req);
+            });
+        }
         self.reconnect_membership();
         Ok(())
     }
@@ -258,13 +583,73 @@ impl PaperApp {
         );
     }
 
+    pub(super) fn test_cloud_server(&mut self, server_addr: &str) {
+        let addr = match client::parse_endpoint(server_addr) {
+            Ok(ep) => ep.host_port,
+            Err(err) => {
+                self.lan.health_feedback = Some(Err(err));
+                return;
+            }
+        };
+        self.lan.health_feedback = None;
+        self.lan.spawn(
+            "health".into(),
+            "正在测试云端服务器连通性…".into(),
+            move |_| client::check_server_health(&addr).map(Outcome::HealthChecked),
+        );
+    }
+
+    pub(super) fn create_cloud_group(
+        &mut self,
+        server_addr: &str,
+        name: &str,
+        server_key: &str,
+    ) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            return Err("请填写 1 至 80 字的群组名。".into());
+        }
+        let ep = client::parse_endpoint(server_addr)?;
+        let saved_server = ep.host_port.clone();
+        let req = CreateGroupRequest {
+            group_name: name.to_owned(),
+            user_id: self.identity.user_id.clone(),
+            user_name: self.identity.user_name.clone(),
+            user_color: self.identity.user_color.clone(),
+            server_key: (!server_key.trim().is_empty()).then(|| server_key.trim().to_owned()),
+        };
+        self.lan.spawn(
+            "cloud_create".into(),
+            format!("正在云端创建「{name}」…"),
+            move |_| {
+                let (full_addr, resp) = client::create_cloud_group(&saved_server, &req)?;
+                Ok(Outcome::CloudCreated(
+                    GroupInfo {
+                        id: resp.group_id,
+                        name: resp.group_name,
+                        role: "cloud_host".into(),
+                        host_addr: full_addr,
+                        pin: resp.pin,
+                        access_token: resp.token,
+                        last_seq: resp.current_seq,
+                        created_at: now(),
+                    },
+                    saved_server,
+                ))
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn join_group(
         &mut self,
         addr: &str,
         pin: &str,
         previous: Option<&str>,
     ) -> Result<(), String> {
-        let addr = client::address(addr)?;
+        let ep = client::parse_endpoint(addr)?;
+        let canonical = ep.canonical();
+        let saved_server = ep.host_port.clone();
         if pin.len() != 6 || !pin.bytes().all(|b| b.is_ascii_digit()) {
             return Err("请输入 6 位数字 PIN。".into());
         }
@@ -272,7 +657,11 @@ impl PaperApp {
             .groups
             .iter()
             .find(|g| {
-                g.role == "member" && previous.map_or_else(|| g.host_addr == addr, |id| id == g.id)
+                matches!(g.role.as_str(), "member" | "cloud_host")
+                    && previous.map_or_else(
+                        || g.host_addr == canonical || client::display_server_addr(&g.host_addr) == saved_server,
+                        |id| id == g.id,
+                    )
             })
             .cloned();
         let req = JoinRequest {
@@ -282,25 +671,47 @@ impl PaperApp {
             user_name: self.identity.user_name.clone(),
             user_color: self.identity.user_color.clone(),
         };
+        let join_target = if let Some(ref ex) = existing {
+            if ex.host_addr.contains("/g/") {
+                ep.with_route_prefix(Some(&format!("/g/{}", ex.id)))
+            } else {
+                canonical.clone()
+            }
+        } else {
+            canonical.clone()
+        };
+        let preserve_role = existing
+            .as_ref()
+            .map(|g| g.role.clone())
+            .unwrap_or_else(|| "member".to_owned());
+        let preserve_pin = existing
+            .as_ref()
+            .filter(|g| g.role == "cloud_host")
+            .map(|_| pin.to_owned())
+            .unwrap_or_default();
         self.lan
             .spawn("join".into(), "正在加入群组…".into(), move |_| {
-                let response = client::join_group(&addr, &req)?;
+                let response = client::join_group(&join_target, &req)?;
                 if existing.as_ref().is_some_and(|g| g.id != response.group_id) {
                     return Err("目标群组与原记录不符，请核对地址。".into());
                 }
                 if response.token.is_empty() || response.group_name.trim().is_empty() {
                     return Err("无效群组响应".into());
                 }
-                Ok(Outcome::Joined(GroupInfo {
-                    id: response.group_id,
-                    name: response.group_name,
-                    role: "member".into(),
-                    host_addr: addr,
-                    pin: String::new(),
-                    access_token: response.token,
-                    last_seq: existing.as_ref().map_or(0, |g| g.last_seq),
-                    created_at: now(),
-                }))
+                let final_addr = ep.with_route_prefix(response.route_prefix.as_deref());
+                Ok(Outcome::Joined(
+                    GroupInfo {
+                        id: response.group_id,
+                        name: response.group_name,
+                        role: preserve_role,
+                        host_addr: final_addr,
+                        pin: preserve_pin,
+                        access_token: response.token,
+                        last_seq: existing.as_ref().map_or(0, |g| g.last_seq),
+                        created_at: now(),
+                    },
+                    saved_server,
+                ))
             });
         Ok(())
     }
@@ -411,6 +822,20 @@ impl PaperApp {
 
     fn finish_lan_job(&mut self, result: Outcome) -> Result<(), String> {
         match result {
+            Outcome::Authenticated(resp, server_addr, silent) => {
+                self.apply_authenticated(resp, server_addr, silent)?;
+            }
+            Outcome::LoggedOut => {}
+            Outcome::Dissolved(group_id) => {
+                let name = self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == group_id)
+                    .map(|g| g.name.clone())
+                    .unwrap_or_default();
+                self.remove_local_group(&group_id)?;
+                self.set_notice(NoticeKind::Success, format!("已解散云端群组「{name}」。"));
+            }
             Outcome::Hosted(g, hub, show) => {
                 shared::save_group(&self.db, &g)?;
                 self.groups = database::groups(&self.db)?;
@@ -421,7 +846,23 @@ impl PaperApp {
                 }
                 self.connect_group(g);
             }
-            Outcome::Joined(g) => {
+            Outcome::CloudCreated(g, server_addr) => {
+                self.cloud_server_addr = server_addr;
+                self.save_prefs();
+                shared::save_group(&self.db, &g)?;
+                self.groups = database::groups(&self.db)?;
+                self.select_group(&g.id, None, false);
+                self.lan.dialog = Some(Dialog::Info(g.id.clone()));
+                self.connect_group(g);
+            }
+            Outcome::HealthChecked(msg) => {
+                self.lan.health_feedback = Some(Ok(msg));
+            }
+            Outcome::Joined(g, server_addr) => {
+                if g.host_addr.contains("/g/") {
+                    self.cloud_server_addr = server_addr;
+                    self.save_prefs();
+                }
                 shared::save_group(&self.db, &g)?;
                 self.groups = database::groups(&self.db)?;
                 self.lan.dialog = None;
@@ -463,10 +904,18 @@ impl PaperApp {
         for (key, result) in finished {
             self.lan.jobs.remove(&key);
             if let Err(e) = result.and_then(|out| self.finish_lan_job(out)) {
+                if key == "health" {
+                    self.lan.health_feedback = Some(Err(e.clone()));
+                }
+                if key == "auth" || key == "auth_sync" {
+                    self.lan.auth_feedback = Some(Err(e.clone()));
+                }
                 if let Some(group) = key.strip_prefix("host:") {
                     self.lan.status.insert(group.to_owned(), e.clone());
                 }
-                self.set_notice(NoticeKind::Error, e);
+                if key != "auth_sync" {
+                    self.set_notice(NoticeKind::Error, e);
+                }
             }
         }
         self.lan.launch_queued();
