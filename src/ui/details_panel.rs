@@ -4,11 +4,9 @@ impl PaperApp {
     pub(super) fn details_panel(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Right details + EndNote / Word / WordCraft citation studio (collapsible & width-clamped)
         if self.show_details_panel {
-            egui::SidePanel::right("details")
-                .resizable(true)
-                .default_width(345.0)
-                .min_width(240.0)
-                .max_width(560.0)
+            let panel_resp = egui::SidePanel::right("details")
+                .resizable(false)
+                .exact_width(self.right_panel_width.clamp(240.0, 560.0))
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
@@ -96,6 +94,33 @@ impl PaperApp {
                             });
                     }
                 });
+            // Smooth zero-snap-back custom drag-resize handle along the left edge of the right panel
+            if !self.show_settings_modal && !self.show_update_modal {
+                let edge_x = panel_resp.response.rect.left();
+                let edge_rect = egui::Rect::from_min_max(
+                    egui::pos2(edge_x - 3.0, panel_resp.response.rect.top()),
+                    egui::pos2(edge_x + 3.0, panel_resp.response.rect.bottom()),
+                );
+                egui::Area::new(egui::Id::new("right_panel_resize_handle"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(edge_rect.min)
+                    .show(ctx, |ui| {
+                        let (_, resp) =
+                            ui.allocate_exact_size(edge_rect.size(), egui::Sense::drag());
+                        if resp.hovered() || resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().vline(
+                                edge_x,
+                                edge_rect.y_range(),
+                                egui::Stroke::new(2.0_f32, p.primary),
+                            );
+                        }
+                        if resp.dragged() {
+                            self.right_panel_width =
+                                (self.right_panel_width - resp.drag_delta().x).clamp(240.0, 560.0);
+                        }
+                    });
+            }
         }
     }
 

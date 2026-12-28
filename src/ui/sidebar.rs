@@ -4,11 +4,9 @@ impl PaperApp {
     pub(super) fn sidebar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Left navigation rail: completely hides (0 px!) when collapsed, just like Antigravity
         if !self.sidebar_collapsed {
-            egui::SidePanel::left("collections")
-                .resizable(true)
-                .default_width(232.0)
-                .min_width(172.0)
-                .max_width(360.0)
+            let panel_resp = egui::SidePanel::left("collections")
+                .resizable(false)
+                .exact_width(self.left_sidebar_width.clamp(172.0, 360.0))
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
@@ -672,6 +670,33 @@ impl PaperApp {
                         }
                     });
                 });
+            // Smooth zero-gap custom drag-resize handle along the right edge of the left sidebar
+            if !self.show_settings_modal && !self.show_update_modal {
+                let edge_x = panel_resp.response.rect.right();
+                let edge_rect = egui::Rect::from_min_max(
+                    egui::pos2(edge_x - 3.0, panel_resp.response.rect.top()),
+                    egui::pos2(edge_x + 3.0, panel_resp.response.rect.bottom()),
+                );
+                egui::Area::new(egui::Id::new("left_sidebar_resize_handle"))
+                    .order(egui::Order::Middle)
+                    .fixed_pos(edge_rect.min)
+                    .show(ctx, |ui| {
+                        let (_, resp) =
+                            ui.allocate_exact_size(edge_rect.size(), egui::Sense::drag());
+                        if resp.hovered() || resp.dragged() {
+                            ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                            ui.painter().vline(
+                                edge_x,
+                                edge_rect.y_range(),
+                                egui::Stroke::new(2.0_f32, p.primary),
+                            );
+                        }
+                        if resp.dragged() {
+                            self.left_sidebar_width =
+                                (self.left_sidebar_width + resp.drag_delta().x).clamp(172.0, 360.0);
+                        }
+                    });
+            }
         }
     }
 }
