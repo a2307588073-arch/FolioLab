@@ -596,166 +596,233 @@ impl PaperApp {
         let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.show_update_modal {
             if let Some(info) = self.available_update.clone() {
-                let mut open = !esc;
-                egui::Window::new(if is_zh {
-                    format!("发现新版本 {}", info.tag_name)
-                } else {
-                    format!("Update Available {}", info.tag_name)
-                })
-                .order(egui::Order::Foreground)
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .show(ctx, |ui| {
-                    ui.set_width(440.0);
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(&info.title)
-                                .size(15.0)
-                                .strong()
-                                .color(p.ink),
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "v{} → v{}",
-                                    env!("CARGO_PKG_VERSION"),
-                                    info.version
-                                ))
-                                .size(12.0)
-                                .color(p.primary_active),
+                let screen = ctx.screen_rect();
+                let mut close_update = esc && !self.update_downloading;
+                if !self.show_settings_modal {
+                    egui::Area::new(egui::Id::new("update_scrim"))
+                        .order(egui::Order::Middle)
+                        .constrain(false)
+                        .fixed_pos(screen.min)
+                        .show(ctx, |ui| {
+                            let resp = ui.allocate_response(screen.size(), egui::Sense::click());
+                            ui.painter().rect_filled(
+                                screen,
+                                egui::CornerRadius::ZERO,
+                                egui::Color32::from_black_alpha(105),
                             );
+                            if resp.clicked() && !self.update_downloading {
+                                close_update = true;
+                            }
                         });
-                    });
-                    ui.add_space(8.0);
-                    ui.label(
-                        egui::RichText::new(if is_zh { "更新内容" } else { "Release notes" })
-                            .size(12.0)
-                            .strong()
-                            .color(p.muted),
-                    );
-                    ui.add_space(4.0);
-                    egui::Frame::NONE
-                        .fill(p.surface_input)
-                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::same(10))
-                        .show(ui, |ui| {
-                            ui.set_width(420.0);
-                            egui::ScrollArea::vertical()
-                                .id_salt("update_notes_scroll")
-                                .max_height(210.0)
-                                .show(ui, |ui| {
-                                    let body = if info.notes.is_empty() {
-                                        if is_zh {
-                                            "作者未填写更新说明，可前往 GitHub 发布页查看详情。"
+                }
+                let card_w = (screen.width() - 64.0).clamp(420.0, 500.0);
+                egui::Area::new(egui::Id::new("update_modal_card"))
+                    .order(egui::Order::Foreground)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                    .show(ctx, |ui| {
+                        let shadow = egui::epaint::Shadow {
+                            offset: [0, 12],
+                            blur: 32,
+                            spread: 2,
+                            color: egui::Color32::from_black_alpha(70),
+                        };
+                        egui::Frame::NONE
+                            .fill(p.canvas)
+                            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                            .corner_radius(egui::CornerRadius::same(16))
+                            .shadow(shadow)
+                            .inner_margin(egui::Margin::same(20))
+                            .show(ui, |ui| {
+                                ui.set_width(card_w - 40.0);
+                                // Clean header row
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(if is_zh {
+                                            format!("发现新版本 {}", info.tag_name)
                                         } else {
-                                            "No release notes provided."
-                                        }
-                                    } else {
-                                        info.notes.as_str()
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(body).size(12.5).color(p.body),
-                                        )
-                                        .wrap(),
+                                            format!("Update Available {}", info.tag_name)
+                                        })
+                                        .size(16.5)
+                                        .strong()
+                                        .color(p.ink),
+                                    );
+                                    egui::Frame::NONE
+                                        .fill(p.primary_tint)
+                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .inner_margin(egui::Margin::symmetric(8, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "v{} → v{}",
+                                                    env!("CARGO_PKG_VERSION"),
+                                                    info.version
+                                                ))
+                                                .size(11.5)
+                                                .strong()
+                                                .color(p.primary_active),
+                                            );
+                                        });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if !self.update_downloading {
+                                                let (cr, cresp) = ui.allocate_exact_size(
+                                                    egui::vec2(26.0, 26.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if cresp.hovered() {
+                                                    ui.painter().rect_filled(
+                                                        cr,
+                                                        egui::CornerRadius::same(8),
+                                                        p.surface_card,
+                                                    );
+                                                }
+                                                ui.painter().text(
+                                                    cr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "×",
+                                                    egui::FontId::proportional(17.0),
+                                                    if cresp.hovered() { p.ink } else { p.muted },
+                                                );
+                                                if cresp.clicked() {
+                                                    close_update = true;
+                                                }
+                                            }
+                                        },
                                     );
                                 });
-                        });
-                    ui.add_space(10.0);
-                    if self.update_downloading {
-                        let (done, total) = self.update_dl_progress;
-                        let done_mb = done as f64 / (1024.0 * 1024.0);
-                        let (frac, label) = if let Some(tot) = total.filter(|&t| t > 0) {
-                            let tot_mb = tot as f64 / (1024.0 * 1024.0);
-                            let pct = (done as f32 / tot as f32).clamp(0.0, 1.0);
-                            (
-                                pct,
-                                if is_zh {
-                                    format!(
-                                        "正在下载更新… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
-                                        pct * 100.0
-                                    )
+                                ui.add_space(10.0);
+                                egui::Frame::NONE
+                                    .fill(p.surface_input)
+                                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                                    .corner_radius(egui::CornerRadius::same(12))
+                                    .inner_margin(egui::Margin::symmetric(14, 12))
+                                    .show(ui, |ui| {
+                                        ui.set_width((card_w - 68.0).max(260.0));
+                                        ui.style_mut().spacing.scroll.floating = true;
+                                        ui.style_mut().spacing.scroll.bar_width = 5.0;
+                                        egui::ScrollArea::vertical()
+                                            .id_salt("update_notes_scroll")
+                                            .max_height(240.0)
+                                            .scroll_bar_visibility(
+                                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                                            )
+                                            .show(ui, |ui| {
+                                                let body = if info.notes.is_empty() {
+                                                    if is_zh {
+                                                        "作者未填写更新说明，可前往 GitHub 发布页查看详情。"
+                                                    } else {
+                                                        "No release notes provided."
+                                                    }
+                                                } else {
+                                                    info.notes.as_str()
+                                                };
+                                                crate::theme::render_markdown_notes(ui, &p, body);
+                                            });
+                                    });
+                                ui.add_space(14.0);
+                                if self.update_downloading {
+                                    let (done, total) = self.update_dl_progress;
+                                    let done_mb = done as f64 / (1024.0 * 1024.0);
+                                    let (frac, label) = if let Some(tot) = total.filter(|&t| t > 0)
+                                    {
+                                        let tot_mb = tot as f64 / (1024.0 * 1024.0);
+                                        let pct = (done as f32 / tot as f32).clamp(0.0, 1.0);
+                                        (
+                                            pct,
+                                            if is_zh {
+                                                format!(
+                                                    "正在下载更新… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
+                                                    pct * 100.0
+                                                )
+                                            } else {
+                                                format!(
+                                                    "Downloading… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
+                                                    pct * 100.0
+                                                )
+                                            },
+                                        )
+                                    } else {
+                                        (
+                                            0.0,
+                                            if is_zh {
+                                                format!("正在下载更新… {done_mb:.1} MB")
+                                            } else {
+                                                format!("Downloading… {done_mb:.1} MB")
+                                            },
+                                        )
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .text(label)
+                                            .corner_radius(egui::CornerRadius::same(8))
+                                            .animate(true),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(if is_zh {
+                                            "下载完成后将自动替换程序并重启，请稍候…"
+                                        } else {
+                                            "FolioLab will automatically apply the update and restart…"
+                                        })
+                                        .size(11.5)
+                                        .color(p.muted),
+                                    );
                                 } else {
-                                    format!(
-                                        "Downloading… {done_mb:.1} / {tot_mb:.1} MB ({:.0}%)",
-                                        pct * 100.0
-                                    )
-                                },
-                            )
-                        } else {
-                            (
-                                0.0,
-                                if is_zh {
-                                    format!("正在下载更新… {done_mb:.1} MB")
-                                } else {
-                                    format!("Downloading… {done_mb:.1} MB")
-                                },
-                            )
-                        };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .text(label)
-                                .animate(true),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new(if is_zh {
-                                "下载完成后将自动替换程序并重启，请稍候…"
-                            } else {
-                                "FolioLab will automatically apply the update and restart…"
-                            })
-                            .size(11.5)
-                            .color(p.muted),
-                        );
-                    } else {
-                        if let Some(err) = &self.update_dl_error {
-                            ui.label(
-                                egui::RichText::new(err)
-                                    .size(11.5)
-                                    .color(p.error),
-                            );
-                            ui.add_space(6.0);
-                        }
-                        ui.horizontal(|ui| {
-                            if primary_button(
-                                ui,
-                                &p,
-                                if is_zh {
-                                    "立即更新并重启"
-                                } else {
-                                    "Update & Restart"
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.start_in_app_update(&info);
-                            }
-                            if secondary_button(
-                                ui,
-                                &p,
-                                if is_zh { "发布页" } else { "Release Page" },
-                            )
-                            .clicked()
-                            {
-                                let _ = open::that(&info.html_url);
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(if is_zh { "忽略此版本" } else { "Skip" })
-                                    .clicked()
-                                {
-                                    self.dismissed_update_tag = info.tag_name.clone();
-                                    self.save_prefs();
-                                    self.show_update_modal = false;
+                                    if let Some(err) = &self.update_dl_error {
+                                        ui.label(
+                                            egui::RichText::new(err)
+                                                .size(11.5)
+                                                .color(p.error),
+                                        );
+                                        ui.add_space(6.0);
+                                    }
+                                    ui.horizontal(|ui| {
+                                        if primary_button(
+                                            ui,
+                                            &p,
+                                            if is_zh {
+                                                "立即更新并重启"
+                                            } else {
+                                                "Update & Restart"
+                                            },
+                                        )
+                                        .clicked()
+                                        {
+                                            self.start_in_app_update(&info);
+                                        }
+                                        if secondary_button(
+                                            ui,
+                                            &p,
+                                            if is_zh { "发布页" } else { "Release Page" },
+                                        )
+                                        .clicked()
+                                        {
+                                            let _ = open::that(&info.html_url);
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if ui
+                                                    .small_button(if is_zh {
+                                                        "忽略此版本"
+                                                    } else {
+                                                        "Skip"
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    self.dismissed_update_tag =
+                                                        info.tag_name.clone();
+                                                    self.save_prefs();
+                                                    close_update = true;
+                                                }
+                                            },
+                                        );
+                                    });
                                 }
                             });
-                        });
-                    }
-                });
-                if !open {
+                    });
+                if close_update {
                     self.show_update_modal = false;
                 }
             } else {

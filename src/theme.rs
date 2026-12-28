@@ -183,36 +183,36 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
     visuals.widgets.noninteractive.weak_bg_fill = p.sidebar;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.hairline);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.body);
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.inactive.bg_fill = p.surface_input;
     visuals.widgets.inactive.weak_bg_fill = p.surface_card;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.hairline);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(4);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.hovered.bg_fill = p.surface_card;
     visuals.widgets.hovered.weak_bg_fill = p.surface_card;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(4);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
 
     // Keep active fg_stroke = p.ink so egui's RichText::strong() stays crisp on light & dark surfaces.
     visuals.widgets.active.bg_fill = p.primary_tint;
     visuals.widgets.active.weak_bg_fill = p.primary_tint;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, p.primary);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(4);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
 
     visuals.widgets.open.bg_fill = p.surface_card;
     visuals.widgets.open.weak_bg_fill = p.surface_card;
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(6);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
 
-    visuals.window_corner_radius = egui::CornerRadius::same(10);
+    visuals.window_corner_radius = egui::CornerRadius::same(14);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.hairline);
-    visuals.menu_corner_radius = egui::CornerRadius::same(8);
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
         blur: 14,
@@ -225,13 +225,135 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(11.0, 5.0);
         style.spacing.text_edit_width = 220.0;
-        style.spacing.scroll.bar_width = 7.0;
+        style.spacing.scroll.bar_width = 5.5;
         style.spacing.scroll.floating = false;
         style.spacing.scroll.bar_inner_margin = 2.0;
         style.spacing.scroll.bar_outer_margin = 2.0;
         style.interaction.resize_grab_radius_side = 5.0;
     });
     p
+}
+
+/// Render lightweight GitHub-style Markdown (headings, bullets, **bold**, `code`, blockquotes)
+/// cleanly inside egui without showing raw `##` or `**` syntax.
+pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdown: &str) {
+    let append_inline = |job: &mut egui::text::LayoutJob, line: &str, base_size: f32| {
+        let mut rest = line;
+        while !rest.is_empty() {
+            if let Some(after) = rest.strip_prefix("**") {
+                if let Some(end) = after.find("**") {
+                    job.append(
+                        &after[..end],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::proportional(base_size),
+                            color: p.ink,
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+            if let Some(after) = rest.strip_prefix('`') {
+                if let Some(end) = after.find('`') {
+                    job.append(
+                        &after[..end],
+                        0.0,
+                        egui::TextFormat {
+                            font_id: egui::FontId::monospace((base_size - 0.8).max(10.5)),
+                            color: p.primary_active,
+                            background: p.surface_card,
+                            ..Default::default()
+                        },
+                    );
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+            let next_bold = rest.find("**").unwrap_or(rest.len());
+            let next_code = rest.find('`').unwrap_or(rest.len());
+            let next = next_bold.min(next_code);
+            let cut = if next == 0 {
+                rest.chars().next().map_or(rest.len(), char::len_utf8)
+            } else {
+                next
+            };
+            job.append(
+                &rest[..cut],
+                0.0,
+                egui::TextFormat {
+                    font_id: egui::FontId::proportional(base_size),
+                    color: p.body,
+                    ..Default::default()
+                },
+            );
+            rest = &rest[cut..];
+        }
+    };
+
+    for raw_line in markdown.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            ui.add_space(4.0);
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("### ") {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(h.trim())
+                    .size(13.0)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.add_space(2.0);
+        } else if let Some(h) = line.strip_prefix("## ") {
+            ui.add_space(2.0);
+            ui.label(
+                egui::RichText::new(h.trim())
+                    .size(14.5)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.add_space(2.0);
+        } else if let Some(h) = line.strip_prefix("# ") {
+            ui.label(
+                egui::RichText::new(h.trim())
+                    .size(15.5)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.add_space(3.0);
+        } else if let Some(item) = line
+            .strip_prefix("- ")
+            .or_else(|| line.strip_prefix("* "))
+            .or_else(|| line.strip_prefix("• "))
+        {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(egui::RichText::new("•").size(13.0).color(p.primary));
+                let mut job = egui::text::LayoutJob::default();
+                append_inline(&mut job, item.trim(), 12.5);
+                ui.add(egui::Label::new(job).wrap());
+            });
+            ui.add_space(2.0);
+        } else if let Some(q) = line.strip_prefix("> ") {
+            egui::Frame::NONE
+                .fill(p.primary_tint)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let mut job = egui::text::LayoutJob::default();
+                    append_inline(&mut job, q.trim(), 12.0);
+                    ui.add(egui::Label::new(job).wrap());
+                });
+            ui.add_space(3.0);
+        } else {
+            let mut job = egui::text::LayoutJob::default();
+            append_inline(&mut job, line, 12.5);
+            ui.add(egui::Label::new(job).wrap());
+        }
+    }
 }
 
 pub(crate) fn primary_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
@@ -295,7 +417,7 @@ pub(crate) fn primary_button_state(
         };
         ui.painter().rect(
             draw_rect,
-            egui::CornerRadius::same(7),
+            egui::CornerRadius::same(8),
             fill,
             stroke,
             egui::StrokeKind::Inside,

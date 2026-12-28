@@ -326,47 +326,55 @@ pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEven
     }
 }
 
-/// Spawn a hidden detached helper that waits for this process to exit, atomically swaps the
-/// downloaded `.exe` over the current executable, and relaunches FolioLab.
+/// Clean up any `.foliolab-old.exe` or `.foliolab-update.tmp.exe` leftover from a previous update.
+pub(crate) fn cleanup_stale_update_files() {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let _ = std::fs::remove_file(dir.join(".foliolab-old.exe"));
+            let _ = std::fs::remove_file(dir.join(".foliolab-update.tmp.exe"));
+        }
+    }
+    let _ = std::fs::remove_file(std::env::temp_dir().join("foliolab-update.tmp.exe"));
+}
+
+/// Atomically replace the running executable on Windows by renaming the active `.exe` to
+/// `.foliolab-old.exe`, moving the downloaded `.exe` into its place, and immediately launching
+/// the new version. Zero PowerShell / CMD helper scripts required.
 pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
-        let pid = std::process::id();
-        let src = downloaded_exe
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .replace('\'', "''");
-        let dst = current_exe
-            .to_string_lossy()
-            .trim_start_matches(r"\\?\")
-            .replace('\'', "''");
-        let ps_script = format!(
-            "$p={pid};$s='{src}';$d='{dst}';\
-             for($i=0;$i -lt 60;$i++){{if(-not(Get-Process -Id $p -ErrorAction SilentlyContinue)){{break}};Start-Sleep -Milliseconds 250}};\
-             for($i=0;$i -lt 25;$i++){{try{{Move-Item -LiteralPath $s -Destination $d -Force -ErrorAction Stop;break}}catch{{Start-Sleep -Milliseconds 250}}}};\
-             Start-Process -FilePath $d"
-        );
-        let encoded = encode_utf16le_base64(&ps_script);
-        std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-EncodedCommand",
-                &encoded,
-            ])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        let dir = current_exe
+            .parent()
+            .ok_or_else(|| "无法解析当前程序目录。".to_owned())?;
+        let old_backup = dir.join(".foliolab-old.exe");
+        let _ = std::fs::remove_file(&old_backup);
+
+        // Windows allows renaming a currently running executable.
+        std::fs::rename(&current_exe, &old_backup)
+            .map_err(|e| format!("无法备份旧版程序（请检查文件夹写入权限）：{e}"))?;
+
+        let moved = match std::fs::rename(downloaded_exe, &current_exe) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                // Cross-drive fallback (e.g. %TEMP% on C: -> exe on F:)
+                std::fs::copy(downloaded_exe, &current_exe)
+                    .map(|_| {
+                        let _ = std::fs::remove_file(downloaded_exe);
+                    })
+                    .map_err(|e| format!("无法写入新版程序：{e}"))
+            }
+        };
+        if let Err(err) = moved {
+            // Roll back so the original executable is never lost.
+            let _ = std::fs::rename(&old_backup, &current_exe);
+            return Err(err);
+        }
+
+        std::process::Command::new(&current_exe)
             .spawn()
-            .map_err(|e| format!("无法启动自动更新器：{e}"))?;
+            .map_err(|e| format!("新版已就绪，但自动重启失败：{e}"))?;
         Ok(())
     }
     #[cfg(not(windows))]
@@ -374,35 +382,6 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
         let _ = downloaded_exe;
         Err("当前平台暂不支持自动替换，请手动下载更新。".to_owned())
     }
-}
-
-#[cfg(windows)]
-fn encode_utf16le_base64(input: &str) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(input.len() * 2);
-    for u in input.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
-        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 63) as usize] as char);
-        out.push(TABLE[((n >> 12) & 63) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 63) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 63) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]

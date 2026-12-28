@@ -214,6 +214,7 @@ impl PaperApp {
         fs::create_dir_all(data_dir.join("papers")).map_err(|e| e.to_string())?;
         let db = Connection::open(data_dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
         database::initialize(&db)?;
+        crate::updater::cleanup_stale_update_files();
         Self::migrate_legacy_pdf_filenames(&db, &data_dir);
 
         let mut app = Self {
@@ -507,6 +508,7 @@ impl PaperApp {
                         match crate::updater::apply_update_and_relaunch(&tmp_exe) {
                             Ok(()) => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                std::process::exit(0);
                             }
                             Err(err) => {
                                 self.update_dl_error = Some(err);

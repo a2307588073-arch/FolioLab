@@ -411,8 +411,8 @@ impl PaperApp {
             egui::Frame::NONE
                 .fill(p.surface_input)
                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::symmetric(6, 5))
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(8, 6))
                 .show(ui, |ui| {
                     ui.set_width((input_w - 12.0).max(160.0));
                     ui.style_mut().spacing.scroll.floating = true;
