@@ -226,7 +226,7 @@ fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
         .map(|c| strip_html_tags(&unescape_html_entities(c)))
         .unwrap_or_default();
     let asset_url = Some(format!(
-        "https://github.com/{REPO_SLUG}/releases/download/{tag_name}/FolioLab-{tag_name}-windows-x64.exe"
+        "https://github.com/{REPO_SLUG}/releases/download/{tag_name}/FolioLab.exe"
     ));
     Some(ReleaseInfo {
         tag_name,
@@ -337,9 +337,9 @@ pub(crate) fn cleanup_stale_update_files() {
     let _ = std::fs::remove_file(std::env::temp_dir().join("foliolab-update.tmp.exe"));
 }
 
-/// Atomically replace the running executable on Windows by renaming the active `.exe` to
-/// `.foliolab-old.exe`, moving the downloaded `.exe` into its place, and immediately launching
-/// the new version. Zero PowerShell / CMD helper scripts required.
+/// Atomically replace the running executable on Windows with a clean `FolioLab.exe` in the same
+/// folder, move the old running `.exe` to `.foliolab-old.exe`, and immediately launch the new
+/// version. Zero PowerShell / CMD helper scripts required.
 pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -348,18 +348,22 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
         let dir = current_exe
             .parent()
             .ok_or_else(|| "无法解析当前程序目录。".to_owned())?;
+        let target_exe = dir.join("FolioLab.exe");
         let old_backup = dir.join(".foliolab-old.exe");
         let _ = std::fs::remove_file(&old_backup);
 
         // Windows allows renaming a currently running executable.
         std::fs::rename(&current_exe, &old_backup)
             .map_err(|e| format!("无法备份旧版程序（请检查文件夹写入权限）：{e}"))?;
+        if target_exe != current_exe && target_exe.exists() {
+            let _ = std::fs::remove_file(&target_exe);
+        }
 
-        let moved = match std::fs::rename(downloaded_exe, &current_exe) {
+        let moved = match std::fs::rename(downloaded_exe, &target_exe) {
             Ok(()) => Ok(()),
             Err(_) => {
                 // Cross-drive fallback (e.g. %TEMP% on C: -> exe on F:)
-                std::fs::copy(downloaded_exe, &current_exe)
+                std::fs::copy(downloaded_exe, &target_exe)
                     .map(|_| {
                         let _ = std::fs::remove_file(downloaded_exe);
                     })
@@ -372,7 +376,7 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
             return Err(err);
         }
 
-        std::process::Command::new(&current_exe)
+        std::process::Command::new(&target_exe)
             .spawn()
             .map_err(|e| format!("新版已就绪，但自动重启失败：{e}"))?;
         Ok(())
