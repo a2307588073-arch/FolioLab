@@ -535,65 +535,141 @@ impl PaperApp {
         self.reload()
     }
 
+    pub(super) fn copy_papers_to_clipboard(&mut self, ctx: &egui::Context, ids: Vec<i64>, cut_source: Option<i64>) {
+        if ids.is_empty() {
+            return;
+        }
+        let n = ids.len();
+        self.clipboard_paper_ids = ids.clone();
+        self.clipboard_cut_source = cut_source;
+        let titles = self
+            .papers
+            .iter()
+            .filter(|p| ids.contains(&p.id))
+            .map(|p| p.title.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.copy_text(if titles.trim().is_empty() {
+            format!("{n} papers")
+        } else {
+            titles
+        });
+        let action = if cut_source.is_some() {
+            "已剪切"
+        } else {
+            "已复制"
+        };
+        self.set_notice(
+            NoticeKind::Success,
+            format!("{action} {n} 篇文献，进入目标合集后按 Ctrl+V 或右键粘贴"),
+        );
+    }
+
+    pub(super) fn paste_papers_to(&mut self, target: i64) {
+        if self.clipboard_paper_ids.is_empty() {
+            return;
+        }
+        let source_collection = self.clipboard_cut_source;
+        let ids = self.clipboard_paper_ids.clone();
+        let is_cut = source_collection.is_some();
+        self.transfer_papers(
+            &DragPapers {
+                paper_ids: ids,
+                source_collection,
+            },
+            target,
+            !is_cut,
+        );
+        if is_cut {
+            self.clipboard_paper_ids.clear();
+            self.clipboard_cut_source = None;
+        }
+    }
+
     pub(super) fn paper_shortcuts(&mut self, ctx: &egui::Context) {
         if ctx.wants_keyboard_input() || self.dedup_plan.is_some() {
             return;
         }
-        // Native egui integrations may translate the key into a clipboard event.
-        let (copy, paste) = ctx.input(|i| {
+        // Native egui integrations may translate keys into clipboard events.
+        let (copy, cut, paste, undo, redo, select_all, rename_key, delete_key) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
             (
                 i.events.iter().any(|e| matches!(e, egui::Event::Copy))
-                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::C)),
+                    || (cmd && i.key_pressed(egui::Key::C)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Cut))
+                    || (cmd && i.key_pressed(egui::Key::X)),
                 i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::V)),
+                    || (cmd && i.key_pressed(egui::Key::V)),
+                cmd && !shift && i.key_pressed(egui::Key::Z),
+                (cmd && i.key_pressed(egui::Key::Y))
+                    || (cmd && shift && i.key_pressed(egui::Key::Z)),
+                cmd && i.key_pressed(egui::Key::A),
+                i.key_pressed(egui::Key::F2),
+                i.key_pressed(egui::Key::Delete),
             )
         });
-        if copy {
+        if undo {
+            if let Err(e) = self.undo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+            return;
+        }
+        if redo {
+            if let Err(e) = self.redo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+            return;
+        }
+        if select_all && !self.papers.is_empty() {
+            self.selected_ids = self.papers.iter().map(|p| p.id).collect();
+            self.selection_group = self.selected_collection;
+            return;
+        }
+        if rename_key {
+            if let Some(p) = self.selected.clone() {
+                self.rename_paper_id = Some(p.id);
+                self.rename_paper_title = p.title;
+                self.rename_paper_focus_pending = true;
+            }
+            return;
+        }
+        if delete_key && !self.show_trash {
+            let ids: Vec<i64> = if !self.selected_ids.is_empty() {
+                self.selected_ids.iter().copied().collect()
+            } else if let Some(p) = &self.selected {
+                vec![p.id]
+            } else {
+                Vec::new()
+            };
+            if !ids.is_empty() {
+                let count = ids.len();
+                for id in ids {
+                    let _ = self.remove_to_trash(id);
+                }
+                self.selected_ids.clear();
+                self.set_notice(NoticeKind::Info, format!("已将 {count} 篇文献移至回收站"));
+            }
+            return;
+        }
+        if copy || cut {
             let mut ids: Vec<_> = self.selected_ids.iter().copied().collect();
             ids.sort_unstable();
             if ids.is_empty() {
                 ids.extend(self.selected.as_ref().map(|p| p.id));
             }
-            self.clipboard_paper_ids = ids;
-            let n = self.clipboard_paper_ids.len();
-            if n > 0 {
-                // egui-winit only emits Paste when the system clipboard contains text.
-                let titles = self
-                    .papers
-                    .iter()
-                    .filter(|p| self.selected_ids.contains(&p.id))
-                    .map(|p| p.title.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                let text = if self.selected_ids.is_empty() {
-                    self.selected
-                        .as_ref()
-                        .map(|p| p.title.clone())
-                        .unwrap_or_default()
-                } else {
-                    titles
-                };
-                ctx.copy_text(if text.trim().is_empty() {
-                    format!("{n} papers")
-                } else {
-                    text
-                });
-                self.set_notice(
-                    NoticeKind::Success,
-                    format!("已复制 {n} 篇文献，进入目标合集后按 Ctrl+V 粘贴"),
-                );
-            }
+            let cut_src = if cut {
+                self.selection_group.or(self.selected_collection)
+            } else {
+                None
+            };
+            self.copy_papers_to_clipboard(ctx, ids, cut_src);
         }
         if paste && !self.clipboard_paper_ids.is_empty() {
             if let Some(target) = self.selected_collection {
-                self.transfer_papers(
-                    &DragPapers {
-                        paper_ids: self.clipboard_paper_ids.clone(),
-                        source_collection: None,
-                    },
-                    target,
-                    true,
-                );
+                self.paste_papers_to(target);
+            } else {
+                self.set_notice(NoticeKind::Info, "请先选择一个目标合集后再粘贴（Ctrl+V）");
             }
         }
     }
@@ -657,13 +733,16 @@ impl PaperApp {
             removed,
             added: vec![],
         });
+        self.redo_moves.clear();
         self.reload()
     }
 
     pub(super) fn undo_move(&mut self) -> Result<(), String> {
-        match self.pending_moves.last() {
-            None => return Ok(()),
-            Some(PendingMove::Group(original, target)) => {
+        let Some(op) = self.pending_moves.last().cloned() else {
+            return Ok(());
+        };
+        match &op {
+            PendingMove::Group(original, target) => {
                 let mut current =
                     database::shared::paper(&self.db, &original.group_id, &original.id)?
                         .ok_or("文献已不存在")?;
@@ -677,14 +756,57 @@ impl PaperApp {
                     crate::collab::protocol::SyncPayload::PaperUpsert { paper: current },
                 )?;
             }
-            Some(PendingMove::Local {
+            PendingMove::GroupFolderMove {
+                group_id,
+                folder_id,
+                old_parent,
+                ..
+            } => {
+                let Some(mut folder) = self
+                    .lan
+                    .folders
+                    .iter()
+                    .find(|f| &f.id == folder_id && &f.group_id == group_id)
+                    .cloned()
+                else {
+                    return Err("群组文件夹已不存在".into());
+                };
+                folder.parent_id = old_parent.clone();
+                self.submit_group(
+                    group_id,
+                    crate::collab::protocol::SyncPayload::FolderUpsert { folder },
+                )?;
+            }
+            PendingMove::CollectionMove { id, old_parent, .. } => {
+                let col = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .ok_or("合集已不存在")?;
+                let leaf = self.collection_display_name(col);
+                self.update_collection_path(*id, *old_parent, &leaf)?;
+            }
+            PendingMove::CollectionRename { id, old_name, .. } => {
+                let parent = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .ok_or("合集已不存在")?
+                    .parent_id;
+                self.update_collection_path(*id, parent, old_name)?;
+            }
+            PendingMove::Local {
                 target,
                 removed,
                 added,
-            }) => {
+            } => {
                 let tx = self.db.transaction().map_err(|e| e.to_string())?;
                 for (id, source) in removed {
-                    tx.execute("INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",params![id,source]).map_err(|e|e.to_string())?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",
+                        params![id, source],
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
                 for id in added {
                     tx.execute(
@@ -707,8 +829,105 @@ impl PaperApp {
             }
         }
         self.pending_moves.pop();
+        self.redo_moves.push(op);
         self.reload()?;
-        self.set_notice(NoticeKind::Success, "已撤销移动");
+        self.set_notice(NoticeKind::Success, "已撤销上一步操作 (Ctrl+Z)");
+        Ok(())
+    }
+
+    pub(super) fn redo_move(&mut self) -> Result<(), String> {
+        let Some(op) = self.redo_moves.pop() else {
+            return Ok(());
+        };
+        match &op {
+            PendingMove::Group(original, target) => {
+                let mut current =
+                    database::shared::paper(&self.db, &original.group_id, &original.id)?
+                        .ok_or("文献已不存在")?;
+                current.folder_id = target.clone();
+                let group = current.group_id.clone();
+                self.submit_group(
+                    &group,
+                    crate::collab::protocol::SyncPayload::PaperUpsert { paper: current },
+                )?;
+            }
+            PendingMove::GroupFolderMove {
+                group_id,
+                folder_id,
+                new_parent,
+                ..
+            } => {
+                let Some(mut folder) = self
+                    .lan
+                    .folders
+                    .iter()
+                    .find(|f| &f.id == folder_id && &f.group_id == group_id)
+                    .cloned()
+                else {
+                    return Err("群组文件夹已不存在".into());
+                };
+                folder.parent_id = new_parent.clone();
+                self.submit_group(
+                    group_id,
+                    crate::collab::protocol::SyncPayload::FolderUpsert { folder },
+                )?;
+            }
+            PendingMove::CollectionMove { id, new_parent, .. } => {
+                let col = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .ok_or("合集已不存在")?;
+                let leaf = self.collection_display_name(col);
+                self.update_collection_path(*id, *new_parent, &leaf)?;
+            }
+            PendingMove::CollectionRename { id, new_name, .. } => {
+                let parent = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .ok_or("合集已不存在")?
+                    .parent_id;
+                self.update_collection_path(*id, parent, new_name)?;
+            }
+            PendingMove::Local {
+                target,
+                removed,
+                added,
+            } => {
+                let tx = self.db.transaction().map_err(|e| e.to_string())?;
+                for (id, source) in removed {
+                    tx.execute(
+                        "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                        params![id, source],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if let Some(t) = target {
+                    for id in added {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",
+                            params![id, t],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                if let Some(p) = &mut self.selected {
+                    if let Some(source) = removed.get(&p.id) {
+                        p.collection_ids.retain(|c| c != source);
+                    }
+                    if let Some(t) = target {
+                        if added.contains(&p.id) && !p.collection_ids.contains(t) {
+                            p.collection_ids.push(*t);
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_moves.push(op);
+        self.reload()?;
+        self.set_notice(NoticeKind::Success, "已重做操作 (Ctrl+Y)");
         Ok(())
     }
     pub(super) fn transfer_papers(&mut self, papers: &DragPapers, target: i64, paste: bool) {
@@ -763,13 +982,16 @@ impl PaperApp {
             linked.push(id);
         }
         tx.commit().map_err(|e| e.to_string())?;
-        if !removed.is_empty() {
-            self.selected_ids.retain(|id| !removed.contains_key(id));
+        if !removed.is_empty() || !added.is_empty() {
+            if !removed.is_empty() {
+                self.selected_ids.retain(|id| !removed.contains_key(id));
+            }
             self.pending_moves.push(PendingMove::Local {
                 target: Some(target),
                 removed,
                 added,
             });
+            self.redo_moves.clear();
         }
         let first = *linked.first().ok_or("没有可用的文献")?;
         if paste {
@@ -1040,11 +1262,21 @@ impl PaperApp {
             .iter()
             .find(|c| c.id == id)
             .ok_or("合集不存在")?;
+        let old_parent = col.parent_id;
+        if old_parent == new_parent {
+            return Ok(());
+        }
         let leaf = self.collection_display_name(col);
         self.update_collection_path(id, new_parent, &leaf)?;
         if let Some(pid) = new_parent {
             self.expanded_collections.insert(pid);
         }
+        self.pending_moves.push(PendingMove::CollectionMove {
+            id,
+            old_parent,
+            new_parent,
+        });
+        self.redo_moves.clear();
         self.reload()
     }
 
@@ -1077,13 +1309,24 @@ impl PaperApp {
         if name.is_empty() {
             return Ok(());
         }
-        let parent = self
+        let col = self
             .collections
             .iter()
             .find(|c| c.id == id)
-            .ok_or("合集不存在")?
-            .parent_id;
+            .ok_or("合集不存在")?;
+        let parent = col.parent_id;
+        let old_name = self.collection_display_name(col);
+        if old_name == name {
+            self.rename_collection_id = None;
+            return Ok(());
+        }
         self.update_collection_path(id, parent, name)?;
+        self.pending_moves.push(PendingMove::CollectionRename {
+            id,
+            old_name,
+            new_name: name.to_owned(),
+        });
+        self.redo_moves.clear();
         self.rename_collection_id = None;
         self.reload()
     }

@@ -10,6 +10,7 @@ mod app;
 mod backup;
 mod citations;
 mod collab;
+mod community;
 mod database;
 mod i18n;
 mod icons;

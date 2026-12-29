@@ -387,18 +387,27 @@ pub(crate) fn apply_theme_with_accent(
 
     visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_LG);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.hairline);
-    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_MD);
-    visuals.popup_shadow = egui::epaint::Shadow {
-        offset: [0, 4],
-        blur: 14,
+    visuals.window_shadow = egui::epaint::Shadow {
+        offset: [0, 10],
+        blur: 28,
         spread: 0,
-        color: egui::Color32::from_black_alpha(if dark { 110 } else { 20 }),
+        color: egui::Color32::from_black_alpha(if dark { 150 } else { 32 }),
+    };
+    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 20,
+        spread: 0,
+        color: egui::Color32::from_black_alpha(if dark { 135 } else { 26 }),
     };
 
     ctx.set_visuals(visuals);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = egui::vec2(8.0, 6.0);
         style.spacing.button_padding = egui::vec2(11.0, 5.0);
+        style.spacing.menu_margin = egui::Margin::symmetric(6, 6);
+        style.spacing.menu_spacing = 4.0;
+        style.spacing.window_margin = egui::Margin::symmetric(18, 16);
         style.spacing.text_edit_width = 220.0;
         style.spacing.scroll.floating = true;
         style.spacing.scroll.bar_width = 0.0;
@@ -1754,6 +1763,172 @@ pub(crate) fn searchable_model_popup(
         }
     }
     ev
+}
+
+/// Refined editorial context menu styling & helpers (consistent height, shortcut hints, hover tint).
+pub(crate) fn apply_context_menu_style(ui: &mut egui::Ui, p: &ThemePalette) {
+    ui.set_min_width(188.0);
+    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
+    let v = ui.visuals_mut();
+    v.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    v.widgets.hovered.weak_bg_fill = p.primary_tint;
+    v.widgets.hovered.bg_fill = p.primary_tint;
+    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_SM);
+    v.widgets.active.weak_bg_fill = p.primary_tint;
+    v.widgets.active.bg_fill = p.primary_tint;
+    v.widgets.active.bg_stroke = egui::Stroke::NONE;
+    v.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_SM);
+    v.widgets.open.weak_bg_fill = p.primary_tint;
+    v.widgets.open.bg_fill = p.primary_tint;
+    v.widgets.open.bg_stroke = egui::Stroke::NONE;
+    v.widgets.open.corner_radius = egui::CornerRadius::same(RADIUS_SM);
+}
+
+pub(crate) fn ctx_menu_item(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+) -> egui::Response {
+    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        if enabled && resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(RADIUS_SM),
+                p.primary_tint,
+            );
+        }
+        let text_color = if !enabled {
+            p.disabled_fg
+        } else if resp.hovered() {
+            p.ink
+        } else {
+            p.body
+        };
+        ui.painter().text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(TEXT_BASE),
+            text_color,
+        );
+        if let Some(sc) = shortcut {
+            ui.painter().text(
+                egui::pos2(rect.right() - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                sc,
+                egui::FontId::proportional(TEXT_XS),
+                if enabled { p.muted_soft } else { p.disabled_fg },
+            );
+        }
+    }
+    resp
+}
+
+pub(crate) fn ctx_menu_danger(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    shortcut: Option<&str>,
+) -> egui::Response {
+    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(RADIUS_SM),
+                p.error_tint,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(TEXT_BASE),
+            p.error,
+        );
+        if let Some(sc) = shortcut {
+            ui.painter().text(
+                egui::pos2(rect.right() - 10.0, rect.center().y),
+                egui::Align2::RIGHT_CENTER,
+                sc,
+                egui::FontId::proportional(TEXT_XS),
+                p.error.gamma_multiply(0.75),
+            );
+        }
+    }
+    resp
+}
+
+pub(crate) fn ctx_menu_sep(ui: &mut egui::Ui, p: &ThemePalette) {
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(176.0), 7.0),
+        egui::Sense::hover(),
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(rect.left() + 8.0, rect.center().y),
+            egui::pos2(rect.right() - 8.0, rect.center().y),
+        ],
+        egui::Stroke::new(1.0_f32, p.hairline_soft),
+    );
+}
+
+/// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).
+pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
+    egui::Frame::NONE
+        .fill(p.canvas)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+        .inner_margin(egui::Margin::symmetric(20, 18))
+}
+
+/// Clean status / verification pill badge (no neon glow, disciplined editorial contrast).
+pub(crate) fn status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    stroke: egui::Color32,
+) {
+    let galley = ui.painter().layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(TEXT_XS),
+        fg,
+    );
+    let size = egui::vec2(galley.size().x + 14.0, 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_PILL),
+            bg,
+            egui::Stroke::new(1.0_f32, stroke),
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
 }
 
 #[cfg(test)]

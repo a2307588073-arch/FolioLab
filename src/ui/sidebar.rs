@@ -572,8 +572,10 @@ impl PaperApp {
                                     } else if response.clicked() {
                                         self.lan.personal();
                                         self.selected_collection = Some(collection.id);
+                                        // Unified with Group folder interaction:
+                                        // first click selects & expands; second click on already-selected expanded folder collapses.
                                         if has_children {
-                                            if is_expanded {
+                                            if selected && is_expanded {
                                                 self.expanded_collections.remove(&collection.id);
                                             } else {
                                                 self.expanded_collections.insert(collection.id);
@@ -586,28 +588,172 @@ impl PaperApp {
                                         self.show_duplicates = false;
                                     }
                                     response.context_menu(|ui| {
-                                        if ui
-                                            .button(if is_zh {
+                                        crate::theme::apply_context_menu_style(ui, &p);
+                                        if crate::theme::ctx_menu_item(
+                                            ui,
+                                            &p,
+                                            if is_zh {
                                                 "新建子合集"
                                             } else {
                                                 "New sub-collection"
-                                            })
-                                            .clicked()
+                                            },
+                                            None,
+                                            true,
+                                        )
+                                        .clicked()
                                         {
                                             self.new_subcollection_parent = Some(collection.id);
                                             self.new_subcollection_name.clear();
                                             self.expanded_collections.insert(collection.id);
                                             ui.close_menu();
                                         }
-                                        if ui.button(tr(self.language, "rename")).clicked() {
+                                        let clip_n = self.clipboard_paper_ids.len();
+                                        let paste_label = if clip_n > 0 {
+                                            if self.clipboard_cut_source.is_some() {
+                                                if is_zh {
+                                                    format!("移动粘贴到此处 ({clip_n})")
+                                                } else {
+                                                    format!("Move-paste here ({clip_n})")
+                                                }
+                                            } else if is_zh {
+                                                format!("粘贴文献到此处 ({clip_n})")
+                                            } else {
+                                                format!("Paste papers here ({clip_n})")
+                                            }
+                                        } else if is_zh {
+                                            "粘贴文献到此处".to_owned()
+                                        } else {
+                                            "Paste papers here".to_owned()
+                                        };
+                                        if crate::theme::ctx_menu_item(
+                                            ui,
+                                            &p,
+                                            &paste_label,
+                                            Some("Ctrl+V"),
+                                            clip_n > 0,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.paste_papers_to(collection.id);
+                                            ui.close_menu();
+                                        }
+                                        crate::theme::ctx_menu_sep(ui, &p);
+                                        if crate::theme::ctx_menu_item(
+                                            ui,
+                                            &p,
+                                            tr(self.language, "rename"),
+                                            Some("F2"),
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
                                             self.rename_collection_id = Some(collection.id);
                                             self.new_collection_name =
                                                 self.collection_display_name(&collection);
                                             ui.close_menu();
                                         }
-                                        if ui
-                                            .button(tr(self.language, "delete_collection"))
+                                        ui.menu_button(
+                                            if is_zh {
+                                                "移动到上级目录…"
+                                            } else {
+                                                "Move to parent…"
+                                            },
+                                            |ui| {
+                                                crate::theme::apply_context_menu_style(ui, &p);
+                                                if collection.parent_id.is_some()
+                                                    && crate::theme::ctx_menu_item(
+                                                        ui,
+                                                        &p,
+                                                        if is_zh {
+                                                            "顶层根目录"
+                                                        } else {
+                                                            "Top-level root"
+                                                        },
+                                                        None,
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    move_col_action = Some((collection.id, None));
+                                                    ui.close_menu();
+                                                }
+                                                let mut found = collection.parent_id.is_some();
+                                                for target in &all_cols {
+                                                    if target.id == collection.id
+                                                        || collection.parent_id == Some(target.id)
+                                                    {
+                                                        continue;
+                                                    }
+                                                    let mut cur = target.parent_id;
+                                                    let mut is_desc = false;
+                                                    for _ in 0..32 {
+                                                        let Some(pid) = cur else { break };
+                                                        if pid == collection.id {
+                                                            is_desc = true;
+                                                            break;
+                                                        }
+                                                        cur = all_cols
+                                                            .iter()
+                                                            .find(|c| c.id == pid)
+                                                            .and_then(|c| c.parent_id);
+                                                    }
+                                                    if is_desc {
+                                                        continue;
+                                                    }
+                                                    found = true;
+                                                    let path = self.collection_full_path(target.id);
+                                                    if crate::theme::ctx_menu_item(
+                                                        ui, &p, &path, None, true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        move_col_action =
+                                                            Some((collection.id, Some(target.id)));
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                                if !found {
+                                                    ui.weak(if is_zh {
+                                                        "暂无其他可选目录"
+                                                    } else {
+                                                        "No other target folders"
+                                                    });
+                                                }
+                                            },
+                                        );
+                                        if has_children {
+                                            let toggle_lbl = if is_expanded {
+                                                if is_zh {
+                                                    "折叠子合集"
+                                                } else {
+                                                    "Collapse subfolders"
+                                                }
+                                            } else if is_zh {
+                                                "展开子合集"
+                                            } else {
+                                                "Expand subfolders"
+                                            };
+                                            if crate::theme::ctx_menu_item(
+                                                ui, &p, toggle_lbl, None, true,
+                                            )
                                             .clicked()
+                                            {
+                                                if is_expanded {
+                                                    self.expanded_collections.remove(&collection.id);
+                                                } else {
+                                                    self.expanded_collections.insert(collection.id);
+                                                }
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        crate::theme::ctx_menu_sep(ui, &p);
+                                        if crate::theme::ctx_menu_danger(
+                                            ui,
+                                            &p,
+                                            tr(self.language, "delete_collection"),
+                                            None,
+                                        )
+                                        .clicked()
                                         {
                                             if let Err(error) =
                                                 self.delete_collection(collection.id)

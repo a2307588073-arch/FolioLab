@@ -65,14 +65,70 @@ impl GroupHeader {
 
 impl PaperApp {
     fn grouped_paper_rows(&self, is_zh: bool) -> Option<Vec<ListRow>> {
-        let parent = self.selected_collection?;
         if self.show_recent
             || self.show_duplicates
             || self.show_trash
             || self.status_filter.is_some()
             || self.tag_filter.is_some()
-            || !self.collections.iter().any(|c| c.parent_id == Some(parent))
         {
+            return None;
+        }
+        // Library Root (全部文献): Windows-Explorer-style top-level folders + root unfiled papers
+        let Some(parent) = self.selected_collection else {
+            if !self.library_root_folders_view
+                || !self.search.trim().is_empty()
+                || self.collections.is_empty()
+            {
+                return None;
+            }
+            let mut routes = HashMap::new();
+            let mut groups: Vec<(i64, String, Vec<usize>)> = Vec::new();
+            for (depth, col) in self.collection_tree(None) {
+                if depth == 0 {
+                    groups.push((col.id, self.collection_display_name(col), Vec::new()));
+                }
+                if !groups.is_empty() {
+                    routes.insert(col.id, groups.len() - 1);
+                }
+            }
+            let mut unfiled = Vec::new();
+            for (index, paper) in self.papers.iter().enumerate() {
+                if paper.collection_ids.is_empty() {
+                    unfiled.push(index);
+                } else {
+                    for group in paper.collection_ids.iter().filter_map(|id| routes.get(id)) {
+                        let indices = &mut groups[*group].2;
+                        if indices.last() != Some(&index) {
+                            indices.push(index);
+                        }
+                    }
+                }
+            }
+            if !unfiled.is_empty() {
+                let label = if is_zh {
+                    "根目录（未归类文献）"
+                } else {
+                    "Root (Unfiled)"
+                };
+                groups.push((0, label.to_owned(), unfiled));
+            }
+            let mut rows = Vec::new();
+            for (id, name, indices) in groups {
+                let key = (0, id);
+                let collapsed = self.collapsed_paper_groups.contains(&key);
+                rows.push(ListRow::Header(GroupHeader {
+                    key,
+                    name,
+                    count: indices.len(),
+                    collapsed,
+                }));
+                if !collapsed {
+                    rows.extend(indices.into_iter().map(|index| ListRow::Paper(id, index)));
+                }
+            }
+            return Some(rows);
+        };
+        if !self.collections.iter().any(|c| c.parent_id == Some(parent)) {
             return None;
         }
 
@@ -382,6 +438,27 @@ impl PaperApp {
                                 .strong()
                                 .color(p.ink),
                         ).truncate());
+                        // Windows-Explorer-style "Up one level" navigation button when inside a collection
+                        if let Some(cid) = self.selected_collection {
+                            let parent_id = self
+                                .collections
+                                .iter()
+                                .find(|c| c.id == cid)
+                                .and_then(|c| c.parent_id);
+                            let full_path = self.collection_full_path(cid);
+                            ui.horizontal(|ui| {
+                                if compact_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "↑ 上一级" } else { "↑ Up" },
+                                )
+                                .on_hover_text(full_path)
+                                .clicked()
+                                {
+                                    self.selected_collection = parent_id;
+                                }
+                            });
+                        }
                         let active_cid = self.selected_collection;
                         let pending_in_col = active_cid.map_or(0, |cid| {
                             self.papers
@@ -400,6 +477,70 @@ impl PaperApp {
                                 .size(TEXT_SM)
                                 .color(p.muted),
                             );
+                            // Explorer quick actions: folder view toggle, paste, undo/redo
+                            let is_plain_root = self.selected_collection.is_none()
+                                && !self.show_trash
+                                && !self.show_recent
+                                && !self.show_duplicates
+                                && self.status_filter.is_none()
+                                && self.tag_filter.is_none()
+                                && !self.collections.is_empty();
+                            if is_plain_root {
+                                ui.add_space(6.0);
+                                let toggle_lbl = if self.library_root_folders_view {
+                                    if is_zh { "文件夹视图" } else { "Folder view" }
+                                } else if is_zh {
+                                    "平铺视图"
+                                } else {
+                                    "Flat view"
+                                };
+                                if compact_button(ui, &p, toggle_lbl)
+                                    .on_hover_text(if is_zh {
+                                        "切换文库根目录的文件夹分组 / 平铺列表视图"
+                                    } else {
+                                        "Toggle folder tree / flat list view"
+                                    })
+                                    .clicked()
+                                {
+                                    self.library_root_folders_view = !self.library_root_folders_view;
+                                }
+                            }
+                            if let Some(cid) = active_cid {
+                                if !self.clipboard_paper_ids.is_empty() {
+                                    ui.add_space(4.0);
+                                    let clip_n = self.clipboard_paper_ids.len();
+                                    let plbl = if self.clipboard_cut_source.is_some() {
+                                        if is_zh { format!("移动粘贴 ({clip_n})") } else { format!("Move-paste ({clip_n})") }
+                                    } else if is_zh {
+                                        format!("粘贴 ({clip_n})")
+                                    } else {
+                                        format!("Paste ({clip_n})")
+                                    };
+                                    if compact_button(ui, &p, &plbl).clicked() {
+                                        self.paste_papers_to(cid);
+                                    }
+                                }
+                            }
+                            if !self.pending_moves.is_empty() {
+                                if icon_button(ui, Icon::Undo, p.muted, p.surface_card, None, 22.0)
+                                    .on_hover_text(if is_zh { "撤销 (Ctrl+Z)" } else { "Undo (Ctrl+Z)" })
+                                    .clicked()
+                                {
+                                    if let Err(e) = self.undo_move() {
+                                        self.set_notice(NoticeKind::Error, e);
+                                    }
+                                }
+                            }
+                            if !self.redo_moves.is_empty() {
+                                if icon_button(ui, Icon::Redo, p.muted, p.surface_card, None, 22.0)
+                                    .on_hover_text(if is_zh { "重做 (Ctrl+Y)" } else { "Redo (Ctrl+Y)" })
+                                    .clicked()
+                                {
+                                    if let Err(e) = self.redo_move() {
+                                        self.set_notice(NoticeKind::Error, e);
+                                    }
+                                }
+                            }
                             if let Some(cid) = active_cid.filter(|_| pending_in_col > 0) {
                                 ui.add_space(6.0);
                                 ui.label(
@@ -823,6 +964,13 @@ impl PaperApp {
                 let mut status_change_action: Option<(i64, &'static str)> = None;
                 let mut transfer_action = None;
                 let mut group_drop = None;
+                let mut header_drop_root: Option<DragPapers> = None;
+                let mut header_open: Option<i64> = None;
+                let mut header_new_sub: Option<i64> = None;
+                let mut header_paste: Option<i64> = None;
+                let mut header_rename: Option<i64> = None;
+                let has_clipboard = !self.clipboard_paper_ids.is_empty();
+                let rename_lbl = tr(self.language, "rename");
                 let mut open_summary_action: Option<i64> = None;
                 let pending_summary_id = self.ai.pending_summary.as_ref().map(|(pid, _)| *pid);
                 let row_count = groups.as_ref().map_or(self.papers.len(), Vec::len);
@@ -861,7 +1009,7 @@ impl PaperApp {
                             }
                         }).collect();
                         let mut render_paper = |ui: &mut egui::Ui, paper: Paper, group: Option<i64>, selection_area:&mut SelectionArea| {
-                            let source = group.or(self.selected_collection);
+                            let source = group.filter(|&id| id > 0).or(self.selected_collection);
                             let is_selected =
                                 self.selected.as_ref().is_some_and(|sel| sel.id == paper.id);
                             let checked = self.selected_ids.contains(&paper.id) && self.selection_group==source;
@@ -1392,20 +1540,34 @@ impl PaperApp {
                                 response.dnd_set_drag_payload(DragPapers {paper_ids,source_collection:source});
                             }
                             response.context_menu(|ui| {
+                                crate::theme::apply_context_menu_style(ui, &p);
                                 if !self.show_trash
                                     && !paper.pdf_path.is_empty()
-                                    && ui
-                                        .button(if is_zh {
+                                    && crate::theme::ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        if is_zh {
                                             "分享到群组…"
                                         } else {
                                             "Share to group…"
-                                        })
-                                        .clicked()
+                                        },
+                                        None,
+                                        true,
+                                    )
+                                    .clicked()
                                 {
                                     self.share_dialog((!checked).then_some(&paper));
                                     ui.close_menu();
                                 }
-                                if ui.button(tr(self.language, "open_pdf")).clicked() {
+                                if crate::theme::ctx_menu_item(
+                                    ui,
+                                    &p,
+                                    tr(self.language, "open_pdf"),
+                                    Some("Enter"),
+                                    true,
+                                )
+                                .clicked()
+                                {
                                     if paper.pdf_path.trim().is_empty() {
                                         self.set_notice(
                                             NoticeKind::Error,
@@ -1420,40 +1582,95 @@ impl PaperApp {
                                     }
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !paper.pdf_path.trim().is_empty(),
-                                        egui::Button::new(if is_zh {
-                                            "用外部程序打开"
-                                        } else {
-                                            "Open externally"
-                                        }),
-                                    )
-                                    .clicked()
+                                if crate::theme::ctx_menu_item(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "用外部程序打开"
+                                    } else {
+                                        "Open externally"
+                                    },
+                                    None,
+                                    !paper.pdf_path.trim().is_empty(),
+                                )
+                                .clicked()
                                 {
                                     if let Err(err) = self.open_external(&paper) {
                                         self.set_notice(NoticeKind::Error, err);
                                     }
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .add_enabled(
-                                        !paper.pdf_path.trim().is_empty()
-                                            || !paper.source_path.trim().is_empty(),
-                                        egui::Button::new(if is_zh {
-                                            "打开所在文件夹"
-                                        } else {
-                                            "Reveal in folder"
-                                        }),
-                                    )
-                                    .clicked()
+                                if crate::theme::ctx_menu_item(
+                                    ui,
+                                    &p,
+                                    if is_zh {
+                                        "打开所在文件夹"
+                                    } else {
+                                        "Reveal in folder"
+                                    },
+                                    None,
+                                    !paper.pdf_path.trim().is_empty()
+                                        || !paper.source_path.trim().is_empty(),
+                                )
+                                .clicked()
                                 {
                                     Self::reveal_paper_location(&paper);
                                     ui.close_menu();
                                 }
-                                if ui
-                                    .button(if is_zh { "重命名…" } else { "Rename…" })
+                                crate::theme::ctx_menu_sep(ui, &p);
+                                if !self.show_trash {
+                                    if crate::theme::ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        if is_zh { "剪切" } else { "Cut" },
+                                        Some("Ctrl+X"),
+                                        source.is_some(),
+                                    )
                                     .clicked()
+                                    {
+                                        self.copy_papers_to_clipboard(ctx, chosen(self), source);
+                                        ui.close_menu();
+                                    }
+                                    if crate::theme::ctx_menu_item(
+                                        ui,
+                                        &p,
+                                        if is_zh { "复制" } else { "Copy" },
+                                        Some("Ctrl+C"),
+                                        true,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.copy_papers_to_clipboard(ctx, chosen(self), None);
+                                        ui.close_menu();
+                                    }
+                                    if let Some(target_col) = self.selected_collection {
+                                        if !self.clipboard_paper_ids.is_empty()
+                                            && crate::theme::ctx_menu_item(
+                                                ui,
+                                                &p,
+                                                if is_zh {
+                                                    "粘贴到当前合集"
+                                                } else {
+                                                    "Paste here"
+                                                },
+                                                Some("Ctrl+V"),
+                                                true,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.paste_papers_to(target_col);
+                                            ui.close_menu();
+                                        }
+                                    }
+                                }
+                                if crate::theme::ctx_menu_item(
+                                    ui,
+                                    &p,
+                                    if is_zh { "重命名…" } else { "Rename…" },
+                                    Some("F2"),
+                                    true,
+                                )
+                                .clicked()
                                 {
                                     self.rename_paper_id = Some(paper.id);
                                     self.rename_paper_title = paper.title.clone();
@@ -1466,7 +1683,22 @@ impl PaperApp {
                                         (false, if is_zh {"复制到合集"} else {"Copy to collection"}),
                                     ] {
                                         ui.menu_button(label, |ui| {
-                                            if moving && source.is_some() && ui.button("移出当前合集（保留在文库）").clicked(){
+                                            crate::theme::apply_context_menu_style(ui, &p);
+                                            if moving
+                                                && source.is_some()
+                                                && crate::theme::ctx_menu_item(
+                                                    ui,
+                                                    &p,
+                                                    if is_zh {
+                                                        "移回根目录（移出当前合集）"
+                                                    } else {
+                                                        "Move to root (remove from collection)"
+                                                    },
+                                                    None,
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
                                                 transfer_action=Some((DragPapers{paper_ids:chosen(self),source_collection:source},None));
                                                 ui.close_menu();
                                             }
@@ -1476,16 +1708,16 @@ impl PaperApp {
                                             for col in &self.collections {
                                                 if ui.selectable_label(paper.collection_ids.contains(&col.id), self.collection_full_path(col.id)).clicked() {
                                                     transfer_action = Some((DragPapers {
-                                                    paper_ids: chosen(self),
+                                                        paper_ids: chosen(self),
                                                         source_collection: if moving {source} else {None},
-                                                },Some(col.id)));
+                                                    },Some(col.id)));
                                                     ui.close_menu();
                                                 }
                                             }
                                         });
                                     }
                                 }
-                                ui.separator();
+                                crate::theme::ctx_menu_sep(ui, &p);
                                 if ui
                                     .button(if is_zh {
                                         "插入到 WordCraft (.docx)"
@@ -1640,14 +1872,74 @@ impl PaperApp {
                                 VisibleRow::Header(header) => {
                                     let response = header.show(ui, row_height, &p);
                                     selection_area.exclude(response.rect);
+                                    let target_cid = header.key.1;
                                     if response.dnd_hover_payload::<DragPapers>().is_some() {
                                         ui.painter().rect_stroke(response.rect, 6., egui::Stroke::new(2.0_f32, p.primary), egui::StrokeKind::Inside);
                                         if let Some(payload) = response.dnd_release_payload::<DragPapers>() {
-                                            group_drop = Some((payload,header.key.1));
+                                            if target_cid > 0 {
+                                                group_drop = Some((payload, target_cid));
+                                            } else {
+                                                header_drop_root = Some((*payload).clone());
+                                            }
                                         }
                                     }
                                     if response.clicked() {
                                         toggle_group = Some(header.key);
+                                    }
+                                    if target_cid > 0 {
+                                        response.context_menu(|ui| {
+                                            crate::theme::apply_context_menu_style(ui, &p);
+                                            if crate::theme::ctx_menu_item(
+                                                ui,
+                                                &p,
+                                                if is_zh { "打开合集" } else { "Open collection" },
+                                                None,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                header_open = Some(target_cid);
+                                                ui.close_menu();
+                                            }
+                                            if crate::theme::ctx_menu_item(
+                                                ui,
+                                                &p,
+                                                if is_zh { "新建子合集" } else { "New sub-collection" },
+                                                None,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                header_new_sub = Some(target_cid);
+                                                ui.close_menu();
+                                            }
+                                            if has_clipboard
+                                                && crate::theme::ctx_menu_item(
+                                                    ui,
+                                                    &p,
+                                                    if is_zh { "粘贴文献到此处" } else { "Paste papers here" },
+                                                    Some("Ctrl+V"),
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                header_paste = Some(target_cid);
+                                                ui.close_menu();
+                                            }
+                                            crate::theme::ctx_menu_sep(ui, &p);
+                                            if crate::theme::ctx_menu_item(
+                                                ui,
+                                                &p,
+                                                rename_lbl,
+                                                Some("F2"),
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                header_rename = Some(target_cid);
+                                                ui.close_menu();
+                                            }
+                                        });
                                     }
                                 }
                                 VisibleRow::Paper(Some(group), paper) => {
@@ -1677,6 +1969,29 @@ impl PaperApp {
                 }
                 if let Some((papers, target)) = group_drop {
                     self.transfer_papers(&papers, target, false);
+                }
+                if let Some(papers) = header_drop_root {
+                    if let Err(e) = self.remove_membership(&papers) {
+                        self.set_notice(NoticeKind::Error, e);
+                    }
+                }
+                if let Some(cid) = header_open {
+                    self.selected_collection = Some(cid);
+                    self.expanded_collections.insert(cid);
+                }
+                if let Some(cid) = header_new_sub {
+                    self.new_subcollection_parent = Some(cid);
+                    self.new_subcollection_name.clear();
+                    self.expanded_collections.insert(cid);
+                }
+                if let Some(cid) = header_paste {
+                    self.paste_papers_to(cid);
+                }
+                if let Some(cid) = header_rename {
+                    if let Some(col) = self.collections.iter().find(|c| c.id == cid).cloned() {
+                        self.rename_collection_id = Some(cid);
+                        self.new_collection_name = self.collection_display_name(&col);
+                    }
                 }
                 if let Some((pid, cid)) = accept_action {
                     if let Err(err) = self.accept_ai_link(pid, cid) {

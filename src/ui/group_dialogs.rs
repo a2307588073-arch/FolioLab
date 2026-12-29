@@ -73,10 +73,20 @@ impl PaperApp {
         };
         let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
         let mut done = false;
-        egui::Window::new(title).open(&mut open).id(egui::Id::new("group_dialog"))
-            .collapsible(false).default_width(420.).resizable(false).show(ctx,|ui|{
-                ui.set_width(425.);
-                ui.add_space(6.);
+        egui::Window::new(egui::RichText::new(title).size(15.0).strong().color(p.ink))
+            .open(&mut open)
+            .id(egui::Id::new("group_dialog"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .frame(crate::theme::styled_dialog_frame(p))
+            .collapsible(false)
+            .default_width(440.)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_width(440.);
+                ui.add_space(4.);
+                ui.separator();
+                ui.add_space(10.);
                 match &mut dialog{
                     Dialog::Admins{group,selected}=>{
                         if let Some(admins)=self.lan.admins.get(group){

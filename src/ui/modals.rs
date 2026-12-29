@@ -924,23 +924,31 @@ impl PaperApp {
             if esc {
                 self.restore_confirmation = false;
             }
-            egui::Window::new(tr(self.language, "restore_title"))
+            egui::Window::new(egui::RichText::new(tr(self.language, "restore_title")).size(15.0).strong().color(p.ink))
                 .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(crate::theme::styled_dialog_frame(&p))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(10.0);
                     ui.label(tr(self.language, "restore_warning"));
-                    ui.add_space(8.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if primary_button(ui, &p, tr(self.language, "choose_backup")).clicked() {
-                            self.restore_confirmation = false;
-                            if let Err(error) = self.restore_library() {
-                                self.notice = error;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_button(ui, &p, tr(self.language, "choose_backup")).clicked() {
+                                self.restore_confirmation = false;
+                                if let Err(error) = self.restore_library() {
+                                    self.notice = error;
+                                }
                             }
-                        }
-                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
-                            self.restore_confirmation = false;
-                        }
+                            if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                                self.restore_confirmation = false;
+                            }
+                        });
                     });
                 });
         }
@@ -955,14 +963,23 @@ impl PaperApp {
                 let mut open = true;
                 let mut submit = enter;
                 let mut cancel = false;
-                egui::Window::new(if is_zh { "重命名文献" } else { "Rename Paper" })
+                egui::Window::new(
+                    egui::RichText::new(if is_zh { "重命名文献" } else { "Rename Paper" })
+                        .size(15.0)
+                        .strong()
+                        .color(p.ink),
+                )
                     .order(egui::Order::Foreground)
+                    .frame(crate::theme::styled_dialog_frame(&p))
                     .collapsible(false)
                     .resizable(false)
                     .open(&mut open)
                     .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ctx, |ui| {
-                        ui.set_min_width(420.0);
+                        ui.set_min_width(440.0);
+                        ui.add_space(4.0);
+                        ui.separator();
+                        ui.add_space(10.0);
                         ui.label(
                             egui::RichText::new(if is_zh {
                                 "请输入新的文献标题（Enter 保存，Esc 取消）："
@@ -1457,34 +1474,42 @@ impl PaperApp {
                 self.delete_confirmation = false;
                 self.delete_target = None;
             }
-            egui::Window::new(tr(self.language, "delete_title"))
+            egui::Window::new(egui::RichText::new(tr(self.language, "delete_title")).size(15.0).strong().color(p.ink))
                 .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(crate::theme::styled_dialog_frame(&p))
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
+                    ui.set_min_width(380.0);
+                    ui.add_space(4.0);
+                    ui.separator();
+                    ui.add_space(10.0);
                     ui.label(tr(self.language, "delete_warning"));
-                    ui.add_space(8.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
-                        if danger_button(ui, &p, tr(self.language, "delete_done")).clicked() {
-                            if let Some(id) = self.delete_target {
-                                if let Err(error) = self.delete_forever(id) {
-                                    self.notice = error;
-                                }
-                            } else {
-                                for id in self.selected_ids.clone() {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if danger_button(ui, &p, tr(self.language, "delete_done")).clicked() {
+                                if let Some(id) = self.delete_target {
                                     if let Err(error) = self.delete_forever(id) {
                                         self.notice = error;
                                     }
+                                } else {
+                                    for id in self.selected_ids.clone() {
+                                        if let Err(error) = self.delete_forever(id) {
+                                            self.notice = error;
+                                        }
+                                    }
+                                    self.selected_ids.clear();
                                 }
-                                self.selected_ids.clear();
+                                self.delete_confirmation = false;
+                                self.delete_target = None;
                             }
-                            self.delete_confirmation = false;
-                            self.delete_target = None;
-                        }
-                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
-                            self.delete_confirmation = false;
-                            self.delete_target = None;
-                        }
+                            if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
+                                self.delete_confirmation = false;
+                                self.delete_target = None;
+                            }
+                        });
                     });
                 });
         }

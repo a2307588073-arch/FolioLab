@@ -3,6 +3,7 @@ use super::*;
 
 mod ai_tools;
 mod citation_panel;
+mod community_window;
 mod details_panel;
 mod group_dialogs;
 mod group_library;
@@ -81,6 +82,27 @@ impl PaperApp {
             Some(Workspace::Library) => self.lan.personal(),
             Some(Workspace::Groups) => self.go_to_group(),
             None => {}
+        }
+        if icon_button(
+            ui,
+            Icon::Globe,
+            if self.community.open { p.primary } else { p.muted },
+            p.surface_card,
+            self.community.open.then_some(p.primary_tint),
+            28.,
+        )
+        .on_hover_text(if is_zh {
+            "公开文库与学术博客（独立窗口）"
+        } else {
+            "Public Library & Academic Blog (Standalone Window)"
+        })
+        .clicked()
+        {
+            self.community.open = !self.community.open;
+            if self.community.open {
+                let uid = self.identity.user_id.clone();
+                self.community.reload_local(&uid);
+            }
         }
         if icon_button(ui,Icon::PanelLeft{open:!self.sidebar_collapsed},
             if self.sidebar_collapsed {p.muted} else {p.ink},p.surface_card,None,28.)
@@ -170,6 +192,7 @@ impl PaperApp {
         self.invitation_bar(ctx, &p, is_zh);
         self.poll_reader_open(ctx);
         self.draw_detached(ctx, &p, is_zh);
+        self.draw_community_window(ctx, &p, is_zh);
         if self.reader.is_some() && !self.reader_hidden {
             if self.ai.job.is_some() {
                 egui::TopBottomPanel::bottom("reading_ai_status").show(ctx, |ui| {
@@ -211,6 +234,8 @@ impl PaperApp {
         }
         if self.lan.active.is_none() {
             self.paper_shortcuts(ctx);
+        } else {
+            self.group_shortcuts(ctx);
         }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let dropped_paths: Vec<PathBuf> = dropped
@@ -244,30 +269,77 @@ impl PaperApp {
         if let Some(change) = self.pending_moves.last() {
             let label = match change {
                 PendingMove::Local {
-                    removed, target, ..
-                } => format!(
-                    "已移动 {} 篇 → {}",
-                    removed.len(),
-                    self.collections
+                    removed,
+                    added,
+                    target,
+                } => {
+                    let target_name = self
+                        .collections
                         .iter()
                         .find(|c| Some(c.id) == *target)
-                        .map_or_else(|| "文库".to_owned(), |c| self.collection_display_name(c))
-                ),
+                        .map_or_else(|| "文库".to_owned(), |c| self.collection_display_name(c));
+                    if !removed.is_empty() {
+                        format!("已移动 {} 篇 → {}", removed.len(), target_name)
+                    } else {
+                        format!("已复制 {} 篇 → {}", added.len(), target_name)
+                    }
+                }
+                PendingMove::CollectionMove { id, new_parent, .. } => {
+                    let name = self
+                        .collections
+                        .iter()
+                        .find(|c| c.id == *id)
+                        .map_or_else(|| "合集".to_owned(), |c| self.collection_display_name(c));
+                    let dst = new_parent
+                        .and_then(|pid| self.collections.iter().find(|c| c.id == pid))
+                        .map_or_else(|| "顶层根目录".to_owned(), |c| self.collection_display_name(c));
+                    format!("已移动合集「{name}」→ {dst}")
+                }
+                PendingMove::CollectionRename {
+                    old_name, new_name, ..
+                } => format!("已重命名合集「{old_name}」→「{new_name}」"),
                 PendingMove::Group(p, _) => format!("群组移动 · {}", p.title),
+                PendingMove::GroupFolderMove { .. } => "已调整群组文件夹层级".to_owned(),
             };
-            egui::TopBottomPanel::bottom("move_review").show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("确认").clicked() {
-                        self.pending_moves.pop();
-                    }
-                    if ui.button("撤销").clicked() {
-                        if let Err(e) = self.undo_move() {
-                            self.set_notice(NoticeKind::Error, e);
+            egui::TopBottomPanel::bottom("move_review")
+                .frame(
+                    egui::Frame::NONE
+                        .fill(p.sidebar)
+                        .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
+                        .inner_margin(egui::Margin::symmetric(14, 6)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if compact_button(ui, &p, if is_zh { "确认" } else { "Keep" }).clicked() {
+                            self.pending_moves.pop();
                         }
-                    }
-                    ui.add(egui::Label::new(label).truncate());
+                        if secondary_button(ui, &p, if is_zh { "撤销 (Ctrl+Z)" } else { "Undo" })
+                            .clicked()
+                        {
+                            if let Err(e) = self.undo_move() {
+                                self.set_notice(NoticeKind::Error, e);
+                            }
+                        }
+                        if !self.redo_moves.is_empty()
+                            && secondary_button(
+                                ui,
+                                &p,
+                                if is_zh { "重做 (Ctrl+Y)" } else { "Redo" },
+                            )
+                            .clicked()
+                        {
+                            if let Err(e) = self.redo_move() {
+                                self.set_notice(NoticeKind::Error, e);
+                            }
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(label).size(TEXT_SM).color(p.muted),
+                            )
+                            .truncate(),
+                        );
+                    });
                 });
-            });
         }
         if self.lan.active.is_some() {
             self.group_library(ctx, &p, is_zh);

@@ -6,6 +6,7 @@ mod database;
 
 #[path = "../../src/collab"]
 mod collab {
+    pub(crate) mod community_proto;
     pub(crate) mod protocol;
     mod store;
     mod files;

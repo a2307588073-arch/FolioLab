@@ -384,7 +384,8 @@ impl PaperApp {
                                     Some(&folder.id),
                                 ));
                                 resp.context_menu(|ui| {
-                                    if ui.button("新建子文件夹").clicked() {
+                                    crate::theme::apply_context_menu_style(ui, p);
+                                    if crate::theme::ctx_menu_item(ui, p, "新建子文件夹", None, true).clicked() {
                                         self.lan.collapsed_folders.remove(&key);
                                         self.lan.dialog = Some(Dialog::Folder {
                                             group: g.id.clone(),
@@ -394,10 +395,26 @@ impl PaperApp {
                                         });
                                         ui.close_menu();
                                     }
+                                    if let Some((cg, cpapers, _)) = self.group_clipboard.clone() {
+                                        if cg == g.id && !cpapers.is_empty()
+                                            && crate::theme::ctx_menu_item(
+                                                ui,
+                                                p,
+                                                &format!("粘贴文献到此处 ({})", cpapers.len()),
+                                                Some("Ctrl+V"),
+                                                true,
+                                            )
+                                            .clicked()
+                                        {
+                                            self.paste_group_papers(&g.id, Some(folder.id.clone()));
+                                            ui.close_menu();
+                                        }
+                                    }
                                     if !self.group_rights(&g.id).folders {
                                         return;
                                     }
-                                    if ui.button("重命名").clicked() {
+                                    crate::theme::ctx_menu_sep(ui, p);
+                                    if crate::theme::ctx_menu_item(ui, p, "重命名", Some("F2"), true).clicked() {
                                         self.lan.dialog = Some(Dialog::Folder {
                                             group: g.id.clone(),
                                             id: Some(folder.id.clone()),
@@ -407,6 +424,7 @@ impl PaperApp {
                                         ui.close_menu();
                                     }
                                     ui.menu_button("更改上级目录…", |ui| {
+                                        crate::theme::apply_context_menu_style(ui, p);
                                         ui.weak("整个文件夹及其内容一起移动");
                                         let mut found = false;
                                         for dest in std::iter::once(None).chain(
@@ -434,19 +452,29 @@ impl PaperApp {
                                                 continue;
                                             }
                                             found = true;
-                                            if ui
-                                                .button(folder_label(
-                                                    &self.lan.folders,
-                                                    dest.as_deref(),
-                                                ))
-                                                .clicked()
+                                            if crate::theme::ctx_menu_item(
+                                                ui,
+                                                p,
+                                                &folder_label(&self.lan.folders, dest.as_deref()),
+                                                None,
+                                                true,
+                                            )
+                                            .clicked()
                                             {
+                                                let old_parent = folder.parent_id.clone();
                                                 let mut moved = folder.clone();
-                                                moved.parent_id = dest;
+                                                moved.parent_id = dest.clone();
                                                 self.submit_notice(
                                                     &g.id,
                                                     SyncPayload::FolderUpsert { folder: moved },
                                                 );
+                                                self.pending_moves.push(PendingMove::GroupFolderMove {
+                                                    group_id: g.id.clone(),
+                                                    folder_id: folder.id.clone(),
+                                                    old_parent,
+                                                    new_parent: dest,
+                                                });
+                                                self.redo_moves.clear();
                                                 ui.close_menu();
                                             }
                                         }
@@ -454,10 +482,8 @@ impl PaperApp {
                                             ui.weak("暂无其他可选目录");
                                         }
                                     });
-                                    if ui
-                                        .button(egui::RichText::new("删除文件夹…").color(p.error))
-                                        .clicked()
-                                    {
+                                    crate::theme::ctx_menu_sep(ui, p);
+                                    if crate::theme::ctx_menu_danger(ui, p, "删除文件夹…", None).clicked() {
                                         self.lan.dialog =
                                             Some(Dialog::DeleteFolder(folder.clone()));
                                         ui.close_menu();
@@ -517,6 +543,66 @@ impl PaperApp {
         }
         rights
     }
+    pub(super) fn group_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.lan.dialog.is_some() {
+            return;
+        }
+        let (undo, redo, paste) = ctx.input(|i| {
+            let cmd = i.modifiers.ctrl || i.modifiers.command;
+            let shift = i.modifiers.shift;
+            (
+                cmd && !shift && i.key_pressed(egui::Key::Z),
+                (cmd && i.key_pressed(egui::Key::Y))
+                    || (cmd && shift && i.key_pressed(egui::Key::Z)),
+                cmd && i.key_pressed(egui::Key::V),
+            )
+        });
+        if undo {
+            if let Err(e) = self.undo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+        } else if redo {
+            if let Err(e) = self.redo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+        } else if paste {
+            if let Some(gid) = self.lan.active.clone() {
+                if !self.lan.trash {
+                    let target = self.lan.folder.clone();
+                    self.paste_group_papers(&gid, target);
+                }
+            }
+        }
+    }
+
+    fn paste_group_papers(&mut self, group_id: &str, target: Option<String>) {
+        let Some((src_group, papers, is_cut)) = self.group_clipboard.clone() else {
+            return;
+        };
+        if src_group != group_id || papers.is_empty() {
+            return;
+        }
+        let mut moved_count = 0usize;
+        for paper in &papers {
+            if paper.folder_id != target && self.paper_rights(paper).edit {
+                self.move_group_paper(paper, target.clone());
+                moved_count += 1;
+            }
+        }
+        if is_cut {
+            self.group_clipboard = None;
+        }
+        if moved_count > 0 {
+            self.set_notice(
+                NoticeKind::Success,
+                format!(
+                    "已将 {moved_count} 篇群组文献移动至「{}」",
+                    folder_label(&self.lan.folders, target.as_deref())
+                ),
+            );
+        }
+    }
+
     fn move_group_paper(&mut self, paper: &GroupPaper, target: Option<String>) {
         if paper.folder_id == target || !self.paper_rights(paper).edit {
             return;
@@ -530,6 +616,7 @@ impl PaperApp {
         } else {
             self.pending_moves
                 .push(PendingMove::Group(Box::new(paper.clone()), target));
+            self.redo_moves.clear();
         }
     }
 
@@ -927,7 +1014,8 @@ impl PaperApp {
                         }
                         response.clone().on_hover_text(&paper.title);
                         response.context_menu(|ui| {
-                            if self.paper_actions(ui, paper, rights) {
+                            crate::theme::apply_context_menu_style(ui, p);
+                            if self.paper_actions(ui, p, paper, rights) {
                                 ui.close_menu();
                             }
                         });
@@ -961,19 +1049,20 @@ impl PaperApp {
     fn paper_actions(
         &mut self,
         ui: &mut egui::Ui,
+        p: &ThemePalette,
         paper: &GroupPaper,
         rights: crate::collab::protocol::Permissions,
     ) -> bool {
         let mut acted = false;
         if paper.deleted_at.is_some() {
             if rights.trash {
-                if ui.button("恢复到原文件夹").clicked() {
+                if crate::theme::ctx_menu_item(ui, p, "恢复到原文件夹", None, true).clicked() {
                     self.group_trash(paper, false);
                     acted = true;
                 }
             }
             if rights.purge {
-                if ui.button("彻底删除…").clicked() {
+                if crate::theme::ctx_menu_danger(ui, p, "彻底删除…", None).clicked() {
                     self.lan.dialog = Some(Dialog::Purge(Box::new(paper.clone())));
                     acted = true;
                 }
@@ -983,13 +1072,15 @@ impl PaperApp {
             }
             return acted;
         }
-        if Path::new(&paper.local_cached_path).is_file() && ui.button("用外部程序打开").clicked()
+        if Path::new(&paper.local_cached_path).is_file()
+            && crate::theme::ctx_menu_item(ui, p, "用外部程序打开", None, true).clicked()
         {
             self.download_pdf(paper.clone(), Download::External);
             acted = true;
         }
         ui.menu_button("复制到我的文库", |ui| {
-            if ui.button("仅加入文库").clicked() {
+            crate::theme::apply_context_menu_style(ui, p);
+            if crate::theme::ctx_menu_item(ui, p, "仅加入文库", None, true).clicked() {
                 self.download_pdf(paper.clone(), Download::Collect);
                 acted = true;
             }
@@ -999,14 +1090,25 @@ impl PaperApp {
                 .map(|(_, c)| (c.id, self.collection_full_path(c.id)))
                 .collect();
             for (id, name) in targets {
-                if ui.button(name).clicked() {
+                if crate::theme::ctx_menu_item(ui, p, &name, None, true).clicked() {
                     self.download_pdf(paper.clone(), Download::CollectInto(id));
                     acted = true;
                 }
             }
         });
         if rights.edit {
-            if ui.button("修改文献标题…").clicked() {
+            crate::theme::ctx_menu_sep(ui, p);
+            if crate::theme::ctx_menu_item(ui, p, "剪切（移动到其他目录）", Some("Ctrl+X"), true)
+                .clicked()
+            {
+                self.group_clipboard = Some((paper.group_id.clone(), vec![paper.clone()], true));
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已剪切「{}」，进入目标文件夹按 Ctrl+V 或右键粘贴", paper.title),
+                );
+                acted = true;
+            }
+            if crate::theme::ctx_menu_item(ui, p, "修改文献标题…", Some("F2"), true).clicked() {
                 self.lan.dialog = Some(Dialog::RenamePaper(
                     Box::new(paper.clone()),
                     paper.title.clone(),
@@ -1014,14 +1116,20 @@ impl PaperApp {
                 acted = true;
             }
             ui.menu_button("移动到…", |ui| {
-                if ui.button("根目录").clicked() {
+                crate::theme::apply_context_menu_style(ui, p);
+                if crate::theme::ctx_menu_item(ui, p, "根目录", None, true).clicked() {
                     self.move_group_paper(paper, None);
                     acted = true;
                 }
                 for folder in self.lan.folders.clone() {
-                    if ui
-                        .button(folder_label(&self.lan.folders, Some(&folder.id)))
-                        .clicked()
+                    if crate::theme::ctx_menu_item(
+                        ui,
+                        p,
+                        &folder_label(&self.lan.folders, Some(&folder.id)),
+                        None,
+                        true,
+                    )
+                    .clicked()
                     {
                         self.move_group_paper(paper, Some(folder.id));
                         acted = true;
@@ -1029,9 +1137,12 @@ impl PaperApp {
                 }
             });
         }
-        if rights.trash && ui.button("移到群组回收站").clicked() {
-            self.group_trash(paper, true);
-            acted = true;
+        if rights.trash {
+            crate::theme::ctx_menu_sep(ui, p);
+            if crate::theme::ctx_menu_danger(ui, p, "移到群组回收站", Some("Del")).clicked() {
+                self.group_trash(paper, true);
+                acted = true;
+            }
         }
         acted
     }

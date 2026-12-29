@@ -200,13 +200,30 @@ struct DedupPlan {
     groups: Vec<Vec<i64>>,
 }
 
+#[derive(Clone)]
 enum PendingMove {
     Local {
         target: Option<i64>,
         removed: HashMap<i64, i64>,
         added: Vec<i64>,
     },
+    CollectionMove {
+        id: i64,
+        old_parent: Option<i64>,
+        new_parent: Option<i64>,
+    },
+    CollectionRename {
+        id: i64,
+        old_name: String,
+        new_name: String,
+    },
     Group(Box<crate::models::GroupPaper>, Option<String>),
+    GroupFolderMove {
+        group_id: String,
+        folder_id: String,
+        old_parent: Option<String>,
+        new_parent: Option<String>,
+    },
 }
 pub(crate) struct PaperApp {
     db: Connection,
@@ -223,11 +240,13 @@ pub(crate) struct PaperApp {
     reader_catalog_dirty: bool,
     reader_catalog: Vec<crate::reader::ReaderLibraryEntry>,
     pending_moves: Vec<PendingMove>,
+    redo_moves: Vec<PendingMove>,
     search_open: bool,
     reader_hidden: bool,
     open_rx: Option<Receiver<Result<Paper, String>>>,
     ai: intelligence::Intelligence,
     lan: lan::Lan,
+    community: crate::community::CommunityState,
     groups: Vec<crate::models::GroupInfo>,
     papers: Vec<Paper>,
     collections: Vec<Collection>,
@@ -252,6 +271,9 @@ pub(crate) struct PaperApp {
     dedup_plan: Option<DedupPlan>,
     scroll_to_paper_id: Option<i64>,
     clipboard_paper_ids: Vec<i64>,
+    clipboard_cut_source: Option<i64>,
+    group_clipboard: Option<(String, Vec<crate::models::GroupPaper>, bool)>,
+    library_root_folders_view: bool,
     show_trash: bool,
     show_recent: bool,
     show_duplicates: bool,
@@ -362,8 +384,10 @@ impl PaperApp {
         crate::updater::cleanup_stale_update_files();
         Self::migrate_legacy_pdf_filenames(&db, &data_dir);
 
+        let identity = database::identity(&db)?;
+        let community = crate::community::CommunityState::open_store(&data_dir, &identity.user_id);
         let mut app = Self {
-            identity: database::identity(&db)?,
+            identity,
             selection_anchor: None,
             selection_group: None,
             identity_draft: None,
@@ -374,11 +398,13 @@ impl PaperApp {
             reader_catalog: Vec::new(),
             detached: Vec::new(),
             pending_moves: Vec::new(),
+            redo_moves: Vec::new(),
             search_open: false,
             reader_hidden: false,
             open_rx: None,
             ai: intelligence::Intelligence::load(&db),
             lan: lan::Lan::default(),
+            community,
             groups: database::groups(&db)?,
             db,
             data_dir,
@@ -406,6 +432,9 @@ impl PaperApp {
             dedup_plan: None,
             scroll_to_paper_id: None,
             clipboard_paper_ids: Vec::new(),
+            clipboard_cut_source: None,
+            group_clipboard: None,
+            library_root_folders_view: false,
             show_trash: false,
             show_recent: false,
             show_duplicates: false,

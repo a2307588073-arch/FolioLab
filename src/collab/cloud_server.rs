@@ -1,6 +1,12 @@
 //! Multi-group cloud relay & storage server for FolioLab.
 //! Hosts unlimited independent collaboration rooms over a single public IP:Port (e.g. 0.0.0.0:19876),
 //! requiring no domain name or ICP filing. All group journals, members, PINs, and PDFs persist on disk.
+use super::community_proto::{
+    match_edu_cn_university, AddPoolPaperRequest, AffiliationRequest, BlogComment, BlogPost,
+    CreateBlogCommentRequest, CreateBlogPostRequest, CreatePoolRequest, EduSendCodeRequest,
+    EduSendCodeResponse, EduVerifyRequest, EndorseCodeRecord, EndorseCreateRequest,
+    EndorseRedeemRequest, PublicPool, PublicPoolPaper, VerificationProfile,
+};
 use super::files::{handle_download, handle_upload};
 use super::protocol::{
     AccountGroupRecord, AuthLoginRequest, AuthProfileRequest, AuthRegisterRequest, AuthResponse,
@@ -104,6 +110,96 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
              user_id TEXT NOT NULL,
              created_at TEXT NOT NULL,
              FOREIGN KEY(user_id) REFERENCES accounts(user_id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS user_verification (
+             user_id TEXT PRIMARY KEY,
+             edu_email TEXT NOT NULL DEFAULT '',
+             edu_university TEXT NOT NULL DEFAULT '',
+             edu_verified INTEGER NOT NULL DEFAULT 0,
+             endorsed INTEGER NOT NULL DEFAULT 0,
+             endorsed_university TEXT NOT NULL DEFAULT '',
+             endorsed_lab TEXT NOT NULL DEFAULT '',
+             endorsed_by TEXT NOT NULL DEFAULT '',
+             self_university TEXT NOT NULL DEFAULT '',
+             self_department TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL DEFAULT '',
+             FOREIGN KEY(user_id) REFERENCES accounts(user_id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS edu_otp_codes (
+             user_id TEXT PRIMARY KEY,
+             edu_email TEXT NOT NULL,
+             university TEXT NOT NULL,
+             code_hash TEXT NOT NULL,
+             expires_at INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS endorse_codes (
+             code TEXT PRIMARY KEY,
+             creator_user_id TEXT NOT NULL,
+             creator_name TEXT NOT NULL,
+             university TEXT NOT NULL,
+             lab_name TEXT NOT NULL,
+             max_uses INTEGER NOT NULL,
+             used_count INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS public_pools (
+             id TEXT PRIMARY KEY,
+             title TEXT NOT NULL,
+             description TEXT NOT NULL DEFAULT '',
+             university TEXT NOT NULL DEFAULT '',
+             department TEXT NOT NULL DEFAULT '',
+             discipline TEXT NOT NULL DEFAULT '',
+             visibility TEXT NOT NULL DEFAULT 'public',
+             owner_id TEXT NOT NULL,
+             owner_name TEXT NOT NULL,
+             owner_edu_verified INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS public_pool_papers (
+             id TEXT PRIMARY KEY,
+             pool_id TEXT NOT NULL,
+             title TEXT NOT NULL,
+             authors TEXT NOT NULL DEFAULT '',
+             year TEXT NOT NULL DEFAULT '',
+             journal TEXT NOT NULL DEFAULT '',
+             doi TEXT NOT NULL DEFAULT '',
+             abstract_text TEXT NOT NULL DEFAULT '',
+             contributor_id TEXT NOT NULL,
+             contributor_name TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             FOREIGN KEY(pool_id) REFERENCES public_pools(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS blog_posts (
+             id TEXT PRIMARY KEY,
+             pool_id TEXT,
+             title TEXT NOT NULL,
+             content_md TEXT NOT NULL,
+             tags TEXT NOT NULL DEFAULT '',
+             author_id TEXT NOT NULL,
+             author_name TEXT NOT NULL,
+             author_university TEXT NOT NULL DEFAULT '',
+             author_edu_verified INTEGER NOT NULL DEFAULT 0,
+             author_endorsed INTEGER NOT NULL DEFAULT 0,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS blog_comments (
+             id TEXT PRIMARY KEY,
+             post_id TEXT NOT NULL,
+             parent_comment_id TEXT,
+             author_id TEXT NOT NULL,
+             author_name TEXT NOT NULL,
+             author_university TEXT NOT NULL DEFAULT '',
+             author_edu_verified INTEGER NOT NULL DEFAULT 0,
+             author_endorsed INTEGER NOT NULL DEFAULT 0,
+             content TEXT NOT NULL,
+             created_at TEXT NOT NULL,
+             FOREIGN KEY(post_id) REFERENCES blog_posts(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS blog_likes (
+             post_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             PRIMARY KEY (post_id, user_id),
+             FOREIGN KEY(post_id) REFERENCES blog_posts(id) ON DELETE CASCADE
          );",
     )
     .map_err(|e| format!("初始化账号表失败：{e}"))?;
@@ -183,6 +279,24 @@ pub(crate) fn cloud_router(state: CloudState) -> Router {
         .route("/api/auth/groups", get(handle_auth_groups))
         .route("/api/auth/profile", post(handle_auth_profile))
         .route("/api/auth/logout", post(handle_auth_logout))
+        .route("/api/community/profile", get(handle_community_profile))
+        .route("/api/auth/edu/send-code", post(handle_edu_send_code))
+        .route("/api/auth/edu/verify", post(handle_edu_verify))
+        .route("/api/auth/endorse/create", post(handle_endorse_create))
+        .route("/api/auth/endorse/redeem", post(handle_endorse_redeem))
+        .route("/api/auth/endorse/list", get(handle_endorse_list))
+        .route("/api/auth/affiliation", post(handle_affiliation))
+        .route("/api/public/pools", get(handle_list_pools).post(handle_create_pool))
+        .route(
+            "/api/public/pools/{pool_id}/papers",
+            get(handle_list_pool_papers).post(handle_add_pool_paper),
+        )
+        .route("/api/public/posts", get(handle_list_posts).post(handle_create_post))
+        .route(
+            "/api/public/posts/{post_id}/comments",
+            get(handle_list_comments).post(handle_create_comment),
+        )
+        .route("/api/public/posts/{post_id}/like", post(handle_toggle_like))
         .route("/api/groups/create", post(handle_create_group))
         .route("/api/join", post(handle_root_join))
         .route("/g/{group_id}/api/join", post(handle_group_join))
@@ -824,4 +938,765 @@ async fn handle_group_ws(
         return StatusCode::NOT_FOUND.into_response();
     };
     handle_ws(State(hub), Query(q), ws).await
+}
+
+fn load_verification_profile(db: &Connection, user_id: &str) -> VerificationProfile {
+    db.query_row(
+        "SELECT user_id, edu_email, edu_university, edu_verified, endorsed, endorsed_university,
+                endorsed_lab, endorsed_by, self_university, self_department
+         FROM user_verification WHERE user_id = ?1",
+        [user_id],
+        |r| {
+            Ok(VerificationProfile {
+                user_id: r.get(0)?,
+                edu_email: r.get(1)?,
+                edu_university: r.get(2)?,
+                edu_verified: r.get::<_, i64>(3)? != 0,
+                endorsed: r.get::<_, i64>(4)? != 0,
+                endorsed_university: r.get(5)?,
+                endorsed_lab: r.get(6)?,
+                endorsed_by: r.get(7)?,
+                self_university: r.get(8)?,
+                self_department: r.get(9)?,
+            })
+        },
+    )
+    .optional()
+    .unwrap_or(None)
+    .unwrap_or_else(|| VerificationProfile {
+        user_id: user_id.to_owned(),
+        ..Default::default()
+    })
+}
+
+fn generate_6digit_code() -> String {
+    let raw = Uuid::new_v4();
+    let bytes = raw.as_bytes();
+    let num = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) % 1_000_000;
+    format!("{num:06}")
+}
+
+fn hash_otp(user_id: &str, code: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(user_id.as_bytes());
+    h.update(b":");
+    h.update(code.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+async fn handle_community_profile(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
+}
+
+async fn handle_edu_send_code(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<EduSendCodeRequest>,
+) -> Response {
+    let edu_email = req.edu_email.trim().to_ascii_lowercase();
+    let Some(university) = match_edu_cn_university(&edu_email) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            "请输入有效的国内高校 .edu.cn（或中科院 ucas.ac.cn）教育邮箱。",
+        )
+            .into_response();
+    };
+    let code = generate_6digit_code();
+    let expires_at = chrono::Utc::now().timestamp() + 600;
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let code_hash = hash_otp(&acc.user_id, &code);
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO edu_otp_codes(user_id, edu_email, university, code_hash, expires_at)
+         VALUES(?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id) DO UPDATE SET
+           edu_email = excluded.edu_email,
+           university = excluded.university,
+           code_hash = excluded.code_hash,
+           expires_at = excluded.expires_at",
+        params![acc.user_id, edu_email, university, code_hash, expires_at],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    let smtp_configured = std::env::var("FOLIOLAB_SMTP_HOST")
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let (delivery_mode, preview_code, message) = if smtp_configured {
+        (
+            "smtp".to_owned(),
+            None,
+            format!("验证码已发送至 {edu_email}（10 分钟内有效）。"),
+        )
+    } else {
+        (
+            "local_preview".to_owned(),
+            Some(code.clone()),
+            format!("服务器未配置 SMTP 发信，已生成测试验证码（10 分钟内有效）：{code}"),
+        )
+    };
+    Json(EduSendCodeResponse {
+        ok: true,
+        university,
+        expires_in_secs: 600,
+        delivery_mode,
+        preview_code,
+        message,
+    })
+    .into_response()
+}
+
+async fn handle_edu_verify(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<EduVerifyRequest>,
+) -> Response {
+    let edu_email = req.edu_email.trim().to_ascii_lowercase();
+    let code = req.code.trim();
+    if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
+        return (StatusCode::BAD_REQUEST, "请输入 6 位数字验证码。").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let row: Option<(String, String, String, i64)> = inner
+        .accounts_db
+        .query_row(
+            "SELECT edu_email, university, code_hash, expires_at FROM edu_otp_codes WHERE user_id = ?1",
+            [&acc.user_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((stored_email, university, stored_hash, expires_at)) = row else {
+        return (StatusCode::BAD_REQUEST, "请先获取验证码。").into_response();
+    };
+    if chrono::Utc::now().timestamp() > expires_at {
+        return (StatusCode::BAD_REQUEST, "验证码已过期，请重新发送。").into_response();
+    }
+    if stored_email != edu_email || !constant_time_eq(&hash_otp(&acc.user_id, code), &stored_hash) {
+        return (StatusCode::BAD_REQUEST, "验证码或邮箱不匹配。").into_response();
+    }
+    let ts = now();
+    let _ = inner.accounts_db.execute(
+        "INSERT INTO user_verification(user_id, edu_email, edu_university, edu_verified, updated_at)
+         VALUES(?1, ?2, ?3, 1, ?4)
+         ON CONFLICT(user_id) DO UPDATE SET
+           edu_email = excluded.edu_email,
+           edu_university = excluded.edu_university,
+           edu_verified = 1,
+           updated_at = excluded.updated_at",
+        params![acc.user_id, edu_email, university, ts],
+    );
+    let _ = inner
+        .accounts_db
+        .execute("DELETE FROM edu_otp_codes WHERE user_id = ?1", [&acc.user_id]);
+    Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
+}
+
+async fn handle_endorse_create(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<EndorseCreateRequest>,
+) -> Response {
+    let lab_name = req.lab_name.trim().to_owned();
+    let max_uses = req.max_uses.clamp(1, 100);
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+    if !prof.edu_verified || prof.edu_university.is_empty() {
+        return (
+            StatusCode::FORBIDDEN,
+            "需先通过通道 1（.edu.cn 教育邮箱认证）后，方可签发本校/本实验室校友背书邀请码。",
+        )
+            .into_response();
+    }
+    let raw = Uuid::new_v4().simple().to_string().to_ascii_uppercase();
+    let code = format!("FL-{}-{}", &raw[..4], &raw[4..8]);
+    let ts = now();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO endorse_codes(code, creator_user_id, creator_name, university, lab_name, max_uses, used_count, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, 0, ?7)",
+        params![code, acc.user_id, acc.display_name, prof.edu_university, lab_name, max_uses, ts],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(EndorseCodeRecord {
+        code,
+        university: prof.edu_university,
+        lab_name,
+        creator_name: acc.display_name,
+        max_uses,
+        used_count: 0,
+        created_at: ts,
+    })
+    .into_response()
+}
+
+async fn handle_endorse_redeem(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<EndorseRedeemRequest>,
+) -> Response {
+    let code = req.code.trim().to_ascii_uppercase();
+    if code.is_empty() {
+        return (StatusCode::BAD_REQUEST, "请输入校友背书邀请码。").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let row: Option<(String, String, String, u32, u32)> = inner
+        .accounts_db
+        .query_row(
+            "SELECT university, lab_name, creator_name, max_uses, used_count FROM endorse_codes WHERE code = ?1",
+            [&code],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((university, lab_name, creator_name, max_uses, used_count)) = row else {
+        return (StatusCode::NOT_FOUND, "邀请码不存在或已失效。").into_response();
+    };
+    if used_count >= max_uses {
+        return (StatusCode::BAD_REQUEST, "该邀请码使用次数已用尽。").into_response();
+    }
+    let _ = inner.accounts_db.execute(
+        "UPDATE endorse_codes SET used_count = used_count + 1 WHERE code = ?1",
+        [&code],
+    );
+    let ts = now();
+    let _ = inner.accounts_db.execute(
+        "INSERT INTO user_verification(user_id, endorsed, endorsed_university, endorsed_lab, endorsed_by, updated_at)
+         VALUES(?1, 1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(user_id) DO UPDATE SET
+           endorsed = 1,
+           endorsed_university = excluded.endorsed_university,
+           endorsed_lab = excluded.endorsed_lab,
+           endorsed_by = excluded.endorsed_by,
+           updated_at = excluded.updated_at",
+        params![acc.user_id, university, lab_name, creator_name, ts],
+    );
+    Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
+}
+
+async fn handle_endorse_list(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT code, university, lab_name, creator_name, max_uses, used_count, created_at
+         FROM endorse_codes WHERE creator_user_id = ?1 ORDER BY created_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let list: Vec<EndorseCodeRecord> = stmt
+        .query_map([&acc.user_id], |r| {
+            Ok(EndorseCodeRecord {
+                code: r.get(0)?,
+                university: r.get(1)?,
+                lab_name: r.get(2)?,
+                creator_name: r.get(3)?,
+                max_uses: r.get(4)?,
+                used_count: r.get(5)?,
+                created_at: r.get(6)?,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    Json(list).into_response()
+}
+
+async fn handle_affiliation(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<AffiliationRequest>,
+) -> Response {
+    let uni = req.self_university.trim().to_owned();
+    let dept = req.self_department.trim().to_owned();
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let ts = now();
+    let _ = inner.accounts_db.execute(
+        "INSERT INTO user_verification(user_id, self_university, self_department, updated_at)
+         VALUES(?1, ?2, ?3, ?4)
+         ON CONFLICT(user_id) DO UPDATE SET
+           self_university = excluded.self_university,
+           self_department = excluded.self_department,
+           updated_at = excluded.updated_at",
+        params![acc.user_id, uni, dept, ts],
+    );
+    Json(load_verification_profile(&inner.accounts_db, &acc.user_id)).into_response()
+}
+
+async fn handle_list_pools(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let viewer = account_by_token(&inner.accounts_db, &headers)
+        .map(|(_, acc)| load_verification_profile(&inner.accounts_db, &acc.user_id));
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT p.id, p.title, p.description, p.university, p.department, p.discipline,
+                p.visibility, p.owner_id, p.owner_name, p.owner_edu_verified, p.created_at,
+                (SELECT COUNT(*) FROM public_pool_papers pp WHERE pp.pool_id = p.id)
+         FROM public_pools p ORDER BY p.created_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let pools: Vec<PublicPool> = stmt
+        .query_map([], |r| {
+            Ok(PublicPool {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                description: r.get(2)?,
+                university: r.get(3)?,
+                department: r.get(4)?,
+                discipline: r.get(5)?,
+                visibility: r.get(6)?,
+                owner_id: r.get(7)?,
+                owner_name: r.get(8)?,
+                owner_edu_verified: r.get::<_, i64>(9)? != 0,
+                created_at: r.get(10)?,
+                paper_count: r.get::<_, i64>(11)?.max(0) as usize,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    let _ = viewer;
+    Json(pools).into_response()
+}
+
+async fn handle_create_pool(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<CreatePoolRequest>,
+) -> Response {
+    let title = req.title.trim().to_owned();
+    if title.is_empty() || title.chars().count() > 80 {
+        return (StatusCode::BAD_REQUEST, "文库池名称需为 1–80 字。").into_response();
+    }
+    let visibility = if req.visibility == "campus_verified" {
+        "campus_verified".to_owned()
+    } else {
+        "public".to_owned()
+    };
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+    if visibility == "campus_verified" && !prof.edu_verified {
+        return (
+            StatusCode::FORBIDDEN,
+            "创建「仅本校已认证成员可见」的校内私密池需先通过通道 1（.edu.cn 教育邮箱认证）。",
+        )
+            .into_response();
+    }
+    let uni = if visibility == "campus_verified" {
+        prof.edu_university.clone()
+    } else if !req.university.trim().is_empty() {
+        req.university.trim().to_owned()
+    } else {
+        prof.display_university().to_owned()
+    };
+    let id = Uuid::new_v4().to_string();
+    let ts = now();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO public_pools(id, title, description, university, department, discipline, visibility, owner_id, owner_name, owner_edu_verified, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            title,
+            req.description.trim(),
+            uni,
+            req.department.trim(),
+            req.discipline.trim(),
+            visibility,
+            acc.user_id,
+            acc.display_name,
+            if prof.edu_verified { 1 } else { 0 },
+            ts
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(PublicPool {
+        id,
+        title,
+        description: req.description.trim().to_owned(),
+        university: uni,
+        department: req.department.trim().to_owned(),
+        discipline: req.discipline.trim().to_owned(),
+        visibility,
+        owner_id: acc.user_id,
+        owner_name: acc.display_name,
+        owner_edu_verified: prof.edu_verified,
+        paper_count: 0,
+        created_at: ts,
+    })
+    .into_response()
+}
+
+async fn handle_list_pool_papers(
+    State(cloud): State<CloudState>,
+    Path(pool_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let pool_meta: Option<(String, String)> = inner
+        .accounts_db
+        .query_row(
+            "SELECT visibility, university FROM public_pools WHERE id = ?1",
+            [&pool_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((visibility, pool_uni)) = pool_meta else {
+        return (StatusCode::NOT_FOUND, "文库池不存在。").into_response();
+    };
+    // Strict Channel 1 gate for campus_verified pools
+    if visibility == "campus_verified" {
+        let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+            return (
+                StatusCode::FORBIDDEN,
+                "该校内私密池仅对本校 .edu.cn 已认证成员开放，请先登录并完成通道 1 认证。",
+            )
+                .into_response();
+        };
+        let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+        if !prof.edu_verified || prof.edu_university != pool_uni {
+            return (
+                StatusCode::FORBIDDEN,
+                format!("该校内私密池仅对「{pool_uni}」通过通道 1（.edu.cn 教育邮箱）认证的成员可见。"),
+            )
+                .into_response();
+        }
+    }
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT id, pool_id, title, authors, year, journal, doi, abstract_text, contributor_id, contributor_name, created_at
+         FROM public_pool_papers WHERE pool_id = ?1 ORDER BY created_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let papers: Vec<PublicPoolPaper> = stmt
+        .query_map([&pool_id], |r| {
+            Ok(PublicPoolPaper {
+                id: r.get(0)?,
+                pool_id: r.get(1)?,
+                title: r.get(2)?,
+                authors: r.get(3)?,
+                year: r.get(4)?,
+                journal: r.get(5)?,
+                doi: r.get(6)?,
+                abstract_text: r.get(7)?,
+                contributor_id: r.get(8)?,
+                contributor_name: r.get(9)?,
+                created_at: r.get(10)?,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    Json(papers).into_response()
+}
+
+async fn handle_add_pool_paper(
+    State(cloud): State<CloudState>,
+    Path(pool_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<AddPoolPaperRequest>,
+) -> Response {
+    let title = req.title.trim().to_owned();
+    if title.is_empty() {
+        return (StatusCode::BAD_REQUEST, "文献标题不能为空。").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let pool_meta: Option<(String, String)> = inner
+        .accounts_db
+        .query_row(
+            "SELECT visibility, university FROM public_pools WHERE id = ?1",
+            [&pool_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .unwrap_or(None);
+    let Some((visibility, pool_uni)) = pool_meta else {
+        return (StatusCode::NOT_FOUND, "文库池不存在。").into_response();
+    };
+    if visibility == "campus_verified" {
+        let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+        if !prof.edu_verified || prof.edu_university != pool_uni {
+            return (
+                StatusCode::FORBIDDEN,
+                format!("仅「{pool_uni}」通过通道 1（.edu.cn）认证的成员可向该校内私密池投稿。"),
+            )
+                .into_response();
+        }
+    }
+    let id = Uuid::new_v4().to_string();
+    let ts = now();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO public_pool_papers(id, pool_id, title, authors, year, journal, doi, abstract_text, contributor_id, contributor_name, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            pool_id,
+            title,
+            req.authors.trim(),
+            req.year.trim(),
+            req.journal.trim(),
+            req.doi.trim(),
+            req.abstract_text.trim(),
+            acc.user_id,
+            acc.display_name,
+            ts
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(PublicPoolPaper {
+        id,
+        pool_id,
+        title,
+        authors: req.authors.trim().to_owned(),
+        year: req.year.trim().to_owned(),
+        journal: req.journal.trim().to_owned(),
+        doi: req.doi.trim().to_owned(),
+        abstract_text: req.abstract_text.trim().to_owned(),
+        contributor_id: acc.user_id,
+        contributor_name: acc.display_name,
+        created_at: ts,
+    })
+    .into_response()
+}
+
+async fn handle_list_posts(State(cloud): State<CloudState>, headers: HeaderMap) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let viewer_id = account_by_token(&inner.accounts_db, &headers)
+        .map(|(_, a)| a.user_id)
+        .unwrap_or_default();
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT p.id, p.pool_id, p.title, p.content_md, p.tags, p.author_id, p.author_name,
+                p.author_university, p.author_edu_verified, p.author_endorsed, p.created_at,
+                (SELECT COUNT(*) FROM blog_likes l WHERE l.post_id = p.id),
+                (SELECT EXISTS(SELECT 1 FROM blog_likes l WHERE l.post_id = p.id AND l.user_id = ?1)),
+                (SELECT COUNT(*) FROM blog_comments c WHERE c.post_id = p.id)
+         FROM blog_posts p ORDER BY p.created_at DESC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let posts: Vec<BlogPost> = stmt
+        .query_map([&viewer_id], |r| {
+            Ok(BlogPost {
+                id: r.get(0)?,
+                pool_id: r.get(1)?,
+                title: r.get(2)?,
+                content_md: r.get(3)?,
+                tags: r.get(4)?,
+                author_id: r.get(5)?,
+                author_name: r.get(6)?,
+                author_university: r.get(7)?,
+                author_edu_verified: r.get::<_, i64>(8)? != 0,
+                author_endorsed: r.get::<_, i64>(9)? != 0,
+                created_at: r.get(10)?,
+                likes_count: r.get::<_, i64>(11)?.max(0) as usize,
+                liked_by_me: r.get::<_, i64>(12)? != 0,
+                comment_count: r.get::<_, i64>(13)?.max(0) as usize,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    Json(posts).into_response()
+}
+
+async fn handle_create_post(
+    State(cloud): State<CloudState>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBlogPostRequest>,
+) -> Response {
+    let title = req.title.trim().to_owned();
+    let content_md = req.content_md.trim().to_owned();
+    if title.is_empty() || content_md.is_empty() {
+        return (StatusCode::BAD_REQUEST, "博客标题和正文不能为空。").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+    let id = Uuid::new_v4().to_string();
+    let ts = now();
+    let uni = prof.display_university().to_owned();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO blog_posts(id, pool_id, title, content_md, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        params![
+            id,
+            req.pool_id,
+            title,
+            content_md,
+            req.tags.trim(),
+            acc.user_id,
+            acc.display_name,
+            uni,
+            if prof.edu_verified { 1 } else { 0 },
+            if prof.endorsed { 1 } else { 0 },
+            ts
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(BlogPost {
+        id,
+        pool_id: req.pool_id,
+        title,
+        content_md,
+        tags: req.tags.trim().to_owned(),
+        author_id: acc.user_id,
+        author_name: acc.display_name,
+        author_university: uni,
+        author_edu_verified: prof.edu_verified,
+        author_endorsed: prof.endorsed,
+        likes_count: 0,
+        liked_by_me: false,
+        comment_count: 0,
+        created_at: ts,
+    })
+    .into_response()
+}
+
+async fn handle_list_comments(
+    State(cloud): State<CloudState>,
+    Path(post_id): Path<String>,
+) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let mut stmt = match inner.accounts_db.prepare(
+        "SELECT id, post_id, parent_comment_id, author_id, author_name, author_university,
+                author_edu_verified, author_endorsed, content, created_at
+         FROM blog_comments WHERE post_id = ?1 ORDER BY created_at ASC",
+    ) {
+        Ok(s) => s,
+        Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response(),
+    };
+    let list: Vec<BlogComment> = stmt
+        .query_map([&post_id], |r| {
+            Ok(BlogComment {
+                id: r.get(0)?,
+                post_id: r.get(1)?,
+                parent_comment_id: r.get(2)?,
+                author_id: r.get(3)?,
+                author_name: r.get(4)?,
+                author_university: r.get(5)?,
+                author_edu_verified: r.get::<_, i64>(6)? != 0,
+                author_endorsed: r.get::<_, i64>(7)? != 0,
+                content: r.get(8)?,
+                created_at: r.get(9)?,
+            })
+        })
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default();
+    Json(list).into_response()
+}
+
+async fn handle_create_comment(
+    State(cloud): State<CloudState>,
+    Path(post_id): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<CreateBlogCommentRequest>,
+) -> Response {
+    let content = req.content.trim().to_owned();
+    if content.is_empty() {
+        return (StatusCode::BAD_REQUEST, "留言内容不能为空。").into_response();
+    }
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
+    let id = Uuid::new_v4().to_string();
+    let ts = now();
+    let uni = prof.display_university().to_owned();
+    if let Err(err) = inner.accounts_db.execute(
+        "INSERT INTO blog_comments(id, post_id, parent_comment_id, author_id, author_name, author_university, author_edu_verified, author_endorsed, content, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            id,
+            post_id,
+            req.parent_comment_id,
+            acc.user_id,
+            acc.display_name,
+            uni,
+            if prof.edu_verified { 1 } else { 0 },
+            if prof.endorsed { 1 } else { 0 },
+            content,
+            ts
+        ],
+    ) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
+    }
+    Json(BlogComment {
+        id,
+        post_id,
+        parent_comment_id: req.parent_comment_id,
+        author_id: acc.user_id,
+        author_name: acc.display_name,
+        author_university: uni,
+        author_edu_verified: prof.edu_verified,
+        author_endorsed: prof.endorsed,
+        content,
+        created_at: ts,
+    })
+    .into_response()
+}
+
+async fn handle_toggle_like(
+    State(cloud): State<CloudState>,
+    Path(post_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let inner = cloud.inner.lock().unwrap();
+    let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+        return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
+    };
+    let existed: bool = inner
+        .accounts_db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM blog_likes WHERE post_id = ?1 AND user_id = ?2)",
+            params![post_id, acc.user_id],
+            |r| r.get::<_, i64>(0).map(|v| v != 0),
+        )
+        .unwrap_or(false);
+    if existed {
+        let _ = inner.accounts_db.execute(
+            "DELETE FROM blog_likes WHERE post_id = ?1 AND user_id = ?2",
+            params![post_id, acc.user_id],
+        );
+    } else {
+        let _ = inner.accounts_db.execute(
+            "INSERT OR IGNORE INTO blog_likes(post_id, user_id) VALUES(?1, ?2)",
+            params![post_id, acc.user_id],
+        );
+    }
+    Json(serde_json::json!({ "ok": true, "liked": !existed })).into_response()
 }

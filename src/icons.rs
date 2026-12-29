@@ -26,6 +26,14 @@ pub(crate) enum Icon {
     Moon,
     Quote,
     FileText,
+    Globe,
+    ShieldCheck,
+    MessageSquare,
+    Undo,
+    Redo,
+    FolderPlus,
+    Scissors,
+    Heart,
 }
 
 /// Paint a crisp, anti-aliased Lucide-style vector icon inside `rect`.
@@ -456,6 +464,140 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                     thin,
                 );
             }
+        }
+        Icon::Globe => {
+            let r = s * 0.41;
+            painter.circle_stroke(c, r, stroke);
+            painter.line_segment([Pos2::new(c.x - r, c.y), Pos2::new(c.x + r, c.y)], thin);
+            painter.line_segment([Pos2::new(c.x, c.y - r), Pos2::new(c.x, c.y + r)], thin);
+            let pts_l: Vec<Pos2> = (-4..=4)
+                .map(|i| {
+                    let t = i as f32 / 4.0;
+                    let y = c.y + t * r * 0.92;
+                    let x = c.x - (1.0 - t * t).max(0.0).sqrt() * r * 0.48;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            let pts_r: Vec<Pos2> = (-4..=4)
+                .map(|i| {
+                    let t = i as f32 / 4.0;
+                    let y = c.y + t * r * 0.92;
+                    let x = c.x + (1.0 - t * t).max(0.0).sqrt() * r * 0.48;
+                    Pos2::new(x, y)
+                })
+                .collect();
+            painter.add(egui::Shape::line(pts_l, thin));
+            painter.add(egui::Shape::line(pts_r, thin));
+        }
+        Icon::ShieldCheck => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    v(0.0, -0.44),
+                    v(0.36, -0.28),
+                    v(0.34, 0.08),
+                    v(0.0, 0.44),
+                    v(-0.34, 0.08),
+                    v(-0.36, -0.28),
+                ],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![v(-0.15, 0.02), v(-0.03, 0.14), v(0.18, -0.11)],
+                stroke,
+            ));
+        }
+        Icon::MessageSquare => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    v(-0.40, -0.34),
+                    v(0.40, -0.34),
+                    v(0.40, 0.22),
+                    v(-0.08, 0.22),
+                    v(-0.30, 0.42),
+                    v(-0.30, 0.22),
+                    v(-0.40, 0.22),
+                ],
+                stroke,
+            ));
+            painter.line_segment([v(-0.20, -0.10), v(0.20, -0.10)], thin);
+            painter.line_segment([v(-0.20, 0.06), v(0.08, 0.06)], thin);
+        }
+        Icon::Undo => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::line(
+                vec![v(-0.14, -0.30), v(-0.36, -0.08), v(-0.14, 0.14)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    v(-0.34, -0.08),
+                    v(0.14, -0.08),
+                    v(0.32, 0.02),
+                    v(0.34, 0.20),
+                    v(0.16, 0.32),
+                    v(-0.08, 0.32),
+                ],
+                stroke,
+            ));
+        }
+        Icon::Redo => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::line(
+                vec![v(0.14, -0.30), v(0.36, -0.08), v(0.14, 0.14)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![
+                    v(0.34, -0.08),
+                    v(-0.14, -0.08),
+                    v(-0.32, 0.02),
+                    v(-0.34, 0.20),
+                    v(-0.16, 0.32),
+                    v(0.08, 0.32),
+                ],
+                stroke,
+            ));
+        }
+        Icon::FolderPlus => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    v(-0.42, -0.30),
+                    v(-0.12, -0.30),
+                    v(-0.02, -0.18),
+                    v(0.42, -0.18),
+                    v(0.42, 0.34),
+                    v(-0.42, 0.34),
+                ],
+                stroke,
+            ));
+            painter.line_segment([v(0.0, -0.04), v(0.0, 0.20)], thin);
+            painter.line_segment([v(-0.12, 0.08), v(0.12, 0.08)], thin);
+        }
+        Icon::Scissors => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.circle_stroke(v(-0.24, -0.22), s * 0.13, stroke);
+            painter.circle_stroke(v(-0.24, 0.22), s * 0.13, stroke);
+            painter.line_segment([v(-0.12, -0.14), v(0.36, 0.26)], stroke);
+            painter.line_segment([v(-0.12, 0.14), v(0.36, -0.26)], stroke);
+        }
+        Icon::Heart => {
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    v(0.0, 0.36),
+                    v(-0.36, 0.02),
+                    v(-0.38, -0.20),
+                    v(-0.20, -0.34),
+                    v(0.0, -0.16),
+                    v(0.20, -0.34),
+                    v(0.38, -0.20),
+                    v(0.36, 0.02),
+                ],
+                stroke,
+            ));
         }
     }
 }
