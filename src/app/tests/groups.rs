@@ -556,3 +556,277 @@ fn batch_history_catches_up_across_the_http_page_boundary() {
     assert_eq!(b.lan.folders.len(), 137);
     assert!(!member.0.join("cache").exists());
 }
+
+#[test]
+fn batch_upload_survives_switching_between_group_and_library() {
+    let home = TestProfile::create();
+    let mut app = host_lab(&home);
+    let group = app.groups[0].id.clone();
+    let folder = folder(&mut app, None, "Batch");
+    await_state(&mut [&mut app], |a| !a[0].lan.folders.is_empty());
+    app.lan.personal();
+    for i in 0..7 {
+        let path = app.data_dir.join(format!("batch{i}.pdf"));
+        let mut bytes = fs::read(fixture()).unwrap();
+        bytes.extend_from_slice(format!("\n%{i}\n").as_bytes());
+        fs::write(&path, bytes).unwrap();
+        app.upload_pdf(
+            &group,
+            Some(folder.clone()),
+            path,
+            Some(Paper {
+                title: format!("Batch {i}"),
+                ..Default::default()
+            }),
+        );
+    }
+    app.select_group(&group, None, false);
+    app.lan.personal();
+    app.select_group(&group, Some(folder.clone()), false);
+    await_state(&mut [&mut app], |a| a[0].lan.papers.len() == 7);
+    assert!(app
+        .lan
+        .papers
+        .iter()
+        .all(|p| p.folder_id.as_ref() == Some(&folder)));
+    app.db
+        .execute("INSERT INTO collections(id,name) VALUES (1,'Target')", [])
+        .unwrap();
+    app.download_pdf(app.lan.papers[0].clone(), Download::CollectInto(1));
+    await_state(&mut [&mut app], |a| !a[0].papers.is_empty());
+    assert_eq!(app.papers[0].collection_ids, vec![1]);
+}
+
+#[test]
+fn admin_grants_revoke_and_folder_removal_replicate() {
+    use crate::collab::protocol::{Permissions, WsMessage};
+    let a_dir = TestProfile::create();
+    let b_dir = TestProfile::create();
+    let mut a = host_lab(&a_dir);
+    let mut b = join(&b_dir, &a, "Manager");
+    let group = a.groups[0].id.clone();
+    let member = b.identity.user_id.clone();
+    let parent = folder(&mut a, None, "Parent");
+    let child = folder(&mut a, Some(parent.clone()), "Child");
+    a.upload_pdf(
+        &group,
+        Some(parent.clone()),
+        fixture(),
+        Some(Paper {
+            title: "Original".into(),
+            ..Default::default()
+        }),
+    );
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps.iter().all(|app| {
+            app.lan.papers.len() == 1
+                && app.lan.folders.len() == 2
+                && app.lan.admins.contains_key(&group)
+        })
+    });
+    let grant = |app: &PaperApp, rights| {
+        app.lan
+            .send(
+                &group,
+                &WsMessage::SetAdmin {
+                    request_id: Uuid::new_v4().to_string(),
+                    user_id: member.clone(),
+                    rights,
+                },
+            )
+            .unwrap()
+    };
+    let scoped = Permissions {
+        folders: true,
+        edit: true,
+        ..Default::default()
+    };
+    b.notice.clear();
+    grant(&b, Some(Permissions::ALL));
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].notice.contains("仅群主")
+    });
+    assert_eq!(b.group_rights(&group), Permissions::default());
+    grant(&a, Some(scoped));
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].group_rights(&group) == scoped
+    });
+    let mut paper = b.lan.papers[0].clone();
+    paper.title = "Revised".into();
+    b.submit_group(&group, SyncPayload::PaperUpsert { paper })
+        .unwrap();
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps.iter().all(|app| app.lan.papers[0].title == "Revised")
+    });
+    let mut trash = b.lan.papers[0].clone();
+    trash.deleted_at = Some(now());
+    b.submit_group(&group, SyncPayload::PaperUpsert { paper: trash })
+        .unwrap();
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].notice.contains("需要回收站")
+    });
+    let mut removed = b
+        .lan
+        .folders
+        .iter()
+        .find(|f| f.id == parent)
+        .unwrap()
+        .clone();
+    removed.deleted_at = Some(now());
+    b.submit_group(&group, SyncPayload::FolderUpsert { folder: removed })
+        .unwrap();
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps.iter().all(|app| app.lan.folders.len() == 1)
+    });
+    for app in [&a, &b] {
+        assert_eq!(app.lan.folders[0].id, child);
+        assert_eq!(app.lan.folders[0].parent_id, None);
+        assert_eq!(app.lan.papers[0].folder_id, None);
+        assert_eq!(app.lan.papers[0].deleted_at, None);
+        assert_eq!(app.lan.papers[0].uploaded_by_id, a.identity.user_id);
+    }
+    grant(&a, None);
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].group_rights(&group) == Permissions::default()
+    });
+    let mut denied = b.lan.folders[0].clone();
+    denied.name = "Denied".into();
+    b.submit_group(&group, SyncPayload::FolderUpsert { folder: denied })
+        .unwrap();
+    await_state(&mut [&mut a, &mut b], |apps| {
+        apps[1].notice.contains("需要文件夹管理")
+    });
+    assert_eq!(a.lan.folders[0].name, "Child");
+}
+
+#[test]
+fn root_folder_and_admin_buttons_work_from_child_directory() {
+    let owner_dir = TestProfile::create();
+    let peer_dir = TestProfile::create();
+    let mut app = host_lab(&owner_dir);
+    let mut peer = join(&peer_dir, &app, "Luna");
+    let group = app.groups[0].id.clone();
+    let id = folder(&mut app, None, "Nested");
+    folder(&mut app, Some(id.clone()), "Leaf");
+    await_state(&mut [&mut app, &mut peer], |apps| {
+        apps[0].lan.folders.len() == 2
+            && apps[0]
+                .lan
+                .members
+                .get(&group)
+                .is_some_and(|m| m.len() == 2)
+    });
+    app.language = Language::Chinese;
+    app.show_settings_modal = false;
+    app.select_group(&group, Some(id), false);
+    let ctx = egui::Context::default();
+    frame(&mut app, &ctx, vec![]);
+    let find = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    let sidebar = |out: &egui::FullOutput, label: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.pos.x < 225. && t.galley.text() == label => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    for visible in [false, true] {
+        let pos = sidebar(&frame(&mut app, &ctx, vec![]), "Nested").unwrap();
+        for pressed in [true, false] {
+            frame(&mut app, &ctx, pointer(pos, pressed));
+        }
+        assert_eq!(
+            sidebar(&frame(&mut app, &ctx, vec![]), "Leaf").is_some(),
+            visible
+        );
+        assert!(!app.lan.tree_collapsed);
+    }
+    // The document root folds independently of the group and of nested folders.
+    for visible in [false, true] {
+        let pos = sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").unwrap();
+        for pressed in [true, false] {
+            frame(&mut app, &ctx, pointer(pos, pressed));
+        }
+        let out = frame(&mut app, &ctx, vec![]);
+        assert_eq!(sidebar(&out, "Nested").is_some(), visible);
+        assert_eq!(sidebar(&out, "Leaf").is_some(), visible);
+        assert!(sidebar(&out, "群组回收站").is_some());
+        assert!(!app.lan.tree_collapsed);
+    }
+    let collapsed = app.sidebar_collapsed;
+    for (x, group_active) in [(26., false), (60., true)] {
+        frame(&mut app, &ctx, vec![]);
+        for pressed in [true, false] {
+            frame(&mut app, &ctx, pointer(egui::pos2(x, 21.), pressed));
+        }
+        assert_eq!(app.lan.active.is_some(), group_active);
+        assert_eq!(app.sidebar_collapsed, collapsed);
+    }
+    frame(&mut app, &ctx, vec![]);
+    assert!(find(&frame(&mut app, &ctx, vec![]), "新建一级文件夹").is_none());
+    let group_pos = frame(&mut app, &ctx, vec![])
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.pos.x < 225. && t.galley.text().starts_with("Pho") => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .unwrap();
+    for pressed in [true, false] {
+        frame(&mut app, &ctx, pointer(group_pos, pressed));
+    }
+    assert!(app.lan.tree_collapsed);
+    assert!(sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").is_none());
+    for pressed in [true, false] {
+        frame(&mut app, &ctx, pointer(group_pos, pressed));
+    }
+    let root = sidebar(&frame(&mut app, &ctx, vec![]), "全部群组文献").unwrap();
+    for pressed in [true, false] {
+        frame(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(root),
+                egui::Event::PointerButton {
+                    pos: root,
+                    pressed,
+                    button: egui::PointerButton::Secondary,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    click_named(&mut app, &ctx, "新建一级文件夹");
+    assert!(matches!(
+        app.lan.dialog,
+        Some(lan::Dialog::Folder {
+            parent: None,
+            id: None,
+            ..
+        })
+    ));
+    app.lan.dialog = None;
+    click_named(&mut app, &ctx, "管理员权限");
+    assert!(matches!(app.lan.dialog, Some(lan::Dialog::Admins { .. })));
+    let name = format!(
+        "Luna  ·  成员  ·  {}",
+        peer.identity.user_id.chars().take(8).collect::<String>()
+    );
+    click_named(&mut app, &ctx, &name);
+    click_named(&mut app, &ctx, "管理文件夹（重命名、移动、删除）");
+    click_named(&mut app, &ctx, "设为管理员");
+    assert!(app.lan.dialog.is_none());
+    await_state(&mut [&mut app, &mut peer], |apps| {
+        apps[1].group_rights(&group).folders
+    });
+    assert!(!peer.group_rights(&group).purge);
+}

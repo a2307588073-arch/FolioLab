@@ -33,7 +33,8 @@ impl PaperApp {
     }
 
     pub(super) fn leave_reader(&mut self) {
-        if let Some(group) = self.reader.take().and_then(|r| r.view.group_id) {
+        if let Some(group) = self.reader.as_ref().and_then(|r| r.view.group_id.clone()) {
+            self.close_reader_tab(self.reader_tabs_left.len());
             self.report_reading(&group);
         }
     }
@@ -43,6 +44,7 @@ impl PaperApp {
             r.view.group_id.as_ref() == Some(&invite.group)
                 && r.view.room_id.as_ref() == Some(&invite.room)
         }) {
+            self.reader_hidden = false;
             r.view.right_tab = ReaderRightTab::Chat;
             return Ok(());
         }
@@ -116,6 +118,26 @@ impl PaperApp {
             _ => None,
         };
         if let Some(id) = removed {
+            let keep = |r: &reading::Reading| {
+                r.view.group_id.as_deref() != Some(group) || r.view.room_id.as_ref() != Some(id)
+            };
+            self.reader_tabs_left.retain(keep);
+            self.reader_tabs_right.retain(keep);
+            self.detached.retain_mut(|(_, active, tabs)| {
+                tabs.left.retain(keep);
+                tabs.right.retain(keep);
+                if !keep(active) {
+                    let Some(next) = tabs
+                        .left
+                        .pop()
+                        .or_else(|| (!tabs.right.is_empty()).then(|| tabs.right.remove(0)))
+                    else {
+                        return false;
+                    };
+                    *active = next;
+                }
+                true
+            });
             self.lan
                 .invitations
                 .retain(|i| i.group != group || &i.room != id);
@@ -131,49 +153,58 @@ impl PaperApp {
                 self.set_notice(NoticeKind::Success, "群组文库已更新。");
             }
         }
-        let Some(reader) = self
+        for reader in self
             .reader
-            .as_mut()
-            .filter(|r| r.view.group_id.as_deref() == Some(group))
-        else {
-            return Ok(());
-        };
-        let hash = &reader.view.paper_sha256;
-        match event {
-            SyncPayload::AnnotationUpsert { annotation } if &annotation.paper_sha256 == hash => {
-                if let Some(existing) = reader
-                    .annotations
+            .iter_mut()
+            .chain(self.detached.iter_mut().flat_map(|(_, doc, tabs)| {
+                tabs.left
                     .iter_mut()
-                    .find(|a| a.id == annotation.id)
+                    .chain(std::iter::once(doc))
+                    .chain(tabs.right.iter_mut())
+            }))
+            .chain(self.reader_tabs_left.iter_mut())
+            .chain(self.reader_tabs_right.iter_mut())
+            .filter(|r| r.view.group_id.as_deref() == Some(group))
+        {
+            let hash = &reader.view.paper_sha256;
+            match event {
+                SyncPayload::AnnotationUpsert { annotation }
+                    if &annotation.paper_sha256 == hash =>
                 {
-                    // Geometry is immutable for an existing UUID, just as it is in SQLite.
-                    existing.comment = annotation.comment.clone();
-                    existing.color = annotation.color.clone();
-                    existing.author_name = annotation.author_name.clone();
-                    existing.author_color = annotation.author_color.clone();
-                    existing.updated_at = annotation.updated_at.clone();
-                    existing.version = annotation.version;
-                } else {
-                    let i = reader
+                    if let Some(existing) = reader
                         .annotations
-                        .partition_point(|a| a.page_index <= annotation.page_index);
-                    reader.annotations.insert(i, annotation.clone());
+                        .iter_mut()
+                        .find(|a| a.id == annotation.id)
+                    {
+                        // Geometry is immutable for an existing UUID, just as it is in SQLite.
+                        existing.comment = annotation.comment.clone();
+                        existing.color = annotation.color.clone();
+                        existing.author_name = annotation.author_name.clone();
+                        existing.author_color = annotation.author_color.clone();
+                        existing.updated_at = annotation.updated_at.clone();
+                        existing.version = annotation.version;
+                    } else {
+                        let i = reader
+                            .annotations
+                            .partition_point(|a| a.page_index <= annotation.page_index);
+                        reader.annotations.insert(i, annotation.clone());
+                    }
                 }
+                SyncPayload::AnnotationDelete {
+                    annotation_id,
+                    paper_sha256,
+                    ..
+                } if paper_sha256 == hash => {
+                    reader.annotations.retain(|a| &a.id != annotation_id);
+                    reader.view.forget_annotation(annotation_id);
+                }
+                SyncPayload::ChatMessage { message }
+                    if reader.view.room_id.as_ref() == Some(&message.room_id) =>
+                {
+                    reader.messages.push(message.clone());
+                }
+                _ => {}
             }
-            SyncPayload::AnnotationDelete {
-                annotation_id,
-                paper_sha256,
-                ..
-            } if paper_sha256 == hash => {
-                reader.annotations.retain(|a| &a.id != annotation_id);
-                reader.view.forget_annotation(annotation_id);
-            }
-            SyncPayload::ChatMessage { message }
-                if reader.view.room_id.as_ref() == Some(&message.room_id) =>
-            {
-                reader.messages.push(message.clone());
-            }
-            _ => {}
         }
         Ok(())
     }

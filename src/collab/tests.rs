@@ -168,7 +168,7 @@ fn hub_commits_once_rejects_cycles_and_enforces_trash_ownership_after_restart() 
         .is_err());
     store
         .commit(
-            &peer,
+            &owner,
             make_id(),
             SyncPayload::PaperUpsert {
                 paper: paper.clone(),
@@ -190,6 +190,26 @@ fn hub_commits_once_rejects_cycles_and_enforces_trash_ownership_after_restart() 
         [3, 4]
     );
     assert_eq!(store.commit(&owner, make_id(), purge).unwrap().0.seq, 5);
+    let mut delete_parent = root.clone();
+    delete_parent.deleted_at = Some(now());
+    assert!(store
+        .commit(
+            &peer,
+            make_id(),
+            SyncPayload::FolderUpsert {
+                folder: delete_parent
+            }
+        )
+        .is_err());
+    child.deleted_at = Some(now());
+    store
+        .commit(
+            &owner,
+            make_id(),
+            SyncPayload::FolderUpsert { folder: child },
+        )
+        .unwrap();
+    assert_eq!(shared::folders(&store.db, &lab.group.id).unwrap().len(), 1);
     assert!(!store.files.join(format!("{hash}.pdf")).exists());
     assert!(shared::papers(&store.db, &lab.group.id).unwrap().is_empty());
 }
@@ -481,4 +501,37 @@ fn cloud_account_register_login_group_roaming_and_restart() {
     crate::database::shared::remove_group(&local_db, &room.group_id).unwrap();
     assert!(crate::database::groups(&local_db).unwrap().is_empty());
     drop(srv2);
+}
+
+#[test]
+fn admin_permissions_survive_restart_and_support_offline_revocation() {
+    let lab = Lab::new();
+    let open = || HubStore::open(&lab.root, lab.group.clone(), lab.owner.user_id.clone()).unwrap();
+    let store = open();
+    store
+        .admit(&JoinRequest {
+            pin: lab.group.pin.clone(),
+            resume_token: None,
+            user_id: lab.user.user_id.clone(),
+            user_name: lab.user.user_name.clone(),
+            user_color: lab.user.user_color.clone(),
+        })
+        .unwrap();
+    let uid = &lab.user.user_id;
+    let owner = &lab.owner.user_id;
+    store
+        .set_admin(
+            owner,
+            uid,
+            Some(&lab.user.user_name),
+            Some(Permissions::ALL),
+        )
+        .unwrap();
+    drop(store);
+    let store = open();
+    assert_eq!(store.admins().unwrap()[uid].rights, Permissions::ALL);
+    assert!(store.set_admin(uid, owner, None, None).is_err());
+    store.set_admin(owner, uid, None, None).unwrap();
+    drop(store);
+    assert!(open().admins().unwrap().is_empty());
 }

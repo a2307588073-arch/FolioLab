@@ -68,6 +68,7 @@ pub(crate) struct ReaderTabInfo {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReaderLibraryEntry {
+    pub collection_ids: Vec<i64>,
     pub id: i64,
     pub title: String,
     pub year: String,
@@ -79,6 +80,13 @@ pub(crate) struct ReaderLibraryEntry {
 #[derive(Default)]
 pub(crate) struct ReaderAction {
     pub close_reader: bool,
+    pub detach: bool,
+    pub split_tab: Option<usize>,
+    pub split_with: Option<i64>,
+    pub end_split: bool,
+    pub reference_page: Option<(i64, usize)>,
+    pub to_group: bool,
+    pub to_library: bool,
     pub ai_text: Option<(String, bool)>,
     pub ask_ai_question: Option<String>,
     pub clear_ai_chat: bool,
@@ -340,6 +348,12 @@ impl ReaderState {
         }
     }
 }
+pub(crate) struct Reference<'a> {
+    pub view: &'a mut ReaderState,
+    pub annotations: &'a [PdfAnnotation],
+    pub personal_id: Option<i64>,
+    pub tab: usize,
+}
 
 pub(crate) struct ReaderContent<'a> {
     pub identity: &'a UserIdentity,
@@ -356,6 +370,8 @@ pub(crate) struct ReaderContent<'a> {
     pub dark_mode: bool,
     pub prefs: &'a ReaderPrefs,
     pub open_tabs: &'a [ReaderTabInfo],
+    pub collection_counts: &'a std::collections::HashMap<i64,usize>,
+    pub collections: &'a [crate::models::Collection],
     pub library_entries: &'a [ReaderLibraryEntry],
     pub selection_source: &'a str,
     pub selection_result: &'a str,

@@ -3,11 +3,11 @@ use super::*;
 impl PaperApp {
     pub(super) fn details_panel(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Right details + EndNote / Word / WordCraft citation studio (collapsible & width-clamped)
-        if self.show_details_panel {
+        if self.show_details_panel && ctx.available_rect().width() >= 530. {
             let panel_resp = egui::SidePanel::right("details")
                 .resizable(false)
                 .show_separator_line(false)
-                .exact_width(self.right_panel_width.clamp(240.0, 560.0))
+                .exact_width(self.right_panel_width.clamp(240.0, 560.0).min(ctx.available_rect().width()-290.))
                 .frame(
                     egui::Frame::NONE
                         .fill(p.sidebar)
@@ -57,14 +57,6 @@ impl PaperApp {
                             };
                         ui.horizontal(|ui| {
                             section_header(ui, &p, "AI");
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui
-                                    .small_button(if is_zh { "收起" } else { "Hide" })
-                                    .clicked()
-                                {
-                                    self.show_details_panel = false;
-                                }
-                            });
                         });
                         ui.add_space(6.0);
                         self.ask_ai_panel(
@@ -139,17 +131,10 @@ impl PaperApp {
         let mut delete_annotation_id = None;
         ui.horizontal(|ui| {
             section_header(ui, &p, tr(self.language, "details"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button(if is_zh { "收起" } else { "Hide" })
-                    .clicked()
-                {
-                    self.show_details_panel = false;
-                }
-            });
         });
         ui.add_space(6.0);
         let mut trigger_online_search = false;
+        let mut locate = false;
         let mut open_batch_modal = false;
         let mut open_summary_id: Option<i64> = None;
         let mut confirm_summary = false;
@@ -160,6 +145,11 @@ impl PaperApp {
         let has_batch_running = self.batch_enrich.is_some();
         let pending_summary_clone = self.ai.pending_summary.clone();
         let last_summary_undo_id = self.ai.last_summary_undo.as_ref().map(|(pid, _)| *pid);
+        let collection_labels: Vec<_> = self
+            .collection_tree(None)
+            .into_iter()
+            .map(|(depth, col)| (depth, col.id, self.collection_display_name(col)))
+            .collect();
         if let Some(paper) = &mut self.selected {
             let can_search_online = !self.searching_online
                 && !has_batch_running
@@ -178,7 +168,11 @@ impl PaperApp {
             } else {
                 "Fetch Metadata"
             };
+            let compact = input_w < 268.;
+            let online_label = if compact && !self.searching_online { if is_zh {"联网补全"} else {"Fetch"} } else {online_label};
             ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x=5.;
+                ui.spacing_mut().button_padding.x=if input_w<275.{6.}else{10.};
                 if secondary_button_state(
                     ui,
                     &p,
@@ -214,7 +208,7 @@ impl PaperApp {
                 if secondary_button_state(
                     ui,
                     &p,
-                    if is_zh { "批量补全…" } else { "Batch Enrich…" },
+                if is_zh { "批量补全…" } else if compact { "Batch" } else { "Batch Enrich…" },
                     !has_batch_running && !self.searching_online,
                     Some(if is_zh {
                         "联网补全任务正在运行中"
@@ -231,6 +225,8 @@ impl PaperApp {
                 {
                     open_batch_modal = true;
                 }
+                ui.add_space((ui.available_size_before_wrap().x - 28.).max(0.));
+                locate=icon_button(ui,Icon::Locate,p.ink,p.surface_card,None,28.).on_hover_text(if is_zh{"在文库中定位此文献"}else{"Locate in library"}).clicked();
             });
             ui.add_space(6.0);
             ui.label(
@@ -245,13 +241,17 @@ impl PaperApp {
                     .color(p.muted),
             );
             ui.add(egui::TextEdit::singleline(&mut paper.authors).desired_width(input_w));
-            ui.horizontal(|ui| {
+            let narrow_fields = input_w < if is_zh { 245. } else { 310. };
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(tr(self.language, "year"))
                         .size(12.0)
                         .color(p.muted),
                 );
                 ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(48.0));
+                if narrow_fields {
+                    ui.end_row();
+                }
                 ui.label(
                     egui::RichText::new(tr(self.language, "journal"))
                         .size(12.0)
@@ -281,7 +281,7 @@ impl PaperApp {
             .id_salt("more_pub_fields")
             .default_open(false)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(tr(self.language, "volume"))
                             .size(12.0)
@@ -371,12 +371,10 @@ impl PaperApp {
                     }),
             );
             let has_md_summary = self.ai.summary_paper_ids.contains(&paper.id);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(self.language, "notes"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
+            ui.scope(|ui|{
+                ui.spacing_mut().interact_size.y=28.;
+                ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new(tr(self.language,"notes")).size(12.).color(p.muted));
                 let ready = self.ai.job.is_none()
                     && !self.show_trash
                     && !(paper.title.trim().is_empty()
@@ -438,6 +436,7 @@ impl PaperApp {
                         self.notes_preview_mode = !self.notes_preview_mode;
                     }
                 }
+            });
             });
             // Pending AI Markdown summary preview card with Confirm & Undo buttons
             if let Some((pid, ref pending_md)) = pending_summary_clone {
@@ -501,12 +500,8 @@ impl PaperApp {
                                 {
                                     confirm_summary = true;
                                 }
-                                if secondary_button(
-                                    ui,
-                                    &p,
-                                    if is_zh { "撤销" } else { "Discard" },
-                                )
-                                .clicked()
+                                if secondary_button(ui, &p, if is_zh { "撤销" } else { "Discard" })
+                                    .clicked()
                                 {
                                     discard_summary = true;
                                 }
@@ -526,9 +521,7 @@ impl PaperApp {
                     egui::ScrollArea::vertical()
                         .id_salt(("notes_scroll", paper.id))
                         .max_height(150.0)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             if self.notes_preview_mode && !paper.notes.trim().is_empty() {
                                 crate::theme::render_markdown_notes(ui, &p, &paper.notes);
@@ -563,9 +556,7 @@ impl PaperApp {
                     egui::ScrollArea::vertical()
                         .id_salt("abstract_scroll")
                         .max_height(180.0)
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut paper.abstract_text)
@@ -576,47 +567,40 @@ impl PaperApp {
                         });
                 });
             ui.collapsing(if is_zh { "合集" } else { "Collections" }, |ui| {
-                let cols = self.collections.clone();
-                for collection in &cols {
-                    let mut member = paper.collection_ids.contains(&collection.id);
-                    let label = if let Some(pid) = collection.parent_id {
-                        let parent_name = cols
-                            .iter()
-                            .find(|c| c.id == pid)
-                            .map(|c| c.name.as_str())
-                            .unwrap_or("");
-                        if parent_name.is_empty() || collection.name.starts_with(parent_name) {
-                            collection.name.clone()
-                        } else {
-                            format!("{parent_name} / {}", collection.name)
+                for (depth, id, label) in collection_labels {
+                    ui.horizontal(|ui| {
+                        ui.add_space(depth as f32 * 14.0);
+                        let mut member = paper.collection_ids.contains(&id);
+                        if ui.checkbox(&mut member, label).changed() {
+                            if member {
+                                paper.collection_ids.push(id);
+                            } else {
+                                paper.collection_ids.retain(|cid| *cid != id);
+                            }
                         }
-                    } else {
-                        collection.name.clone()
-                    };
-                    if ui.checkbox(&mut member, &label).changed() {
-                        if member {
-                            paper.collection_ids.push(collection.id);
-                        } else {
-                            paper.collection_ids.retain(|id| *id != collection.id);
-                        }
-                    }
+                    });
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(tr(self.language, "page"))
-                        .size(12.0)
-                        .color(p.muted),
-                );
-                ui.add(egui::DragValue::new(&mut paper.current_page).range(1..=99999));
-                if let Some(last_read) = &paper.last_read_at {
+            ui.allocate_ui_with_layout(
+                egui::vec2(input_w, 28.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
                     ui.label(
-                        egui::RichText::new(last_read)
-                            .size(11.0)
-                            .color(p.muted_soft),
+                        egui::RichText::new(tr(self.language, "page"))
+                            .size(12.)
+                            .color(p.muted),
                     );
-                }
-            });
+                    ui.add(egui::DragValue::new(&mut paper.current_page).range(1..=99999));
+                    if let Some(last_read) = &paper.last_read_at {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(last_read).size(11.).color(p.muted_soft),
+                            )
+                            .truncate(),
+                        );
+                    }
+                },
+            );
             ui.collapsing(
                 if is_zh {
                     "批注与摘录"
@@ -722,16 +706,13 @@ impl PaperApp {
                     } else {
                         paper.pdf_path.clone()
                     };
-                    let folder_btn = secondary_button(
-                        ui,
-                        &p,
-                        if is_zh { "文件位置" } else { "Folder" },
-                    )
-                    .on_hover_text(if paper.file_hash.is_empty() {
-                        display_loc
-                    } else {
-                        format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
-                    });
+                    let folder_btn =
+                        secondary_button(ui, &p, if is_zh { "文件位置" } else { "Folder" })
+                            .on_hover_text(if paper.file_hash.is_empty() {
+                                display_loc
+                            } else {
+                                format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
+                            });
                     if folder_btn.clicked() {
                         Self::reveal_paper_location(paper);
                     }
@@ -775,6 +756,11 @@ impl PaperApp {
         }
         if let Some(pid) = open_summary_id {
             self.open_summary_viewer(pid);
+        }
+        if locate {
+            if let Err(e) = self.locate_selected() {
+                self.set_notice(NoticeKind::Error, e);
+            }
         }
         if trigger_online_search {
             self.start_online_metadata_search();

@@ -1,6 +1,50 @@
 use crate::icons::{paint_icon, Icon};
 use eframe::egui;
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+pub(crate) enum Workspace {
+    Library,
+    Groups,
+}
+
+pub(crate) fn workspace_buttons(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    zh: bool,
+    current: Option<Workspace>,
+) -> Option<Workspace> {
+    ui.spacing_mut().item_spacing.x = 6.;
+    let mut clicked = None;
+    for (page, icon, label) in [
+        (
+            Workspace::Library,
+            Icon::Library,
+            if zh { "文库" } else { "Library" },
+        ),
+        (
+            Workspace::Groups,
+            Icon::Group,
+            if zh { "群组" } else { "Groups" },
+        ),
+    ] {
+        let active = current == Some(page);
+        if crate::icons::icon_button(
+            ui,
+            icon,
+            if active { p.primary } else { p.muted },
+            p.surface_card,
+            active.then_some(p.primary_tint),
+            28.,
+        )
+        .on_hover_text(label)
+        .clicked()
+        {
+            clicked = Some(page);
+        }
+    }
+    clicked
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ThemePalette {
     pub canvas: egui::Color32,

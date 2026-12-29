@@ -238,6 +238,11 @@ pub(crate) fn project(db: &Connection, group: &str, event: &SyncEvent) -> Result
     }
     let changed=match &event.payload {
         SyncPayload::FolderUpsert{folder:f} if f.group_id==group && !f.id.is_empty() => {
+            // Delete only the folder. Keep its children and PDFs in its parent on every replica.
+            if f.deleted_at.is_some() {
+                db.execute("UPDATE group_folders SET parent_id=?1 WHERE group_id=?2 AND parent_id=?3",params![f.parent_id,group,f.id]).map_err(err)?;
+                db.execute("UPDATE group_papers SET folder_id=?1 WHERE group_id=?2 AND folder_id=?3",params![f.parent_id,group,f.id]).map_err(err)?;
+            }
             db.execute("INSERT INTO group_folders(id,group_id,parent_id,name,sort_order,updated_at,deleted_at)
                 VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(id) DO UPDATE SET
                 parent_id=excluded.parent_id,name=excluded.name,sort_order=excluded.sort_order,

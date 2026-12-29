@@ -19,51 +19,7 @@ impl PaperApp {
                     ui.set_height(28.0);
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    // Minimal brand logo icon
-                    let (logo_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::hover());
-                    ui.painter().rect_filled(
-                        logo_rect,
-                        egui::CornerRadius::same(7),
-                        p.primary_tint,
-                    );
-                    paint_icon(
-                        ui.painter(),
-                        egui::Rect::from_center_size(logo_rect.center(), egui::vec2(17.0, 17.0)),
-                        Icon::Logo,
-                        p.primary_active,
-                    );
-
-                    // Left sidebar toggle icon
-                    if icon_button(
-                        ui,
-                        Icon::PanelLeft {
-                            open: !self.sidebar_collapsed,
-                        },
-                        if self.sidebar_collapsed {
-                            p.muted
-                        } else {
-                            p.ink
-                        },
-                        p.surface_card,
-                        None,
-                        28.0,
-                    )
-                    .on_hover_text(if is_zh {
-                        if self.sidebar_collapsed {
-                            "展开左侧边栏"
-                        } else {
-                            "收起左侧边栏"
-                        }
-                    } else if self.sidebar_collapsed {
-                        "Show sidebar"
-                    } else {
-                        "Hide sidebar"
-                    })
-                    .clicked()
-                    {
-                        self.sidebar_collapsed = !self.sidebar_collapsed;
-                    }
+                    self.workspace_buttons(ui, &p, is_zh);
 
                     // Compact icon-only mode switcher pill (hover shows full label)
                     egui::Frame::NONE
@@ -119,8 +75,8 @@ impl PaperApp {
                                         self.show_details_panel = true;
                                     }
 
-                                    let ai_active = self.app_mode == AppMode::AskAi
-                                        && self.show_details_panel;
+                                    let ai_active =
+                                        self.app_mode == AppMode::AskAi && self.show_details_panel;
                                     if icon_button(
                                         ui,
                                         Icon::Sparkles,
@@ -135,93 +91,17 @@ impl PaperApp {
                                         self.app_mode = AppMode::AskAi;
                                         self.show_details_panel = true;
                                     }
-
-                                    let open_tabs = self.reader_tab_count();
-                                    let reader_active = open_tabs > 0;
-                                    if icon_button(
-                                        ui,
-                                        Icon::BookOpen,
-                                        if reader_active { p.accent_teal } else { p.muted },
-                                        p.surface_input,
-                                        reader_active.then_some(p.accent_teal_tint),
-                                        24.0,
-                                    )
-                                    .on_hover_text(if reader_active {
-                                        if is_zh {
-                                            format!("返回阅读中 ({open_tabs} 篇)")
-                                        } else {
-                                            format!("Return to open PDFs ({open_tabs})")
-                                        }
-                                    } else if is_zh {
-                                        "进入阅读模式".to_owned()
-                                    } else {
-                                        "Open Reader".to_owned()
-                                    })
-                                    .clicked()
-                                    {
-                                        if open_tabs > 0 {
-                                            self.reader_hidden = false;
-                                        } else {
-                                            let target = self
-                                                .selected
-                                                .clone()
-                                                .filter(|p| !p.pdf_path.trim().is_empty())
-                                                .or_else(|| {
-                                                    self.papers
-                                                        .iter()
-                                                        .find(|p| !p.pdf_path.trim().is_empty())
-                                                        .cloned()
-                                                });
-                                            if let Some(paper) = target {
-                                                if let Err(err) = self.open_paper(&paper) {
-                                                    self.set_notice(NoticeKind::Error, err);
-                                                }
-                                            } else {
-                                                self.set_notice(
-                                                    NoticeKind::Info,
-                                                    if is_zh {
-                                                        "请先选择或导入一篇含 PDF 附件的文献。"
-                                                    } else {
-                                                        "Select or import a paper with a PDF first."
-                                                    },
-                                                );
-                                            }
-                                        }
-                                    }
                                 },
                             );
                         });
 
-                    // Unified 28px search bar
-                    let search_width = (ui.available_width() - 320.0).clamp(130.0, 320.0);
-                    egui::Frame::NONE
-                        .fill(p.surface_input)
-                        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                        .corner_radius(egui::CornerRadius::same(8))
-                        .inner_margin(egui::Margin::symmetric(8, 0))
-                        .show(ui, |ui| {
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.set_height(26.0);
-                                    let (sr, _) = ui.allocate_exact_size(
-                                        egui::vec2(14.0, 14.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    paint_icon(ui.painter(), sr, Icon::Search, p.muted_soft);
-                                    ui.add(
-                                        egui::TextEdit::singleline(&mut self.search)
-                                            .frame(false)
-                                            .vertical_align(egui::Align::Center)
-                                            .hint_text(
-                                                egui::RichText::new(tr(self.language, "search"))
-                                                    .color(p.muted_soft),
-                                            )
-                                            .desired_width(search_width),
-                                    );
-                                },
-                            );
-                        });
+                    Self::search_field(
+                        ui,
+                        &p,
+                        &mut self.search,
+                        &mut self.search_open,
+                        tr(self.language, "search"),
+                    );
 
                     // Right-aligned icon controls + window controls (all strictly 28px high!)
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -282,19 +162,13 @@ impl PaperApp {
                         }
 
                         // Export & Backup icon menu
-                        let export_btn = icon_button(
-                            ui,
-                            Icon::Download,
-                            p.muted,
-                            p.surface_card,
-                            None,
-                            28.0,
-                        )
-                        .on_hover_text(if is_zh {
-                            "导出与备份"
-                        } else {
-                            "Export & Backup"
-                        });
+                        let export_btn =
+                            icon_button(ui, Icon::Download, p.muted, p.surface_card, None, 28.0)
+                                .on_hover_text(if is_zh {
+                                    "导出与备份"
+                                } else {
+                                    "Export & Backup"
+                                });
                         let export_menu_id = ui.make_persistent_id("toolbar_export_menu");
                         if export_btn.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(export_menu_id));
@@ -367,11 +241,8 @@ impl PaperApp {
                             } else {
                                 p.primary
                             };
-                            ui.painter().rect_filled(
-                                imp_rect,
-                                egui::CornerRadius::same(7),
-                                fill,
-                            );
+                            ui.painter()
+                                .rect_filled(imp_rect, egui::CornerRadius::same(7), fill);
                             paint_icon(
                                 ui.painter(),
                                 egui::Rect::from_center_size(
@@ -421,24 +292,32 @@ impl PaperApp {
                     p
                 };
                 ui.horizontal_centered(|ui| {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} {}",
-                            if self.lan.active.is_some() {
-                                self.lan
-                                    .papers
-                                    .iter()
-                                    .filter(|p| p.deleted_at.is_some() == self.lan.trash)
-                                    .count()
-                            } else {
-                                self.papers.len()
-                            },
-                            tr(self.language, "count")
-                        ))
-                        .size(12.0)
-                        .strong()
-                        .color(p.ink),
-                    );
+                    if self.lan.active.is_none() && !self.selected_ids.is_empty() {
+                        self.selection_menu(ui, &p, is_zh);
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} {}",
+                                if self.lan.active.is_some() {
+                                    self.lan
+                                        .papers
+                                        .iter()
+                                        .filter(|p| {
+                                            p.deleted_at.is_some() == self.lan.trash
+                                                && (self.lan.folder.is_none()
+                                                    || self.lan.folder == p.folder_id)
+                                        })
+                                        .count()
+                                } else {
+                                    self.papers.len()
+                                },
+                                tr(self.language, "count")
+                            ))
+                            .size(12.0)
+                            .strong()
+                            .color(p.ink),
+                        );
+                    }
                     ui.separator();
                     let (engine_label, engine_color) = match self.target_engine {
                         TargetEngine::MsWord => (
@@ -515,7 +394,11 @@ impl PaperApp {
                                 batch.done, batch.total, batch.updated, batch.current_title
                             )
                         };
-                        let reserve = if self.available_update.is_some() { 220.0 } else { 110.0 };
+                        let reserve = if self.available_update.is_some() {
+                            220.0
+                        } else {
+                            110.0
+                        };
                         let label_w = (ui.available_width() - reserve).max(90.0);
                         ui.allocate_ui_with_layout(
                             egui::vec2(label_w, 20.0),
@@ -524,9 +407,7 @@ impl PaperApp {
                                 ui.set_max_width(label_w);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(status_text)
-                                            .size(12.0)
-                                            .color(p.ink),
+                                        egui::RichText::new(status_text).size(12.0).color(p.ink),
                                     )
                                     .truncate(),
                                 );
@@ -534,20 +415,14 @@ impl PaperApp {
                         );
                         let (bar_rect, _) =
                             ui.allocate_exact_size(egui::vec2(64.0, 5.0), egui::Sense::hover());
-                        ui.painter().rect_filled(
-                            bar_rect,
-                            egui::CornerRadius::same(3),
-                            p.hairline,
-                        );
+                        ui.painter()
+                            .rect_filled(bar_rect, egui::CornerRadius::same(3), p.hairline);
                         let fill_rect = egui::Rect::from_min_size(
                             bar_rect.min,
                             egui::vec2(bar_rect.width() * ratio, bar_rect.height()),
                         );
-                        ui.painter().rect_filled(
-                            fill_rect,
-                            egui::CornerRadius::same(3),
-                            p.primary,
-                        );
+                        ui.painter()
+                            .rect_filled(fill_rect, egui::CornerRadius::same(3), p.primary);
                         if ui
                             .small_button(if is_zh { "停止" } else { "Stop" })
                             .clicked()
@@ -561,6 +436,15 @@ impl PaperApp {
                     } else if let Some(job) = self.lan.current_job() {
                         let progress = job.progress.load(std::sync::atomic::Ordering::Relaxed);
                         ui.spinner();
+                        let remaining = self
+                            .lan
+                            .jobs
+                            .keys()
+                            .filter(|k| k.starts_with("upload:"))
+                            .count();
+                        if remaining > 0 {
+                            ui.label(format!("待上传完成 {remaining}"));
+                        }
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(if progress > 0 {
@@ -574,7 +458,11 @@ impl PaperApp {
                             .truncate(),
                         );
                     } else if !self.notice.is_empty() {
-                        let reserve_update = if self.available_update.is_some() { 130.0 } else { 0.0 };
+                        let reserve_update = if self.available_update.is_some() {
+                            130.0
+                        } else {
+                            0.0
+                        };
                         let max_msg_w = (ui.available_width() - 16.0 - reserve_update).max(120.0);
                         egui::Frame::NONE
                             .fill(msg_bg)

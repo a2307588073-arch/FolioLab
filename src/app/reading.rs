@@ -1,8 +1,6 @@
 use super::*;
 use crate::models::{now, valid_hash, PdfAnnotation};
-use crate::reader::{
-    ReaderAction, ReaderContent, ReaderLibraryEntry, ReaderState, ReaderTabInfo,
-};
+use crate::reader::{ReaderAction, ReaderContent, ReaderState, ReaderTabInfo};
 
 #[derive(Clone)]
 pub(super) enum AnnHistoryOp {
@@ -23,6 +21,27 @@ pub(super) struct Reading {
     pub redo_stack: Vec<AnnHistoryOp>,
 }
 
+impl Reading {
+    fn key(&self) -> egui::Id {
+        egui::Id::new((self.personal_id, &self.view.group_id, &self.view.room_id))
+    }
+}
+#[derive(Default)]
+pub(super) struct WindowTabs {
+    pub left: Vec<Reading>,
+    pub right: Vec<Reading>,
+    split: Option<egui::Id>,
+    pending: Option<Receiver<Result<Paper, String>>>,
+}
+
+impl WindowTabs {
+    pub(super) fn swap_with(&mut self, app: &mut PaperApp) {
+        std::mem::swap(&mut self.left, &mut app.reader_tabs_left);
+        std::mem::swap(&mut self.right, &mut app.reader_tabs_right);
+        std::mem::swap(&mut self.split, &mut app.split_reader);
+        std::mem::swap(&mut self.pending, &mut app.open_rx);
+    }
+}
 impl PaperApp {
     pub(super) fn open_paper(&mut self, paper: &Paper) -> Result<(), String> {
         if paper.pdf_path.trim().is_empty() {
@@ -100,6 +119,21 @@ impl PaperApp {
     }
 
     pub(super) fn switch_reader_tab(&mut self, target_idx: usize) {
+        if self.split_reader.is_some()
+            && self
+                .reader_tabs_left
+                .iter()
+                .chain(self.reader.iter())
+                .chain(self.reader_tabs_right.iter())
+                .nth(target_idx)
+                .map(Reading::key)
+                == self.split_reader
+        {
+            if let Some(main) = self.reader.as_mut() {
+                main.view.reanchor_page();
+            }
+            self.split_reader = self.reader.as_ref().map(Reading::key);
+        }
         let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
         let keep_left_tab = self
             .reader
@@ -125,6 +159,9 @@ impl PaperApp {
         let mut right = all.split_off(target_idx + 1);
         let mut active = all.pop();
         if let Some(r) = active.as_mut() {
+            if self.split_reader.is_some() {
+                r.view.prepare_comparison();
+            }
             r.view.show_outline = keep_outline;
             r.view.left_tab = keep_left_tab;
             r.view.library_search = keep_lib_search;
@@ -156,6 +193,7 @@ impl PaperApp {
             all.remove(idx);
         }
         if all.is_empty() {
+            self.split_reader = None;
             self.reader_hidden = false;
             return;
         }
@@ -179,7 +217,7 @@ impl PaperApp {
     fn find_open_tab_by_paper(&self, paper_id: i64, sha256: &str) -> Option<usize> {
         let matches = |r: &Reading| {
             r.personal_id == Some(paper_id)
-                || (!sha256.is_empty() && r.view.paper_sha256 == sha256)
+                || (r.personal_id.is_some() && !sha256.is_empty() && r.view.paper_sha256 == sha256)
         };
         if let Some(i) = self.reader_tabs_left.iter().position(matches) {
             return Some(i);
@@ -243,7 +281,44 @@ impl PaperApp {
         self.mark_read(paper)
     }
 
+    pub(super) fn draw_detached(&mut self, ctx: &egui::Context, p: &ThemePalette, zh: bool) {
+        if self.detached.is_empty() {
+            return;
+        }
+        let main = self.reader.take();
+        let hidden = self.reader_hidden;
+        for (id, doc, mut tabs) in std::mem::take(&mut self.detached) {
+            tabs.swap_with(self);
+            let builder = egui::ViewportBuilder::default()
+                .with_title(&doc.view.paper_title)
+                .with_inner_size([1040., 800.])
+                .with_min_inner_size([720., 480.]);
+            self.reader = Some(doc);
+            self.reader_hidden = false;
+            ctx.show_viewport_immediate(id, builder, |child, _| {
+                if child.input(|i| i.viewport().close_requested()) {
+                    self.reader = None;
+                } else {
+                    self.poll_reader_open(child);
+                    self.reader_ui(child, p, zh);
+                }
+            });
+            tabs.swap_with(self);
+            if let Some(doc) = self.reader.take() {
+                self.detached.push((id, doc, tabs));
+            }
+        }
+        self.reader = main;
+        self.reader_hidden = hidden;
+    }
     pub(super) fn reader_ui(&mut self, ctx: &egui::Context, p: &ThemePalette, is_zh: bool) {
+        if self.reader_catalog_dirty {
+            self.reader_catalog_dirty = false;
+            if let Err(err) = self.reload_reader_catalog() {
+                self.reader_catalog.clear();
+                self.set_notice(NoticeKind::Error, err.to_string());
+            }
+        }
         let offline = self
             .reader
             .as_ref()
@@ -324,18 +399,10 @@ impl PaperApp {
                 active: false,
             });
         }
-        let library_entries: Vec<ReaderLibraryEntry> = self
-            .papers
-            .iter()
-            .map(|paper| ReaderLibraryEntry {
-                id: paper.id,
-                title: paper.title.clone(),
-                year: paper.year.clone(),
-                has_pdf: !paper.pdf_path.trim().is_empty(),
-                is_open: open_ids.contains(&paper.id),
-                is_active: active_personal_id == Some(paper.id),
-            })
-            .collect();
+        for entry in &mut self.reader_catalog {
+            entry.is_open = open_ids.contains(&entry.id);
+            entry.is_active = active_personal_id == Some(entry.id);
+        }
 
         let group_identity = self
             .reader
@@ -369,7 +436,13 @@ impl PaperApp {
                     .map_or(&[], Vec::as_slice),
                 can_moderate: self.groups.iter().any(|g| {
                     Some(&g.id) == reader.view.group_id.as_ref()
-                        && matches!(g.role.as_str(), "host" | "cloud_host")
+                        && (matches!(g.role.as_str(), "host" | "cloud_host")
+                            || self
+                                .lan
+                                .admins
+                                .get(&g.id)
+                                .and_then(|m| m.get(&self.identity.user_id))
+                                .is_some_and(|a| a.rights.moderate))
                 }),
                 ai_messages,
                 ai_ready,
@@ -380,7 +453,9 @@ impl PaperApp {
                 dark_mode: self.dark_mode,
                 prefs: &self.reader_prefs,
                 open_tabs: &open_tabs,
-                library_entries: &library_entries,
+                collection_counts: &self.counts.collections,
+                library_entries: &self.reader_catalog,
+                collections: &self.collections,
                 selection_source: &self.ai.selection_source,
                 selection_result: &self.ai.selection_result,
                 selection_is_translate: self.ai.selection_is_translate,
@@ -388,7 +463,27 @@ impl PaperApp {
                 translate_busy,
                 translate_status,
             };
-            let action = reader.view.show(ctx, p, is_zh, data);
+            let mut reference = None;
+            if let Some(key) = self.split_reader {
+                let active = self.reader_tabs_left.len();
+                if let Some((i, other)) = self
+                    .reader_tabs_left
+                    .iter_mut()
+                    .chain(self.reader_tabs_right.iter_mut())
+                    .enumerate()
+                    .find(|(_, r)| r.key() == key)
+                {
+                    reference = Some(crate::reader::Reference {
+                        view: &mut other.view,
+                        annotations: &other.annotations,
+                        personal_id: other.personal_id,
+                        tab: if i < active { i } else { i + 1 },
+                    });
+                } else if self.open_rx.is_none() {
+                    self.split_reader = None;
+                }
+            }
+            let action = reader.view.show(ctx, p, is_zh, data, reference);
             (action, reader_sha, reader_paper_key)
         };
         if action.clear_ai_chat {
@@ -476,15 +571,15 @@ impl PaperApp {
                         reader.view.current_page + 1,
                         reader.view.paper_title
                     )];
-                    if let Some(paper) = reader
-                        .personal_id
-                        .and_then(|id| self.papers.iter().find(|p| p.id == id))
+                    if let Some(paper) =
+                        reader.personal_id.and_then(|id| self.reader_paper(id).ok())
                     {
                         if !paper.authors.trim().is_empty() {
                             ctx_parts.push(format!("作者：{}", paper.authors));
                         }
                         if !paper.journal.trim().is_empty() || !paper.year.trim().is_empty() {
-                            ctx_parts.push(format!("期刊/年份：{} ({})", paper.journal, paper.year));
+                            ctx_parts
+                                .push(format!("期刊/年份：{} ({})", paper.journal, paper.year));
                         }
                         if !paper.abstract_text.trim().is_empty() {
                             ctx_parts.push(format!("摘要：{}", paper.abstract_text));
@@ -538,11 +633,96 @@ impl PaperApp {
         }
     }
 
+    fn update_reading_page(&mut self, id: i64, page: usize) -> Result<(), String> {
+        self.db
+            .execute(
+                "UPDATE papers SET current_page=?1 WHERE id=?2",
+                params![page + 1, id],
+            )
+            .map_err(|e| e.to_string())?;
+        if let Some(row) = self.papers.iter_mut().find(|p| p.id == id) {
+            row.current_page = page as i64 + 1;
+        }
+        if let Some(selected) = self.selected.as_mut().filter(|p| p.id == id) {
+            selected.current_page = page as i64 + 1;
+            self.annotation_page = selected.current_page;
+        }
+        if let Some(row) = self.hidden_original.as_mut().filter(|p| p.id == id) {
+            row.current_page = page as i64 + 1;
+        }
+        Ok(())
+    }
     pub(super) fn reader_actions(&mut self, action: ReaderAction) -> Result<(), String> {
-        if let Some(paper_id) = action.open_library_paper_id {
-            if let Some(paper) = self.papers.iter().find(|p| p.id == paper_id).cloned() {
-                self.open_paper(&paper)?;
+        if let Some((id, page)) = action.reference_page {
+            self.update_reading_page(id, page)?;
+        }
+        if action.end_split {
+            for doc in self
+                .reader
+                .iter_mut()
+                .chain(self.reader_tabs_left.iter_mut())
+                .chain(self.reader_tabs_right.iter_mut())
+            {
+                doc.view.reanchor_page();
             }
+            self.split_reader = None;
+            return Ok(());
+        }
+        if let Some(idx) = action.split_tab {
+            let target = self
+                .reader_tabs_left
+                .iter_mut()
+                .chain(self.reader.iter_mut())
+                .chain(self.reader_tabs_right.iter_mut())
+                .nth(idx)
+                .ok_or("文献已关闭")?;
+            self.split_reader = Some(target.key());
+            target.view.prepare_comparison();
+            if let Some(main) = self.reader.as_mut() {
+                main.view.prepare_comparison();
+            }
+            return Ok(());
+        }
+        if let Some(id) = action.split_with {
+            let paper = self.reader_paper(id)?;
+            let original = self.reader.as_ref().map(Reading::key);
+            self.open_paper(&paper)?;
+            if let Some(doc) = self
+                .reader_tabs_left
+                .last_mut()
+                .filter(|r| Some(r.key()) == original)
+            {
+                doc.view.prepare_comparison();
+            }
+            self.split_reader = original;
+            if let Some(main) = self.reader.as_mut() {
+                main.view.prepare_comparison();
+            }
+            return Ok(());
+        }
+        if action.detach {
+            if let Some(doc) = self.reader.take() {
+                let id = egui::ViewportId::from_hash_of(uuid::Uuid::new_v4());
+                self.detached.push((id, doc, WindowTabs::default()));
+                self.split_reader = None;
+                self.reader = self.reader_tabs_left.pop().or_else(|| {
+                    (!self.reader_tabs_right.is_empty()).then(|| self.reader_tabs_right.remove(0))
+                });
+            }
+            return Ok(());
+        }
+        if action.to_library || action.to_group {
+            self.reader_hidden = true;
+            if action.to_library {
+                self.lan.personal();
+            } else {
+                self.go_to_group();
+            }
+            return Ok(());
+        }
+        if let Some(paper_id) = action.open_library_paper_id {
+            let paper = self.reader_paper(paper_id)?;
+            self.open_paper(&paper)?;
             return Ok(());
         }
         if let Some(idx) = action.switch_tab {
@@ -564,20 +744,11 @@ impl PaperApp {
         }
         if let Some(id) = reader.personal_id {
             if let Some(page) = action.page_changed {
-                self.db
-                    .execute(
-                        "UPDATE papers SET current_page=?1 WHERE id=?2",
-                        params![page + 1, id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                if let Some(row) = self.papers.iter_mut().find(|p| p.id == id) {
-                    row.current_page = page as i64 + 1;
-                }
-                if let Some(selected) = self.selected.as_mut().filter(|p| p.id == id) {
-                    selected.current_page = page as i64 + 1;
-                    self.annotation_page = selected.current_page;
-                }
+                self.update_reading_page(id, page)?;
             }
+            let Some(reader) = self.reader.as_mut() else {
+                return Ok(());
+            };
             let hash = reader.view.paper_sha256.clone();
             let mut changed = None;
             let mut undo_notice: Option<&'static str> = None;
@@ -669,8 +840,7 @@ impl PaperApp {
                     .iter()
                     .find(|a| a.id == id && a.deleted_at.is_none())
                     .cloned();
-                let written =
-                    database::soft_delete_annotation(&self.db, &hash, None, &id, &now())?;
+                let written = database::soft_delete_annotation(&self.db, &hash, None, &id, &now())?;
                 if written {
                     if let Some(deleted) = prev {
                         reader.undo_stack.push(AnnHistoryOp::Deleted(deleted));

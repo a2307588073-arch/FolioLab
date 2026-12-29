@@ -185,6 +185,33 @@ fn theme_choice_card(
 
 impl PaperApp {
     pub(super) fn modals(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
+        if let Some(plan) = &self.dedup_plan {
+            let count: usize = plan.groups.iter().map(|g| g.len() - 1).sum();
+            let mut confirm = false;
+            let mut cancel = false;
+            let modal = egui::Modal::new(egui::Id::new("scope_dedup")).show(ctx, |ui| {
+                ui.set_width(360.);
+                ui.heading(if is_zh {"文献去重"} else {"Remove duplicates"});
+                ui.label(&plan.scope);
+                ui.separator();
+                ui.label(if is_zh {
+                    format!("{} 组重复文献，{} 篇将移入回收站",plan.groups.len(),count)
+                } else {format!("{} groups · {} papers to recycle",plan.groups.len(),count)});
+                ui.label(if is_zh {"每组保留信息最完整的文献，完整度相同时保留最新一篇。所有合集归属将合并到保留的文献。"} else {"Keep the most complete paper in each group, preferring newer entries on ties. Merge all collection links."});
+                ui.add_space(10.);
+                ui.horizontal(|ui| {
+                    cancel = ui.button(if is_zh {"取消"} else {"Cancel"}).clicked();
+                    confirm = ui.button(if is_zh {"确认去重"} else {"Remove duplicates"}).clicked();
+                });
+            });
+            if confirm {
+                if let Err(err) = self.confirm_dedup() {
+                    self.set_notice(NoticeKind::Error, err);
+                }
+            } else if cancel || modal.should_close() {
+                self.dedup_plan = None;
+            }
+        }
         if self.show_settings_modal {
             let screen = ctx.screen_rect();
             let mut close_requested = ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -838,8 +865,11 @@ impl PaperApp {
                                         );
                                         ui.add_space(6.0);
                                     }
+                                    if info.asset.is_none(){
+                                        ui.colored_label(p.warning, if is_zh {"缺少可信的更新文件或 SHA-256，已停用自动安装。"}else{"No verified update asset or SHA-256 available. Automatic installation disabled."});
+                                    }
                                     ui.horizontal(|ui| {
-                                        if primary_button(
+                                        if info.asset.is_some() && primary_button(
                                             ui,
                                             &p,
                                             if is_zh {
@@ -1695,32 +1725,15 @@ impl PaperApp {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(if is_zh {
-                                "背景强度（保持文字清晰可读）"
-                            } else {
-                                "Intensity"
-                            })
-                            .size(12.0)
-                            .color(p.muted),
-                        );
-                        if ui
-                            .add(
-                                egui::Slider::new(&mut self.wallpaper.opacity, 0.05..=0.55)
-                                    .show_value(false),
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}%",
-                                (self.wallpaper.opacity * 100.0).round() as i32
-                            ))
-                            .size(11.5)
-                            .color(p.muted),
-                        );
+                    ui.label(egui::RichText::new(if is_zh {"背景透明度"}else{"Background transparency"}).size(12.).color(p.muted));
+                    // The preference stores opacity, so old wallpaper settings keep their appearance.
+                    let mut transparency = self.wallpaper.transparency();
+                    ui.spacing_mut().slider_width = (ui.available_width()-62.).clamp(70.,215.);
+                    if ui.add(egui::Slider::new(&mut transparency, 0..=100).suffix("%"))
+                        .on_hover_text(if is_zh {"0% 完全显示背景，100% 隐藏背景"}else{"0% fully visible, 100% hidden"}).changed(){
+                        self.wallpaper.set_transparency(transparency);
+                        changed=true;
+                    }
                     });
                 }
                 if changed {

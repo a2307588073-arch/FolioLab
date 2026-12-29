@@ -14,13 +14,13 @@ pub(crate) struct ReleaseInfo {
     pub title: String,
     pub notes: String,
     pub html_url: String,
-    pub asset_url: Option<String>,
+    pub asset: Option<UpdateAsset>,
 }
 
 #[derive(Clone, Debug)]
 pub(crate) enum UpdateDownloadEvent {
     Progress { downloaded: u64, total: Option<u64> },
-    ReadyToRestart(PathBuf),
+    ReadyToRestart(PathBuf, String),
     Error(String),
 }
 
@@ -97,36 +97,14 @@ fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
         .filter(|s| !s.is_empty())
         .unwrap_or(RELEASES_PAGE_URL)
         .to_owned();
-    let asset_url = val
-        .get("assets")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|a| {
-                    a.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
-                })
-                .or_else(|| {
-                    arr.iter().find(|a| {
-                        a.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
-                    })
-                })
-                .or_else(|| arr.first())
-                .and_then(|a| a.get("browser_download_url"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
-
+    let asset = update_asset(&val, &tag_name);
     Ok(ReleaseInfo {
         tag_name,
         version,
         title,
         notes,
         html_url,
-        asset_url,
+        asset,
     })
 }
 
@@ -225,44 +203,71 @@ fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
     let notes = xml_between(entry, "<content", "</content>")
         .map(|c| strip_html_tags(&unescape_html_entities(c)))
         .unwrap_or_default();
-    let asset_url = Some(format!(
-        "https://github.com/{REPO_SLUG}/releases/download/{tag_name}/FolioLab.exe"
-    ));
     Some(ReleaseInfo {
         tag_name,
         version,
         title,
         notes,
         html_url,
-        asset_url,
+        asset: None, // Atom does not include the release asset digest.
     })
 }
 
-/// Download the new standalone Windows `.exe` with streaming progress and PE header validation.
-pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEvent>) {
+#[derive(Clone, Debug)]
+pub(crate) struct UpdateAsset {
+    url: String,
+    sha256: String,
+}
+
+fn update_asset(val: &Value, tag: &str) -> Option<UpdateAsset> {
+    if !tag
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b".-_".contains(&c))
+    {
+        return None;
+    }
+    let url = format!("{RELEASES_PAGE_URL}/download/{tag}/FolioLab.exe");
+    let asset = val["assets"]
+        .as_array()?
+        .iter()
+        .find(|a| a["name"] == "FolioLab.exe" && a["browser_download_url"] == url)?;
+    let hash = asset["digest"].as_str()?.strip_prefix("sha256:")?;
+    if hash.len() != 64 || !hash.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(UpdateAsset {
+        url,
+        sha256: hash.to_ascii_lowercase(),
+    })
+}
+
+fn verify_file(path: &Path, expected: &str) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut file = std::fs::File::open(path).map_err(|e| format!("无法读取更新文件：{e}"))?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| format!("校验更新文件失败：{e}"))?;
+    if format!("{:x}", hash.finalize()) != expected {
+        return Err("更新文件的 SHA-256 与 GitHub 发布记录不符，已停止安装。".into());
+    }
+    Ok(())
+}
+
+pub(crate) fn download_update_exe(asset: UpdateAsset, tx: mpsc::Sender<UpdateDownloadEvent>) {
     let result = (|| -> Result<PathBuf, String> {
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
         let target_dir = current_exe
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(std::env::temp_dir);
-        let tmp_path = {
-            let candidate = target_dir.join(".foliolab-update.tmp.exe");
-            // Test writability in exe directory; fall back to %TEMP% if installed in Program Files.
-            if std::fs::File::create(&candidate).is_ok() {
-                candidate
-            } else {
-                std::env::temp_dir().join("foliolab-update.tmp.exe")
-            }
-        };
-
+        let tmp_path =
+            target_dir.join(format!(".foliolab-update-{}.tmp.exe", uuid::Uuid::new_v4()));
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(12))
             .timeout_read(Duration::from_secs(45))
             .build();
         let resp = agent
-            .get(url)
+            .get(&asset.url)
             .set("User-Agent", "FolioLab-Updater")
             .call()
             .map_err(|e| format!("下载更新包失败：{e}"))?;
@@ -271,46 +276,48 @@ pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEven
             .and_then(|v| v.parse::<u64>().ok());
 
         let mut reader = resp.into_reader();
-        let mut file = std::fs::File::create(&tmp_path)
+        let mut file = std::fs::File::create_new(&tmp_path)
             .map_err(|e| format!("无法创建临时更新文件：{e}"))?;
-        let mut buf = [0u8; 64 * 1024];
         let mut downloaded: u64 = 0;
-        let mut first_two = [0u8; 2];
-        let mut header_checked = false;
-        let mut last_reported: u64 = 0;
+        let transfer = (|| -> Result<(), String> {
+            let mut buf = [0u8; 64 * 1024];
 
-        let _ = tx.send(UpdateDownloadEvent::Progress { downloaded: 0, total });
-        loop {
-            let n = reader
-                .read(&mut buf)
-                .map_err(|e| format!("下载中断：{e}"))?;
-            if n == 0 {
-                break;
-            }
-            if !header_checked {
-                if n >= 2 {
-                    first_two.copy_from_slice(&buf[..2]);
-                    header_checked = true;
-                    if &first_two != b"MZ" {
-                        let _ = std::fs::remove_file(&tmp_path);
-                        return Err("下载的文件不是有效的 Windows 可执行程序，请稍后重试或前往发布页下载。".to_owned());
-                    }
+            let mut header = Vec::with_capacity(2);
+            let mut last_reported: u64 = 0;
+
+            let _ = tx.send(UpdateDownloadEvent::Progress {
+                downloaded: 0,
+                total,
+            });
+            loop {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| format!("下载中断：{e}"))?;
+                if n == 0 {
+                    break;
+                }
+                header.extend(buf[..n].iter().take(2 - header.len()).copied());
+                if header.len() == 2 && header != b"MZ" {
+                    return Err("更新文件不是 Windows 程序。".into());
+                }
+                file.write_all(&buf[..n])
+                    .map_err(|e| format!("写入更新文件失败：{e}"))?;
+                downloaded += n as u64;
+                if downloaded.saturating_sub(last_reported) >= 128 * 1024 {
+                    last_reported = downloaded;
+                    let _ = tx.send(UpdateDownloadEvent::Progress { downloaded, total });
                 }
             }
-            file.write_all(&buf[..n])
-                .map_err(|e| format!("写入更新文件失败：{e}"))?;
-            downloaded += n as u64;
-            if downloaded.saturating_sub(last_reported) >= 128 * 1024 {
-                last_reported = downloaded;
-                let _ = tx.send(UpdateDownloadEvent::Progress { downloaded, total });
+            file.flush().map_err(|e| format!("保存更新文件失败：{e}"))?;
+            if downloaded < 1_000_000 || total.is_some_and(|n| n != downloaded) {
+                return Err("下载的更新包不完整。".into());
             }
-        }
-        file.flush().map_err(|e| format!("保存更新文件失败：{e}"))?;
+            Ok(())
+        })();
         drop(file);
-
-        if downloaded < 1_000_000 {
+        if let Err(e) = transfer.and_then(|_| verify_file(&tmp_path, &asset.sha256)) {
             let _ = std::fs::remove_file(&tmp_path);
-            return Err("下载的更新包不完整，请稍后重试。".to_owned());
+            return Err(e);
         }
         let _ = tx.send(UpdateDownloadEvent::Progress { downloaded, total });
         Ok(tmp_path)
@@ -318,7 +325,7 @@ pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEven
 
     match result {
         Ok(path) => {
-            let _ = tx.send(UpdateDownloadEvent::ReadyToRestart(path));
+            let _ = tx.send(UpdateDownloadEvent::ReadyToRestart(path, asset.sha256));
         }
         Err(err) => {
             let _ = tx.send(UpdateDownloadEvent::Error(err));
@@ -411,15 +418,19 @@ pub(crate) fn cleanup_stale_update_files() {
 /// folder, move the old running `.exe` out of the way (preferring `%TEMP%` on the same volume, or
 /// a hidden `.foliolab-old.exe` fallback on another drive), and immediately launch the new
 /// version which deletes the old binary as soon as this process exits.
-pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
+pub(crate) fn apply_update_and_relaunch(
+    downloaded_exe: &Path,
+    expected: &str,
+) -> Result<(), String> {
+    verify_file(downloaded_exe, expected)?;
     #[cfg(windows)]
     {
-        let current_exe = std::env::current_exe()
-            .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
+        let current_exe =
+            std::env::current_exe().map_err(|e| format!("无法获取当前程序路径：{e}"))?;
         let dir = current_exe
             .parent()
             .ok_or_else(|| "无法解析当前程序目录。".to_owned())?;
-        let target_exe = dir.join("FolioLab.exe");
+        let target_exe = current_exe.clone();
 
         // Windows allows renaming a running executable on the same volume.
         // Try moving the old executable straight into %TEMP% first so the app folder stays clean
@@ -439,21 +450,8 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
             }
         };
 
-        if target_exe != current_exe && target_exe.exists() {
-            let _ = std::fs::remove_file(&target_exe);
-        }
-
-        let moved = match std::fs::rename(downloaded_exe, &target_exe) {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                // Cross-drive fallback (e.g. %TEMP% on C: -> exe on F:)
-                std::fs::copy(downloaded_exe, &target_exe)
-                    .map(|_| {
-                        let _ = std::fs::remove_file(downloaded_exe);
-                    })
-                    .map_err(|e| format!("无法写入新版程序：{e}"))
-            }
-        };
+        let moved = std::fs::rename(downloaded_exe, &target_exe)
+            .map_err(|e| format!("无法写入新版程序：{e}"));
         if let Err(err) = moved {
             // Roll back so the original executable is never lost or left hidden.
             let _ = std::fs::rename(&old_backup, &current_exe);
@@ -461,6 +459,12 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
             return Err(err);
         }
 
+        if let Err(e) = verify_file(&target_exe, expected) {
+            let _ = std::fs::remove_file(&target_exe);
+            let _ = std::fs::rename(&old_backup, &current_exe);
+            set_windows_file_hidden(&current_exe, false);
+            return Err(e);
+        }
         std::process::Command::new(&target_exe)
             .env(CLEANUP_ENV_KEY, &old_backup)
             .spawn()
@@ -480,6 +484,34 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn update_requires_exact_release_asset_and_sha256() {
+        let mut release = serde_json::json!({"assets":[{"name":"Other.exe"},{"name":"FolioLab.exe","browser_download_url":format!("{}/download/v1/FolioLab.exe",super::RELEASES_PAGE_URL)}]});
+        for digest in [
+            "",
+            "sha256:abc",
+            &format!("sha256:{}", "x".repeat(64)),
+            &format!("sha1:{}", "0".repeat(64)),
+        ] {
+            release["assets"][1]["digest"] = digest.into();
+            assert!(super::update_asset(&release, "v1").is_none());
+        }
+        release["assets"][1]["digest"] = format!("sha256:{}", "a".repeat(64)).into();
+        assert!(super::update_asset(&release, "v1").is_some());
+        assert!(super::update_asset(&release, "v2").is_none());
+        release["assets"][1]["browser_download_url"] = "https://example.org/FolioLab.exe".into();
+        assert!(super::update_asset(&release, "v1").is_none());
+    }
+    #[test]
+    fn changed_update_rejected_before_install() {
+        let file = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::write(&file, b"abc").unwrap();
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        super::verify_file(&file, expected).unwrap();
+        std::fs::write(&file, b"abd").unwrap();
+        assert!(super::verify_file(&file, expected).is_err());
+        std::fs::remove_file(file).unwrap();
+    }
+    #[test]
     fn compares_semver_tags_correctly() {
         assert!(is_newer_version("0.6.0", "v0.6.1"));
         assert!(is_newer_version("0.6.1", "0.7.0"));
@@ -497,6 +529,7 @@ mod tests {
             <content type="html">&lt;h2&gt;FolioLab v0.6.2&lt;/h2&gt;&lt;p&gt;Bug fixes&lt;/p&gt;</content>
         </entry></feed>"#;
         let info = parse_release_from_atom(xml).expect("should parse atom entry");
+        assert!(info.asset.is_none());
         assert_eq!(info.tag_name, "v0.6.2");
         assert_eq!(info.version, "0.6.2");
         assert_eq!(info.title, "FolioLab v0.6.2 (Windows x64)");
@@ -505,10 +538,8 @@ mod tests {
 
     #[test]
     fn removes_stale_update_file_after_short_lock_release() {
-        let path = std::env::temp_dir().join(format!(
-            "foliolab-test-stale-{}.tmp",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("foliolab-test-stale-{}.tmp", std::process::id()));
         std::fs::write(&path, b"old-exe").expect("create temp file");
         remove_files_with_retry(vec![path.clone()], 5, Duration::from_millis(20));
         assert!(!path.exists());

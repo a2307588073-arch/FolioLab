@@ -445,23 +445,23 @@ impl PaperApp {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if !self.ai.chat_history.is_empty()
-                        && ui
-                            .small_button(if zh { "清空" } else { "Clear" })
-                            .clicked()
+                        && ui.small_button(if zh { "清空" } else { "Clear" }).clicked()
                     {
                         self.ai.chat_history.clear();
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         let title_text = if paper_title.trim().is_empty() {
-                            if zh { "科研问答" } else { "Research Q&A" }
+                            if zh {
+                                "科研问答"
+                            } else {
+                                "Research Q&A"
+                            }
                         } else {
                             paper_title
                         };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(title_text)
-                                    .size(12.0)
-                                    .color(p.muted),
+                                egui::RichText::new(title_text).size(12.0).color(p.muted),
                             )
                             .truncate(),
                         );
@@ -488,12 +488,8 @@ impl PaperApp {
                         .color(p.ink),
                     );
                     ui.add_space(6.);
-                    if primary_button(
-                        ui,
-                        p,
-                        if zh { "配置 AI API" } else { "Configure AI" },
-                    )
-                    .clicked()
+                    if primary_button(ui, p, if zh { "配置 AI API" } else { "Configure AI" })
+                        .clicked()
                     {
                         self.settings_tab = SettingsTab::Ai;
                         self.show_settings_modal = true;
@@ -773,9 +769,17 @@ impl PaperApp {
                             ui.set_width((ui.available_width() - 4.0).max(140.0));
                             ui.label(
                                 egui::RichText::new(if is_err {
-                                    if zh { "请求失败" } else { "Error" }
+                                    if zh {
+                                        "请求失败"
+                                    } else {
+                                        "Error"
+                                    }
                                 } else if is_user {
-                                    if zh { "我" } else { "You" }
+                                    if zh {
+                                        "我"
+                                    } else {
+                                        "You"
+                                    }
                                 } else {
                                     "AI"
                                 })
@@ -808,12 +812,8 @@ impl PaperApp {
             });
 
         if let Some(q) = send_question {
-            self.ai.ask_question(
-                paper_key.to_owned(),
-                paper_context.to_owned(),
-                pdf_path,
-                q,
-            );
+            self.ai
+                .ask_question(paper_key.to_owned(), paper_context.to_owned(), pdf_path, q);
         }
     }
 

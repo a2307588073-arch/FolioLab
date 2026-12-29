@@ -113,631 +113,701 @@ impl PaperApp {
                         .id_salt("sidebar_nav_scroll")
                         .max_width(panel_w)
                         .auto_shrink([false, false])
-                        .scroll_bar_visibility(
-                            egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                        )
+                        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                         .show(ui, |ui| {
                             ui.set_max_width(panel_w);
                             collapsible_header(
-                            ui,
-                            tr(self.language, "library"),
-                            &mut self.sidebar_library_open,
-                        );
-                        if self.sidebar_library_open {
-                            ui.add_space(4.0);
-                            let all_active = self.lan.active.is_none()
-                                && self.selected_collection.is_none()
-                                && self.status_filter.is_none()
-                                && self.tag_filter.is_none()
-                                && !self.show_trash
-                                && !self.show_recent
-                                && !self.show_duplicates;
-                            if sidebar_nav_item(
                                 ui,
-                                &p,
-                                Icon::Library,
-                                all_active,
-                                tr(self.language, "all"),
-                                (self.counts.all > 0).then_some(self.counts.all),
-                            )
-                            .clicked()
-                            {
-                                self.lan.personal();
-                                self.selected_collection = None;
-                                self.status_filter = None;
-                                self.tag_filter = None;
-                                self.show_trash = false;
-                                self.show_recent = false;
-                                self.show_duplicates = false;
-                            }
-                            ui.add_space(2.0);
-                            for (key, icon, recent, duplicates, trash, count) in [
-                                (
-                                    "recent",
-                                    Icon::Clock,
-                                    true,
-                                    false,
-                                    false,
-                                    self.counts.recent,
-                                ),
-                                (
-                                    "to_read",
-                                    Icon::Bookmark,
-                                    false,
-                                    false,
-                                    false,
-                                    self.counts.to_read,
-                                ),
-                                (
-                                    "reading",
-                                    Icon::BookOpen,
-                                    false,
-                                    false,
-                                    false,
-                                    self.counts.reading,
-                                ),
-                                (
-                                    "read",
-                                    Icon::CheckCircle,
-                                    false,
-                                    false,
-                                    false,
-                                    self.counts.read,
-                                ),
-                                (
-                                    "duplicates",
-                                    Icon::Copy,
-                                    false,
-                                    true,
-                                    false,
-                                    self.counts.duplicates,
-                                ),
-                                ("trash", Icon::Trash, false, false, true, self.counts.trash),
-                            ] {
-                                let status = match key {
-                                    "to_read" => Some("To read"),
-                                    "reading" => Some("Reading"),
-                                    "read" => Some("Read"),
-                                    _ => None,
-                                };
-                                let active = self.lan.active.is_none()
+                                tr(self.language, "library"),
+                                &mut self.sidebar_library_open,
+                            );
+                            if self.sidebar_library_open {
+                                ui.add_space(4.0);
+                                let all_active = self.lan.active.is_none()
                                     && self.selected_collection.is_none()
+                                    && self.status_filter.is_none()
                                     && self.tag_filter.is_none()
-                                    && self.show_recent == recent
-                                    && self.show_duplicates == duplicates
-                                    && self.show_trash == trash
-                                    && status
-                                        .map(|value| self.status_filter.as_deref() == Some(value))
-                                        .unwrap_or(self.status_filter.is_none())
-                                    && (recent || duplicates || trash || status.is_some());
-                                if sidebar_nav_item(
+                                    && !self.show_trash
+                                    && !self.show_recent
+                                    && !self.show_duplicates;
+                                let all_item = sidebar_nav_item(
                                     ui,
                                     &p,
-                                    icon,
-                                    active,
-                                    tr(self.language, key),
-                                    (count > 0).then_some(count),
-                                )
-                                .clicked()
+                                    Icon::Library,
+                                    all_active,
+                                    tr(self.language, "all"),
+                                    (self.counts.all > 0).then_some(self.counts.all),
+                                );
+                                if let Some(payload) = all_item.dnd_release_payload::<DragPapers>()
                                 {
+                                    if let Err(e) = self.remove_membership(&payload) {
+                                        self.set_notice(NoticeKind::Error, e);
+                                    }
+                                }
+                                if all_item.clicked() {
                                     self.lan.personal();
                                     self.selected_collection = None;
-                                    self.tag_filter = None;
-                                    self.show_recent = recent;
-                                    self.show_duplicates = duplicates;
-                                    self.show_trash = trash;
-                                    self.status_filter = status.map(str::to_owned);
-                                }
-                            }
-                        }
-
-                        ui.add_space(10.0);
-                        self.group_sidebar(ui, &p, is_zh);
-                        ui.add_space(10.0);
-                        let col_hdr_rect = {
-                            let before = ui.cursor().min;
-                            collapsible_header(
-                                ui,
-                                tr(self.language, "collections"),
-                                &mut self.sidebar_collections_open,
-                            );
-                            egui::Rect::from_min_size(before, egui::vec2(ui.available_width(), 22.0))
-                        };
-                        let col_hdr_resp = ui.interact(
-                            col_hdr_rect,
-                            ui.id().with("collections_root_drop"),
-                            egui::Sense::hover(),
-                        );
-                        let mut move_col_action: Option<(i64, Option<i64>)> = None;
-                        if let Some(dragged_id) = col_hdr_resp.dnd_hover_payload::<i64>() {
-                            if self
-                                .collections
-                                .iter()
-                                .any(|c| c.id == *dragged_id && c.parent_id.is_some())
-                            {
-                                ui.painter().rect_stroke(
-                                    col_hdr_rect,
-                                    egui::CornerRadius::same(5),
-                                    egui::Stroke::new(1.5_f32, p.primary),
-                                    egui::StrokeKind::Inside,
-                                );
-                            }
-                        }
-                        if let Some(dragged_id) = col_hdr_resp.dnd_release_payload::<i64>() {
-                            move_col_action = Some((*dragged_id, None));
-                        }
-                        if self.sidebar_collections_open {
-                            ui.add_space(3.0);
-                            self.ai_sidebar(ui, &p, is_zh);
-                            ui.add_space(4.0);
-                            // Render hierarchical tree of collections (大合集 -> 小合集)
-                            let all_cols = self.collections.clone();
-                            let roots: Vec<Collection> = all_cols
-                                .iter()
-                                .filter(|c| {
-                                    c.parent_id.is_none()
-                                        || !all_cols.iter().any(|pcol| Some(pcol.id) == c.parent_id)
-                                })
-                                .cloned()
-                                .collect();
-                            let mut stack: Vec<(Collection, usize)> =
-                                roots.into_iter().rev().map(|c| (c, 0)).collect();
-                            let mut visited = HashSet::new();
-                            while let Some((collection, depth)) = stack.pop() {
-                                if !visited.insert(collection.id) {
-                                    continue;
-                                }
-                                let children: Vec<Collection> = all_cols
-                                    .iter()
-                                    .filter(|c| c.parent_id == Some(collection.id))
-                                    .cloned()
-                                    .collect();
-                                let has_children = !children.is_empty();
-                                let is_expanded = self.expanded_collections.contains(&collection.id);
-                                if has_children && is_expanded {
-                                    for child in children.into_iter().rev() {
-                                        stack.push((child, depth + 1));
-                                    }
-                                }
-
-                                let c_count = self
-                                    .counts
-                                    .collections
-                                    .get(&collection.id)
-                                    .copied()
-                                    .unwrap_or(0);
-                                let has_pending = self
-                                    .ai
-                                    .pending_ai_links
-                                    .iter()
-                                    .any(|&(_, cid)| cid == collection.id);
-                                let selected = self.lan.active.is_none()
-                                    && self.selected_collection == Some(collection.id);
-                                let display_name = self.collection_display_name(&collection);
-
-                                let indent = (depth.min(4) as f32) * 14.0;
-                                let desired = egui::vec2(ui.available_width(), 29.0);
-                                let (rect, response) = ui.allocate_exact_size(
-                                    desired,
-                                    egui::Sense::click_and_drag(),
-                                );
-                                if response.drag_started() {
-                                    response.dnd_set_drag_payload(collection.id);
-                                }
-                                let is_drop_target = response
-                                    .dnd_hover_payload::<i64>()
-                                    .is_some_and(|id| *id != collection.id);
-                                if let Some(dragged_id) = response.dnd_release_payload::<i64>() {
-                                    if *dragged_id != collection.id {
-                                        move_col_action = Some((*dragged_id, Some(collection.id)));
-                                    }
-                                }
-                                let chevron_rect = egui::Rect::from_min_size(
-                                    egui::pos2(rect.left() + 4.0 + indent, rect.top()),
-                                    egui::vec2(16.0, rect.height()),
-                                );
-                                let chevron_resp = if has_children {
-                                    Some(ui.interact(
-                                        chevron_rect,
-                                        ui.id().with(("col_tree_toggle", collection.id)),
-                                        egui::Sense::click(),
-                                    ))
-                                } else {
-                                    None
-                                };
-                                if ui.is_rect_visible(rect) {
-                                    let bg = if is_drop_target {
-                                        p.primary_tint
-                                    } else if selected {
-                                        p.primary_tint
-                                    } else if response.hovered()
-                                        || chevron_resp.as_ref().is_some_and(|r| r.hovered())
-                                    {
-                                        p.surface_card
-                                    } else {
-                                        egui::Color32::TRANSPARENT
-                                    };
-                                    ui.painter().rect_filled(
-                                        rect,
-                                        egui::CornerRadius::same(7),
-                                        bg,
-                                    );
-                                    if is_drop_target {
-                                        ui.painter().rect_stroke(
-                                            rect,
-                                            egui::CornerRadius::same(7),
-                                            egui::Stroke::new(1.5_f32, p.primary),
-                                            egui::StrokeKind::Inside,
-                                        );
-                                    }
-                                    if selected {
-                                        let accent = egui::Rect::from_min_size(
-                                            egui::pos2(rect.left() + 2.0, rect.top() + 5.0),
-                                            egui::vec2(3.0, rect.height() - 10.0),
-                                        );
-                                        ui.painter().rect_filled(
-                                            accent,
-                                            egui::CornerRadius::same(2),
-                                            p.primary,
-                                        );
-                                    }
-                                    if has_children {
-                                        let cx = chevron_rect.center().x;
-                                        let cy = rect.center().y;
-                                        let cs = egui::Stroke::new(1.3_f32, p.muted);
-                                        if is_expanded {
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx - 3.0, cy - 1.5), egui::pos2(cx, cy + 2.0)],
-                                                cs,
-                                            );
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.0, cy - 1.5)],
-                                                cs,
-                                            );
-                                        } else {
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx - 1.5, cy - 3.0), egui::pos2(cx + 2.0, cy)],
-                                                cs,
-                                            );
-                                            ui.painter().line_segment(
-                                                [egui::pos2(cx + 2.0, cy), egui::pos2(cx - 1.5, cy + 3.0)],
-                                                cs,
-                                            );
-                                        }
-                                    }
-                                    let icon_x = rect.left() + 24.0 + indent;
-                                    let icon_color = if selected { p.primary } else { p.muted };
-                                    paint_icon(
-                                        ui.painter(),
-                                        egui::Rect::from_center_size(
-                                            egui::pos2(icon_x, rect.center().y),
-                                            egui::vec2(14.0, 14.0),
-                                        ),
-                                        Icon::Folder,
-                                        icon_color,
-                                    );
-                                    let right_pad = if c_count > 0 { 32.0 } else { 14.0 };
-                                    let text_clip = egui::Rect::from_min_max(
-                                        egui::pos2(icon_x + 12.0, rect.top()),
-                                        egui::pos2(rect.right() - right_pad, rect.bottom()),
-                                    );
-                                    let galley = ui.painter().layout_no_wrap(
-                                        display_name,
-                                        egui::FontId::proportional(13.0),
-                                        if selected { p.ink } else { p.body },
-                                    );
-                                    ui.painter().with_clip_rect(text_clip).galley(
-                                        egui::pos2(
-                                            icon_x + 12.0,
-                                            rect.center().y - galley.size().y * 0.5,
-                                        ),
-                                        galley,
-                                        if selected { p.ink } else { p.body },
-                                    );
-                                    if has_pending {
-                                        ui.painter().circle_filled(
-                                            egui::pos2(rect.right() - 26.0, rect.center().y),
-                                            3.2,
-                                            p.primary,
-                                        );
-                                    }
-                                    if c_count > 0 {
-                                        ui.painter().text(
-                                            egui::pos2(rect.right() - 10.0, rect.center().y),
-                                            egui::Align2::RIGHT_CENTER,
-                                            c_count.to_string(),
-                                            egui::FontId::proportional(11.5),
-                                            if selected { p.primary } else { p.muted },
-                                        );
-                                    }
-                                }
-                                if chevron_resp.as_ref().is_some_and(|r| r.clicked()) {
-                                    if is_expanded {
-                                        self.expanded_collections.remove(&collection.id);
-                                    } else {
-                                        self.expanded_collections.insert(collection.id);
-                                    }
-                                } else if response.clicked() {
-                                    self.lan.personal();
-                                    self.selected_collection = Some(collection.id);
-                                    if has_children {
-                                        if is_expanded {
-                                            self.expanded_collections.remove(&collection.id);
-                                        } else {
-                                            self.expanded_collections.insert(collection.id);
-                                        }
-                                    }
                                     self.status_filter = None;
                                     self.tag_filter = None;
                                     self.show_trash = false;
                                     self.show_recent = false;
                                     self.show_duplicates = false;
                                 }
-                                response.context_menu(|ui| {
-                                    if ui
-                                        .button(if is_zh {
-                                            "新建子合集"
-                                        } else {
-                                            "New sub-collection"
-                                        })
-                                        .clicked()
+                                ui.add_space(2.0);
+                                for (key, icon, recent, duplicates, trash, count) in [
+                                    (
+                                        "recent",
+                                        Icon::Clock,
+                                        true,
+                                        false,
+                                        false,
+                                        self.counts.recent,
+                                    ),
+                                    (
+                                        "to_read",
+                                        Icon::Bookmark,
+                                        false,
+                                        false,
+                                        false,
+                                        self.counts.to_read,
+                                    ),
+                                    (
+                                        "reading",
+                                        Icon::BookOpen,
+                                        false,
+                                        false,
+                                        false,
+                                        self.counts.reading,
+                                    ),
+                                    (
+                                        "read",
+                                        Icon::CheckCircle,
+                                        false,
+                                        false,
+                                        false,
+                                        self.counts.read,
+                                    ),
+                                    (
+                                        "duplicates",
+                                        Icon::Copy,
+                                        false,
+                                        true,
+                                        false,
+                                        self.counts.duplicates,
+                                    ),
+                                    ("trash", Icon::Trash, false, false, true, self.counts.trash),
+                                ] {
+                                    let status = match key {
+                                        "to_read" => Some("To read"),
+                                        "reading" => Some("Reading"),
+                                        "read" => Some("Read"),
+                                        _ => None,
+                                    };
+                                    let active = self.lan.active.is_none()
+                                        && self.selected_collection.is_none()
+                                        && self.tag_filter.is_none()
+                                        && self.show_recent == recent
+                                        && self.show_duplicates == duplicates
+                                        && self.show_trash == trash
+                                        && status
+                                            .map(|value| {
+                                                self.status_filter.as_deref() == Some(value)
+                                            })
+                                            .unwrap_or(self.status_filter.is_none())
+                                        && (recent || duplicates || trash || status.is_some());
+                                    if sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        icon,
+                                        active,
+                                        tr(self.language, key),
+                                        (count > 0).then_some(count),
+                                    )
+                                    .clicked()
                                     {
-                                        self.new_subcollection_parent = Some(collection.id);
-                                        self.new_subcollection_name.clear();
-                                        self.expanded_collections.insert(collection.id);
-                                        ui.close_menu();
+                                        self.lan.personal();
+                                        self.selected_collection = None;
+                                        self.tag_filter = None;
+                                        self.show_recent = recent;
+                                        self.show_duplicates = duplicates;
+                                        self.show_trash = trash;
+                                        self.status_filter = status.map(str::to_owned);
                                     }
-                                    if ui.button(tr(self.language, "rename")).clicked() {
-                                        self.rename_collection_id = Some(collection.id);
-                                        self.new_collection_name =
-                                            self.collection_display_name(&collection);
-                                        ui.close_menu();
+                                }
+                            }
+
+                            ui.add_space(10.0);
+                            self.group_sidebar(ui, &p, is_zh);
+                            ui.add_space(10.0);
+                            let col_hdr_rect = {
+                                let before = ui.cursor().min;
+                                collapsible_header(
+                                    ui,
+                                    tr(self.language, "collections"),
+                                    &mut self.sidebar_collections_open,
+                                );
+                                egui::Rect::from_min_size(
+                                    before,
+                                    egui::vec2(ui.available_width(), 22.0),
+                                )
+                            };
+                            let col_hdr_resp = ui.interact(
+                                col_hdr_rect,
+                                ui.id().with("collections_root_drop"),
+                                egui::Sense::hover(),
+                            );
+                            let mut move_col_action: Option<(i64, Option<i64>)> = None;
+                            if let Some(dragged_id) = col_hdr_resp.dnd_hover_payload::<i64>() {
+                                if self
+                                    .collections
+                                    .iter()
+                                    .any(|c| c.id == *dragged_id && c.parent_id.is_some())
+                                {
+                                    ui.painter().rect_stroke(
+                                        col_hdr_rect,
+                                        egui::CornerRadius::same(5),
+                                        egui::Stroke::new(1.5_f32, p.primary),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                            }
+                            if let Some(dragged_id) = col_hdr_resp.dnd_release_payload::<i64>() {
+                                move_col_action = Some((*dragged_id, None));
+                            }
+                            if self.sidebar_collections_open {
+                                ui.add_space(3.0);
+                                self.ai_sidebar(ui, &p, is_zh);
+                                ui.add_space(4.0);
+                                // Render hierarchical tree of collections (大合集 -> 小合集)
+                                let all_cols = self.collections.clone();
+                                let roots: Vec<Collection> = all_cols
+                                    .iter()
+                                    .filter(|c| {
+                                        c.parent_id.is_none()
+                                            || !all_cols
+                                                .iter()
+                                                .any(|pcol| Some(pcol.id) == c.parent_id)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                let mut stack: Vec<(Collection, usize)> =
+                                    roots.into_iter().rev().map(|c| (c, 0)).collect();
+                                let mut visited = HashSet::new();
+                                while let Some((collection, depth)) = stack.pop() {
+                                    if !visited.insert(collection.id) {
+                                        continue;
                                     }
-                                    if ui.button(tr(self.language, "delete_collection")).clicked() {
-                                        if let Err(error) = self.delete_collection(collection.id) {
-                                            self.set_notice(NoticeKind::Error, error);
+                                    let children: Vec<Collection> = all_cols
+                                        .iter()
+                                        .filter(|c| c.parent_id == Some(collection.id))
+                                        .cloned()
+                                        .collect();
+                                    let has_children = !children.is_empty();
+                                    let is_expanded =
+                                        self.expanded_collections.contains(&collection.id);
+                                    if has_children && is_expanded {
+                                        for child in children.into_iter().rev() {
+                                            stack.push((child, depth + 1));
                                         }
-                                        ui.close_menu();
                                     }
-                                });
-                                if self.rename_collection_id == Some(collection.id) {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(indent + 12.0);
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.new_collection_name)
-                                                .desired_width((panel_w - indent - 88.0).max(50.0)),
-                                        );
-                                        if ui.small_button(tr(self.language, "save_short")).clicked()
+
+                                    let c_count = self
+                                        .counts
+                                        .collections
+                                        .get(&collection.id)
+                                        .copied()
+                                        .unwrap_or(0);
+                                    let has_pending = self
+                                        .ai
+                                        .pending_ai_links
+                                        .iter()
+                                        .any(|&(_, cid)| cid == collection.id);
+                                    let selected = self.lan.active.is_none()
+                                        && self.selected_collection == Some(collection.id);
+                                    let display_name = self.collection_display_name(&collection);
+
+                                    let indent = (depth.min(4) as f32) * 14.0;
+                                    let desired = egui::vec2(ui.available_width(), 29.0);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        desired,
+                                        egui::Sense::click_and_drag(),
+                                    );
+                                    if response.drag_started() {
+                                        response.dnd_set_drag_payload(collection.id);
+                                    }
+                                    let paper_hover =
+                                        response.dnd_hover_payload::<DragPapers>().is_some();
+                                    if paper_hover {
+                                        if let Some(payload) =
+                                            response.dnd_release_payload::<DragPapers>()
                                         {
-                                            let name = self.new_collection_name.clone();
+                                            self.transfer_papers(&payload, collection.id, false);
+                                        }
+                                    }
+                                    let is_drop_target = paper_hover
+                                        || response
+                                            .dnd_hover_payload::<i64>()
+                                            .is_some_and(|id| *id != collection.id);
+                                    if let Some(dragged_id) = response.dnd_release_payload::<i64>()
+                                    {
+                                        if *dragged_id != collection.id {
+                                            move_col_action =
+                                                Some((*dragged_id, Some(collection.id)));
+                                        }
+                                    }
+                                    let chevron_rect = egui::Rect::from_min_size(
+                                        egui::pos2(rect.left() + 4.0 + indent, rect.top()),
+                                        egui::vec2(16.0, rect.height()),
+                                    );
+                                    let chevron_resp = if has_children {
+                                        Some(ui.interact(
+                                            chevron_rect,
+                                            ui.id().with(("col_tree_toggle", collection.id)),
+                                            egui::Sense::click(),
+                                        ))
+                                    } else {
+                                        None
+                                    };
+                                    if ui.is_rect_visible(rect) {
+                                        let bg = if is_drop_target {
+                                            p.primary_tint
+                                        } else if selected {
+                                            p.primary_tint
+                                        } else if response.hovered()
+                                            || chevron_resp.as_ref().is_some_and(|r| r.hovered())
+                                        {
+                                            p.surface_card
+                                        } else {
+                                            egui::Color32::TRANSPARENT
+                                        };
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(7),
+                                            bg,
+                                        );
+                                        if is_drop_target {
+                                            ui.painter().rect_stroke(
+                                                rect,
+                                                egui::CornerRadius::same(7),
+                                                egui::Stroke::new(1.5_f32, p.primary),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        if selected {
+                                            let accent = egui::Rect::from_min_size(
+                                                egui::pos2(rect.left() + 2.0, rect.top() + 5.0),
+                                                egui::vec2(3.0, rect.height() - 10.0),
+                                            );
+                                            ui.painter().rect_filled(
+                                                accent,
+                                                egui::CornerRadius::same(2),
+                                                p.primary,
+                                            );
+                                        }
+                                        if has_children {
+                                            let cx = chevron_rect.center().x;
+                                            let cy = rect.center().y;
+                                            let cs = egui::Stroke::new(1.3_f32, p.muted);
+                                            if is_expanded {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(cx - 3.0, cy - 1.5),
+                                                        egui::pos2(cx, cy + 2.0),
+                                                    ],
+                                                    cs,
+                                                );
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(cx, cy + 2.0),
+                                                        egui::pos2(cx + 3.0, cy - 1.5),
+                                                    ],
+                                                    cs,
+                                                );
+                                            } else {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(cx - 1.5, cy - 3.0),
+                                                        egui::pos2(cx + 2.0, cy),
+                                                    ],
+                                                    cs,
+                                                );
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(cx + 2.0, cy),
+                                                        egui::pos2(cx - 1.5, cy + 3.0),
+                                                    ],
+                                                    cs,
+                                                );
+                                            }
+                                        }
+                                        let icon_x = rect.left() + 24.0 + indent;
+                                        let icon_color = if selected { p.primary } else { p.muted };
+                                        paint_icon(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                egui::pos2(icon_x, rect.center().y),
+                                                egui::vec2(14.0, 14.0),
+                                            ),
+                                            Icon::Folder,
+                                            icon_color,
+                                        );
+                                        let right_pad = if c_count > 0 { 32.0 } else { 14.0 };
+                                        let text_clip = egui::Rect::from_min_max(
+                                            egui::pos2(icon_x + 12.0, rect.top()),
+                                            egui::pos2(rect.right() - right_pad, rect.bottom()),
+                                        );
+                                        let galley = ui.painter().layout_no_wrap(
+                                            display_name,
+                                            egui::FontId::proportional(13.0),
+                                            if selected { p.ink } else { p.body },
+                                        );
+                                        ui.painter().with_clip_rect(text_clip).galley(
+                                            egui::pos2(
+                                                icon_x + 12.0,
+                                                rect.center().y - galley.size().y * 0.5,
+                                            ),
+                                            galley,
+                                            if selected { p.ink } else { p.body },
+                                        );
+                                        if has_pending {
+                                            ui.painter().circle_filled(
+                                                egui::pos2(rect.right() - 26.0, rect.center().y),
+                                                3.2,
+                                                p.primary,
+                                            );
+                                        }
+                                        if c_count > 0 {
+                                            ui.painter().text(
+                                                egui::pos2(rect.right() - 10.0, rect.center().y),
+                                                egui::Align2::RIGHT_CENTER,
+                                                c_count.to_string(),
+                                                egui::FontId::proportional(11.5),
+                                                if selected { p.primary } else { p.muted },
+                                            );
+                                        }
+                                    }
+                                    if chevron_resp.as_ref().is_some_and(|r| r.clicked()) {
+                                        if is_expanded {
+                                            self.expanded_collections.remove(&collection.id);
+                                        } else {
+                                            self.expanded_collections.insert(collection.id);
+                                        }
+                                    } else if response.clicked() {
+                                        self.lan.personal();
+                                        self.selected_collection = Some(collection.id);
+                                        if has_children {
+                                            if is_expanded {
+                                                self.expanded_collections.remove(&collection.id);
+                                            } else {
+                                                self.expanded_collections.insert(collection.id);
+                                            }
+                                        }
+                                        self.status_filter = None;
+                                        self.tag_filter = None;
+                                        self.show_trash = false;
+                                        self.show_recent = false;
+                                        self.show_duplicates = false;
+                                    }
+                                    response.context_menu(|ui| {
+                                        if ui
+                                            .button(if is_zh {
+                                                "新建子合集"
+                                            } else {
+                                                "New sub-collection"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.new_subcollection_parent = Some(collection.id);
+                                            self.new_subcollection_name.clear();
+                                            self.expanded_collections.insert(collection.id);
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(tr(self.language, "rename")).clicked() {
+                                            self.rename_collection_id = Some(collection.id);
+                                            self.new_collection_name =
+                                                self.collection_display_name(&collection);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(tr(self.language, "delete_collection"))
+                                            .clicked()
+                                        {
                                             if let Err(error) =
-                                                self.rename_collection(collection.id, &name)
+                                                self.delete_collection(collection.id)
                                             {
                                                 self.set_notice(NoticeKind::Error, error);
                                             }
-                                        }
-                                        if ui.small_button("×").clicked() {
-                                            self.rename_collection_id = None;
+                                            ui.close_menu();
                                         }
                                     });
-                                }
-                                if self.new_subcollection_parent == Some(collection.id) {
-                                    ui.horizontal(|ui| {
-                                        ui.add_space(indent + 16.0);
-                                        let te = ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.new_subcollection_name,
-                                            )
-                                            .desired_width((panel_w - indent - 84.0).max(50.0))
-                                            .hint_text(if is_zh {
-                                                "子合集名称…"
-                                            } else {
-                                                "Sub-collection…"
-                                            }),
-                                        );
-                                        let enter = te.lost_focus()
-                                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        if ui.small_button("+").clicked() || enter {
-                                            let name = self.new_subcollection_name.clone();
-                                            if let Err(err) =
-                                                self.add_subcollection(Some(collection.id), &name)
+                                    if self.rename_collection_id == Some(collection.id) {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(indent + 12.0);
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.new_collection_name,
+                                                )
+                                                .desired_width((panel_w - indent - 88.0).max(50.0)),
+                                            );
+                                            if ui
+                                                .small_button(tr(self.language, "save_short"))
+                                                .clicked()
                                             {
-                                                self.set_notice(NoticeKind::Error, err);
-                                            } else {
+                                                let name = self.new_collection_name.clone();
+                                                if let Err(error) =
+                                                    self.rename_collection(collection.id, &name)
+                                                {
+                                                    self.set_notice(NoticeKind::Error, error);
+                                                }
+                                            }
+                                            if ui.small_button("×").clicked() {
+                                                self.rename_collection_id = None;
+                                            }
+                                        });
+                                    }
+                                    if self.new_subcollection_parent == Some(collection.id) {
+                                        ui.horizontal(|ui| {
+                                            ui.add_space(indent + 16.0);
+                                            let te = ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.new_subcollection_name,
+                                                )
+                                                .desired_width((panel_w - indent - 84.0).max(50.0))
+                                                .hint_text(if is_zh {
+                                                    "子合集名称…"
+                                                } else {
+                                                    "Sub-collection…"
+                                                }),
+                                            );
+                                            let enter = te.lost_focus()
+                                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                            if ui.small_button("+").clicked() || enter {
+                                                let name = self.new_subcollection_name.clone();
+                                                if let Err(err) = self
+                                                    .add_subcollection(Some(collection.id), &name)
+                                                {
+                                                    self.set_notice(NoticeKind::Error, err);
+                                                } else {
+                                                    self.new_subcollection_parent = None;
+                                                    self.new_subcollection_name.clear();
+                                                }
+                                            }
+                                            if ui.small_button("×").clicked() {
                                                 self.new_subcollection_parent = None;
                                                 self.new_subcollection_name.clear();
                                             }
-                                        }
-                                        if ui.small_button("×").clicked() {
-                                            self.new_subcollection_parent = None;
-                                            self.new_subcollection_name.clear();
-                                        }
-                                    });
+                                        });
+                                    }
                                 }
-                            }
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                let te = ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut self.new_collection)
-                                            .desired_width((panel_w - 46.0).max(60.0))
-                                            .hint_text("..."),
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    let te = ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut self.new_collection)
+                                                .desired_width((panel_w - 46.0).max(60.0))
+                                                .hint_text("..."),
+                                        )
+                                        .on_hover_text(if is_zh {
+                                            "新建合集"
+                                        } else {
+                                            "New collection"
+                                        });
+                                    let enter = te.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                    if icon_button(
+                                        ui,
+                                        Icon::Plus,
+                                        p.ink,
+                                        p.surface_card,
+                                        None,
+                                        26.0,
                                     )
-                                    .on_hover_text(if is_zh {
-                                        "新建合集"
-                                    } else {
-                                        "New collection"
-                                    });
-                                let enter = te.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                if icon_button(ui, Icon::Plus, p.ink, p.surface_card, None, 26.0)
                                     .on_hover_text(if is_zh {
                                         "添加合集"
                                     } else {
                                         "Add collection"
                                     })
                                     .clicked()
-                                    || enter
-                                {
-                                    if let Err(e) = self.add_collection() {
-                                        self.set_notice(NoticeKind::Error, e);
+                                        || enter
+                                    {
+                                        if let Err(e) = self.add_collection() {
+                                            self.set_notice(NoticeKind::Error, e);
+                                        }
                                     }
-                                }
-                            });
-                        }
-                        if let Some((cid, target_parent)) = move_col_action {
-                            if let Err(err) = self.move_collection(cid, target_parent) {
-                                self.set_notice(NoticeKind::Error, err);
-                            } else {
-                                self.set_notice(
-                                    NoticeKind::Success,
-                                    if target_parent.is_some() {
-                                        if is_zh { "已移动到子合集。" } else { "Moved into sub-collection." }
-                                    } else if is_zh {
-                                        "已移回顶层合集。"
-                                    } else {
-                                        "Moved to top-level collection."
-                                    },
-                                );
+                                });
                             }
-                        }
-
-                        ui.add_space(10.0);
-                        collapsible_header(
-                            ui,
-                            if is_zh { "标签" } else { "TAGS" },
-                            &mut self.sidebar_tags_open,
-                        );
-                        if self.sidebar_tags_open {
-                            ui.add_space(4.0);
-                            for tag in self.tags.clone() {
-                                let active = self.lan.active.is_none()
-                                    && self.tag_filter.as_deref() == Some(&tag.name);
-                                let response = ui.horizontal(|ui| {
-                                    let (dot, _) = ui.allocate_exact_size(
-                                        egui::vec2(8.0, 8.0),
-                                        egui::Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        dot.center(),
-                                        3.5,
-                                        parse_hex_color(&tag.color),
-                                    );
-                                    ui.selectable_label(
-                                        active,
-                                        egui::RichText::new(&tag.name).color(p.body).size(13.0),
-                                    )
-                                });
-                                let resp = response.inner;
-                                resp.context_menu(|ui| {
-                                    ui.set_min_width(154.0);
-                                    ui.label(
-                                        egui::RichText::new(if is_zh {
-                                            "标签颜色"
-                                        } else {
-                                            "Tag color"
-                                        })
-                                        .size(11.5)
-                                        .color(p.muted),
-                                    );
-                                    ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 6.0;
-                                        for (zh_name, en_name, hex) in [
-                                            ("陶土红", "Terracotta", "#CC785C"),
-                                            ("青碧", "Teal", "#3E8E7E"),
-                                            ("森绿", "Green", "#3C8C52"),
-                                            ("琥珀", "Amber", "#C88D28"),
-                                            ("石板蓝", "Slate", "#5A6B8C"),
-                                            ("梅紫", "Plum", "#8E5EA2"),
-                                        ] {
-                                            let swatch_col = parse_hex_color(hex);
-                                            let is_cur = tag.color.eq_ignore_ascii_case(hex);
-                                            let (rect, sw_resp) = ui.allocate_exact_size(
-                                                egui::vec2(18.0, 18.0),
-                                                egui::Sense::click(),
-                                            );
-                                            if ui.is_rect_visible(rect) {
-                                                let r = if sw_resp.hovered() { 8.0 } else { 7.0 };
-                                                ui.painter()
-                                                    .circle_filled(rect.center(), r, swatch_col);
-                                                if is_cur {
-                                                    ui.painter().circle_stroke(
-                                                        rect.center(),
-                                                        8.5,
-                                                        egui::Stroke::new(1.5_f32, p.ink),
-                                                    );
-                                                }
-                                            }
-                                            if sw_resp
-                                                .on_hover_text(if is_zh { zh_name } else { en_name })
-                                                .clicked()
-                                            {
-                                                if let Err(error) = self.set_tag_color(tag.id, hex)
-                                                {
-                                                    self.set_notice(NoticeKind::Error, error);
-                                                }
-                                                ui.close_menu();
-                                            }
-                                        }
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.separator();
-                                    if ui
-                                        .button(if is_zh { "重命名…" } else { "Rename…" })
-                                        .clicked()
-                                    {
-                                        self.rename_tag_id = Some(tag.id);
-                                        self.rename_tag_name = tag.name.clone();
-                                        ui.close_menu();
-                                    }
-                                    if ui
-                                        .button(
-                                            egui::RichText::new(if is_zh {
-                                                "删除标签"
+                            if let Some((cid, target_parent)) = move_col_action {
+                                if let Err(err) = self.move_collection(cid, target_parent) {
+                                    self.set_notice(NoticeKind::Error, err);
+                                } else {
+                                    self.set_notice(
+                                        NoticeKind::Success,
+                                        if target_parent.is_some() {
+                                            if is_zh {
+                                                "已移动到子合集。"
                                             } else {
-                                                "Delete tag"
-                                            })
-                                            .color(p.error),
-                                        )
-                                        .clicked()
-                                    {
-                                        if let Err(error) = self.delete_tag(tag.id) {
-                                            self.set_notice(NoticeKind::Error, error);
-                                        }
-                                        ui.close_menu();
-                                    }
-                                });
-                                if resp.clicked() {
-                                    self.tag_filter =
-                                        if active { None } else { Some(tag.name.clone()) };
-                                    self.lan.personal();
-                                    self.selected_collection = None;
-                                    self.status_filter = None;
-                                    self.show_trash = false;
-                                    self.show_recent = false;
-                                    self.show_duplicates = false;
+                                                "Moved into sub-collection."
+                                            }
+                                        } else if is_zh {
+                                            "已移回顶层合集。"
+                                        } else {
+                                            "Moved to top-level collection."
+                                        },
+                                    );
                                 }
-                                if self.rename_tag_id == Some(tag.id) {
-                                    ui.horizontal(|ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.rename_tag_name)
-                                                .desired_width((panel_w - 72.0).max(50.0)),
+                            }
+
+                            ui.add_space(10.0);
+                            collapsible_header(
+                                ui,
+                                if is_zh { "标签" } else { "TAGS" },
+                                &mut self.sidebar_tags_open,
+                            );
+                            if self.sidebar_tags_open {
+                                ui.add_space(4.0);
+                                for tag in self.tags.clone() {
+                                    let active = self.lan.active.is_none()
+                                        && self.tag_filter.as_deref() == Some(&tag.name);
+                                    let response = ui.horizontal(|ui| {
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(8.0, 8.0),
+                                            egui::Sense::hover(),
                                         );
-                                        if ui.small_button("OK").clicked() {
-                                            let name = self.rename_tag_name.clone();
-                                            if let Err(error) = self.rename_tag(tag.id, &name) {
+                                        ui.painter().circle_filled(
+                                            dot.center(),
+                                            3.5,
+                                            parse_hex_color(&tag.color),
+                                        );
+                                        ui.selectable_label(
+                                            active,
+                                            egui::RichText::new(&tag.name).color(p.body).size(13.0),
+                                        )
+                                    });
+                                    let resp = response.inner;
+                                    resp.context_menu(|ui| {
+                                        ui.set_min_width(154.0);
+                                        ui.label(
+                                            egui::RichText::new(if is_zh {
+                                                "标签颜色"
+                                            } else {
+                                                "Tag color"
+                                            })
+                                            .size(11.5)
+                                            .color(p.muted),
+                                        );
+                                        ui.add_space(4.0);
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            for (zh_name, en_name, hex) in [
+                                                ("陶土红", "Terracotta", "#CC785C"),
+                                                ("青碧", "Teal", "#3E8E7E"),
+                                                ("森绿", "Green", "#3C8C52"),
+                                                ("琥珀", "Amber", "#C88D28"),
+                                                ("石板蓝", "Slate", "#5A6B8C"),
+                                                ("梅紫", "Plum", "#8E5EA2"),
+                                            ] {
+                                                let swatch_col = parse_hex_color(hex);
+                                                let is_cur = tag.color.eq_ignore_ascii_case(hex);
+                                                let (rect, sw_resp) = ui.allocate_exact_size(
+                                                    egui::vec2(18.0, 18.0),
+                                                    egui::Sense::click(),
+                                                );
+                                                if ui.is_rect_visible(rect) {
+                                                    let r =
+                                                        if sw_resp.hovered() { 8.0 } else { 7.0 };
+                                                    ui.painter().circle_filled(
+                                                        rect.center(),
+                                                        r,
+                                                        swatch_col,
+                                                    );
+                                                    if is_cur {
+                                                        ui.painter().circle_stroke(
+                                                            rect.center(),
+                                                            8.5,
+                                                            egui::Stroke::new(1.5_f32, p.ink),
+                                                        );
+                                                    }
+                                                }
+                                                if sw_resp
+                                                    .on_hover_text(if is_zh {
+                                                        zh_name
+                                                    } else {
+                                                        en_name
+                                                    })
+                                                    .clicked()
+                                                {
+                                                    if let Err(error) =
+                                                        self.set_tag_color(tag.id, hex)
+                                                    {
+                                                        self.set_notice(NoticeKind::Error, error);
+                                                    }
+                                                    ui.close_menu();
+                                                }
+                                            }
+                                        });
+                                        ui.add_space(2.0);
+                                        ui.separator();
+                                        if ui
+                                            .button(if is_zh {
+                                                "重命名…"
+                                            } else {
+                                                "Rename…"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.rename_tag_id = Some(tag.id);
+                                            self.rename_tag_name = tag.name.clone();
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(
+                                                egui::RichText::new(if is_zh {
+                                                    "删除标签"
+                                                } else {
+                                                    "Delete tag"
+                                                })
+                                                .color(p.error),
+                                            )
+                                            .clicked()
+                                        {
+                                            if let Err(error) = self.delete_tag(tag.id) {
                                                 self.set_notice(NoticeKind::Error, error);
                                             }
-                                        }
-                                        if ui.small_button("×").clicked() {
-                                            self.rename_tag_id = None;
+                                            ui.close_menu();
                                         }
                                     });
+                                    if resp.clicked() {
+                                        self.tag_filter =
+                                            if active { None } else { Some(tag.name.clone()) };
+                                        self.lan.personal();
+                                        self.selected_collection = None;
+                                        self.status_filter = None;
+                                        self.show_trash = false;
+                                        self.show_recent = false;
+                                        self.show_duplicates = false;
+                                    }
+                                    if self.rename_tag_id == Some(tag.id) {
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut self.rename_tag_name,
+                                                )
+                                                .desired_width((panel_w - 72.0).max(50.0)),
+                                            );
+                                            if ui.small_button("OK").clicked() {
+                                                let name = self.rename_tag_name.clone();
+                                                if let Err(error) = self.rename_tag(tag.id, &name) {
+                                                    self.set_notice(NoticeKind::Error, error);
+                                                }
+                                            }
+                                            if ui.small_button("×").clicked() {
+                                                self.rename_tag_id = None;
+                                            }
+                                        });
+                                    }
                                 }
                             }
-                        }
-                    });
+                        });
                 });
             // Smooth zero-gap custom drag-resize handle along the right edge of the left sidebar
             if !self.show_settings_modal && !self.show_update_modal {

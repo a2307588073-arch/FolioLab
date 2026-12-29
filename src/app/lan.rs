@@ -1,4 +1,5 @@
 use super::*;
+use crate::collab::protocol::{Admins, Permissions};
 use crate::collab::{
     client::{self, CollabConnection, Incoming},
     protocol::{
@@ -13,6 +14,12 @@ use std::sync::{atomic::AtomicU64, Arc};
 use uuid::Uuid;
 
 pub(in crate::app) enum Dialog {
+    Admins {
+        group: String,
+        selected: Option<(String, Permissions)>,
+    },
+    DeleteFolder(GroupFolder),
+    RenamePaper(Box<GroupPaper>, String),
     GroupNickname {
         group_id: String,
         name: String,
@@ -37,7 +44,7 @@ pub(in crate::app) enum Dialog {
         name: String,
     },
     Share {
-        paper: Box<Paper>,
+        papers: Vec<Paper>,
         group: String,
         folder: Option<String>,
     },
@@ -51,6 +58,7 @@ pub(in crate::app) enum Download {
     External,
     Cache,
     Collect,
+    CollectInto(i64),
 }
 
 pub(super) enum Outcome {
@@ -75,11 +83,17 @@ pub(super) struct Job {
 
 #[derive(Default)]
 pub(super) struct Lan {
+    pub tree_collapsed:bool,
+    pub collapsed_roots: HashSet<String>,
+    pub collapsed_folders: HashSet<(String,String)>,
     wake: client::Wakeup,
     pub active: Option<String>,
     pub folder: Option<String>,
     pub trash: bool,
     pub search: String,
+    pub search_open: bool,
+    pub last_group: Option<String>,
+    pub admins: HashMap<String, Admins>,
     pub folders: Vec<GroupFolder>,
     pub papers: Vec<GroupPaper>,
     pub dialog: Option<Dialog>,
@@ -184,6 +198,21 @@ impl Lan {
 }
 
 impl PaperApp {
+    pub(super) fn group_rights(&self, group: &str) -> Permissions {
+        if self
+            .groups
+            .iter()
+            .any(|g| g.id == group && matches!(g.role.as_str(), "host" | "cloud_host"))
+        {
+            return Permissions::ALL;
+        }
+        self.lan
+            .admins
+            .get(group)
+            .and_then(|map| map.get(&self.identity.user_id))
+            .map(|a| a.rights)
+            .unwrap_or_default()
+    }
     pub(super) fn resume_groups(&mut self) {
         for g in self.groups.clone() {
             if g.role == "host" {
@@ -242,7 +271,10 @@ impl PaperApp {
                 format!("正在解散群组「{}」…", g.name),
                 move |_| {
                     if let Err(err) = client::dissolve_cloud_group(&addr, &token) {
-                        if !err.contains("不存在") && !err.contains("已解散") && !err.contains("已被解散") {
+                        if !err.contains("不存在")
+                            && !err.contains("已解散")
+                            && !err.contains("已被解散")
+                        {
                             return Err(err);
                         }
                     }
@@ -256,7 +288,10 @@ impl PaperApp {
             if let Err(e) = self.remove_local_group(group_id) {
                 self.set_notice(NoticeKind::Error, e);
             } else {
-                self.set_notice(NoticeKind::Success, format!("已解散本机群组「{}」。", g.name));
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已解散本机群组「{}」。", g.name),
+                );
             }
         } else {
             if let Err(e) = self.remove_local_group(group_id) {
@@ -379,7 +414,8 @@ impl PaperApp {
         self.cloud_auth_token.clear();
         self.cloud_username.clear();
         self.save_prefs();
-        self.lan.auth_feedback = Some(Ok("已退出云端账号（本地已保存的群组数据不受影响）。".into()));
+        self.lan.auth_feedback =
+            Some(Ok("已退出云端账号（本地已保存的群组数据不受影响）。".into()));
         if !server_addr.is_empty() && !token.is_empty() {
             self.lan.spawn(
                 "auth_logout".into(),
@@ -448,7 +484,10 @@ impl PaperApp {
                 created_at: if !rec.created_at.is_empty() {
                     rec.created_at.clone()
                 } else {
-                    existing.as_ref().map(|g| g.created_at.clone()).unwrap_or_else(now)
+                    existing
+                        .as_ref()
+                        .map(|g| g.created_at.clone())
+                        .unwrap_or_else(now)
                 },
             };
             shared::save_group(&self.db, &group)?;
@@ -663,7 +702,10 @@ impl PaperApp {
             .find(|g| {
                 matches!(g.role.as_str(), "member" | "cloud_host")
                     && previous.map_or_else(
-                        || g.host_addr == canonical || client::display_server_addr(&g.host_addr) == saved_server,
+                        || {
+                            g.host_addr == canonical
+                                || client::display_server_addr(&g.host_addr) == saved_server
+                        },
                         |id| id == g.id,
                     )
             })
@@ -720,10 +762,28 @@ impl PaperApp {
         Ok(())
     }
 
+    pub(super) fn go_to_group(&mut self) {
+        if self.lan.active.is_some() {
+            return;
+        }
+        if let Some(id) = self
+            .groups
+            .iter()
+            .find(|g| Some(&g.id) == self.lan.last_group.as_ref())
+            .or_else(|| self.groups.first())
+            .map(|g| g.id.clone())
+        {
+            self.select_group(&id, None, false);
+        } else {
+            self.lan.join_dialog(None, &self.cloud_server_addr);
+        }
+    }
     pub(super) fn select_group(&mut self, group: &str, folder: Option<String>, trash: bool) {
         if self.lan.active.as_deref() != Some(group) {
             self.lan.search.clear();
         }
+        self.lan.tree_collapsed=false;
+        self.lan.last_group = Some(group.into());
         self.lan.active = Some(group.into());
         self.lan.folder = folder;
         self.lan.trash = trash;
@@ -735,6 +795,14 @@ impl PaperApp {
     pub(super) fn refresh_group(&mut self) -> Result<(), String> {
         if let Some(g) = &self.lan.active {
             self.lan.folders = shared::folders(&self.db, g)?;
+            if self
+                .lan
+                .folder
+                .as_ref()
+                .is_some_and(|id| !self.lan.folders.iter().any(|f| &f.id == id))
+            {
+                self.lan.folder = None;
+            }
             self.lan.papers = shared::papers(&self.db, g)?;
         }
         Ok(())
@@ -801,6 +869,7 @@ impl PaperApp {
             }
             Incoming::Offline(reason) => {
                 self.lan.online.remove(group);
+                self.lan.admins.remove(group);
                 self.lan.members.remove(group);
                 self.lan
                     .status
@@ -815,7 +884,12 @@ impl PaperApp {
                     shared::acknowledge(&self.db, group, &request_id)?;
                     self.set_notice(NoticeKind::Error, reason);
                 }
-                WsMessage::Presence { members } => {
+                WsMessage::Presence { members, admins } => {
+                    if let Some(grants) = admins {
+                        self.lan.admins.insert(group.to_owned(), grants);
+                    } else {
+                        self.lan.admins.remove(group);
+                    }
                     self.lan.members.insert(group.into(), members);
                 }
                 live => self.receive_live(group, live)?,

@@ -204,88 +204,83 @@ pub(crate) fn reject_link(
 }
 
 /// Ensure a single-segment or hierarchical `"大合集 / 小合集"` path exists in `collections`.
+pub(crate) fn collection_name(
+    tx: &Connection,
+    parent: Option<i64>,
+    leaf: &str,
+) -> Result<String, String> {
+    if let Some(pid) = parent {
+        let name: String = tx
+            .query_row("SELECT name FROM collections WHERE id=?1", [pid], |r| {
+                r.get(0)
+            })
+            .map_err(sql)?;
+        return Ok(format!("{name} / {leaf}"));
+    }
+    // Free a legacy bare child name before inserting a root with the same leaf.
+    let legacy: Option<(i64,String)> = tx.query_row(
+        "SELECT c.id,p.name FROM collections c JOIN collections p ON c.parent_id=p.id WHERE c.name=?1",
+        [leaf], |r| Ok((r.get(0)?,r.get(1)?))).optional().map_err(sql)?;
+    if let Some((id, parent)) = legacy {
+        let qualified = format!("{parent} / {leaf}");
+        tx.execute(
+            "UPDATE collections SET name=?1 WHERE id=?2",
+            params![qualified, id],
+        )
+        .map_err(sql)?;
+        tx.execute(
+            "UPDATE ai_created_collections SET name=?1 WHERE collection_id=?2",
+            params![qualified, id],
+        )
+        .map_err(sql)?;
+    }
+    Ok(leaf.to_owned())
+}
+
+pub(crate) fn ensure_segment(
+    tx: &rusqlite::Transaction<'_>,
+    parent: Option<i64>,
+    leaf: &str,
+    ai_count: Option<&mut usize>,
+) -> Result<i64, String> {
+    let name = collection_name(tx, parent, leaf)?;
+    if let Some(id) = tx.query_row(
+        "SELECT id FROM collections WHERE parent_id IS ?1 AND (name=?2 OR name=?3) ORDER BY name=?2 DESC LIMIT 1",
+        params![parent,name,leaf],|r| r.get(0)).optional().map_err(sql)? {
+        return Ok(id);
+    }
+    tx.execute(
+        "INSERT INTO collections(name,parent_id) VALUES(?1,?2)",
+        params![name, parent],
+    )
+    .map_err(sql)?;
+    let id = tx.last_insert_rowid();
+    if let Some(count) = ai_count {
+        tx.execute(
+            "INSERT INTO ai_created_collections(collection_id,name) VALUES(?1,?2)",
+            params![id, name],
+        )
+        .map_err(sql)?;
+        *count += 1;
+    }
+    Ok(id)
+}
+
 fn ensure_collection_path(
     tx: &rusqlite::Transaction<'_>,
     raw_path: &str,
     folders_created: &mut usize,
 ) -> Result<i64, String> {
-    let parts: Vec<&str> = raw_path
+    let mut parent = None;
+    for seg in raw_path
         .split('/')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .take(3)
-        .collect();
-    if parts.is_empty() {
-        return Err("合集名不能为空。".into());
+    {
+        parent = Some(ensure_segment(tx, parent, seg, Some(folders_created))?);
     }
-    let mut parent_id: Option<i64> = None;
-    let mut parent_name = String::new();
-    let mut leaf_id = 0i64;
-    for seg in parts {
-        // 1. Check if a collection with this segment already exists under `parent_id`
-        let existing: Option<i64> = if let Some(pid) = parent_id {
-            let qualified = format!("{parent_name} / {seg}");
-            tx.query_row(
-                "SELECT id FROM collections WHERE parent_id=?1 AND (name=?2 OR name=?3) LIMIT 1",
-                params![pid, seg, qualified],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql)?
-        } else {
-            tx.query_row(
-                "SELECT id FROM collections WHERE parent_id IS NULL AND name=?1 LIMIT 1",
-                [seg],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(sql)?
-        };
-        let cid = if let Some(id) = existing {
-            id
-        } else {
-            // Avoid UNIQUE(name) conflict with another parent by qualifying if needed
-            let conflict: bool = tx
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM collections WHERE name=?1)",
-                    [seg],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            let stored_name = if conflict && !parent_name.is_empty() {
-                format!("{parent_name} / {seg}")
-            } else {
-                seg.to_owned()
-            };
-            let created = tx
-                .execute(
-                    "INSERT OR IGNORE INTO collections(name, parent_id) VALUES(?1, ?2)",
-                    params![stored_name, parent_id],
-                )
-                .map_err(sql)?
-                == 1;
-            let id: i64 = tx
-                .query_row(
-                    "SELECT id FROM collections WHERE name=?1",
-                    [&stored_name],
-                    |r| r.get(0),
-                )
-                .map_err(sql)?;
-            if created {
-                tx.execute(
-                    "INSERT OR IGNORE INTO ai_created_collections(collection_id,name) VALUES(?1,?2)",
-                    params![id, stored_name],
-                )
-                .map_err(sql)?;
-                *folders_created += 1;
-            }
-            id
-        };
-        parent_id = Some(cid);
-        parent_name = seg.to_owned();
-        leaf_id = cid;
-    }
-    Ok(leaf_id)
+    parent.ok_or_else(|| "合集名不能为空。".into())
 }
 
 pub(crate) fn apply(db: &mut Connection, preview: &Preview) -> Result<Change, String> {
@@ -435,4 +430,71 @@ pub(crate) fn save_summary(
     .map_err(sql)?;
     tx.commit().map_err(sql)?;
     Ok(updated)
+}
+
+#[test]
+fn root_and_child_paths_are_distinct_in_both_orders() {
+    for root_first in [false, true] {
+        let mut db = Connection::open_in_memory().unwrap();
+        crate::database::initialize(&db).unwrap();
+        let tx = db.transaction().unwrap();
+        let mut n = 0;
+        if root_first {
+            ensure_collection_path(&tx, "神经网络", &mut n).unwrap();
+        }
+        let child = ensure_collection_path(&tx, "SPAD/神经网络", &mut n).unwrap();
+        let root = ensure_collection_path(&tx, "神经网络", &mut n).unwrap();
+        assert_ne!(root, child);
+        assert_eq!(n, 3);
+        assert_eq!(
+            tx.query_row(
+                "SELECT name FROM collections WHERE id=?1 AND parent_id IS NULL",
+                [root],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "神经网络"
+        );
+        assert_eq!(
+            tx.query_row(
+                "SELECT name FROM collections WHERE id=?1 AND parent_id IS NOT NULL",
+                [child],
+                |r| r.get::<_, String>(0)
+            )
+            .unwrap(),
+            "SPAD / 神经网络"
+        );
+        assert_eq!(
+            ensure_collection_path(&tx, "神经网络", &mut n).unwrap(),
+            root
+        );
+    }
+}
+
+#[test]
+fn legacy_child_and_undo_record_are_requalified() {
+    let mut db = Connection::open_in_memory().unwrap();
+    crate::database::initialize(&db).unwrap();
+    let tx = db.transaction().unwrap();
+    tx.execute_batch(
+        "INSERT INTO collections(id,name,parent_id) VALUES(1,'SPAD',NULL),(2,'神经网络',1);
+        INSERT INTO ai_created_collections(collection_id,name) VALUES(2,'神经网络');",
+    )
+    .unwrap();
+    let mut n = 0;
+    let root = ensure_collection_path(&tx, "神经网络", &mut n).unwrap();
+    assert_ne!(root, 2);
+    assert_eq!(
+        ensure_collection_path(&tx, "SPAD/神经网络", &mut n).unwrap(),
+        2
+    );
+    assert_eq!(
+        tx.query_row(
+            "SELECT name FROM ai_created_collections WHERE collection_id=2",
+            [],
+            |r| r.get::<_, String>(0)
+        )
+        .unwrap(),
+        "SPAD / 神经网络"
+    );
 }

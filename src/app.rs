@@ -187,15 +187,41 @@ impl Drop for BatchEnrichState {
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct DragPapers {
+    pub paper_ids: Vec<i64>,
+    pub source_collection: Option<i64>,
+}
+
+struct DedupPlan {
+    scope: String,
+    groups: Vec<Vec<i64>>,
+}
+
+enum PendingMove {
+    Local {
+        target: Option<i64>,
+        removed: HashMap<i64, i64>,
+        added: Vec<i64>,
+    },
+    Group(Box<crate::models::GroupPaper>, Option<String>),
+}
 pub(crate) struct PaperApp {
     db: Connection,
     data_dir: PathBuf,
     maintenance: Option<maintenance::Task>,
     identity: crate::models::UserIdentity,
+    selection_anchor: Option<i64>,
+    selection_group: Option<i64>,
     identity_draft: Option<crate::models::UserIdentity>,
     reader: Option<reading::Reading>,
     reader_tabs_left: Vec<reading::Reading>,
     reader_tabs_right: Vec<reading::Reading>,
+    detached: Vec<(egui::ViewportId, reading::Reading, reading::WindowTabs)>,
+    reader_catalog_dirty: bool,
+    reader_catalog: Vec<crate::reader::ReaderLibraryEntry>,
+    pending_moves: Vec<PendingMove>,
+    search_open: bool,
     reader_hidden: bool,
     open_rx: Option<Receiver<Result<Paper, String>>>,
     ai: intelligence::Intelligence,
@@ -205,6 +231,8 @@ pub(crate) struct PaperApp {
     collections: Vec<Collection>,
     selected_collection: Option<i64>,
     selected: Option<Paper>,
+    hidden_original: Option<Paper>,
+    split_reader: Option<egui::Id>,
     search: String,
     loaded_search: String,
     loaded_collection: Option<i64>,
@@ -219,12 +247,16 @@ pub(crate) struct PaperApp {
     sort_order: SortOrder,
     language: Language,
     selected_ids: HashSet<i64>,
+    dedup_plan: Option<DedupPlan>,
+    scroll_to_paper_id: Option<i64>,
+    clipboard_paper_ids: Vec<i64>,
     show_trash: bool,
     show_recent: bool,
     show_duplicates: bool,
     new_collection_name: String,
     rename_collection_id: Option<i64>,
     expanded_collections: HashSet<i64>,
+    collapsed_paper_groups: HashSet<(i64, i64)>,
     new_subcollection_parent: Option<i64>,
     new_subcollection_name: String,
     wallpaper: crate::wallpaper::WallpaperEngine,
@@ -329,10 +361,17 @@ impl PaperApp {
 
         let mut app = Self {
             identity: database::identity(&db)?,
+            selection_anchor: None,
+            selection_group: None,
             identity_draft: None,
             reader: None,
             reader_tabs_left: Vec::new(),
             reader_tabs_right: Vec::new(),
+            reader_catalog_dirty: true,
+            reader_catalog: Vec::new(),
+            detached: Vec::new(),
+            pending_moves: Vec::new(),
+            search_open: false,
             reader_hidden: false,
             open_rx: None,
             ai: intelligence::Intelligence::load(&db),
@@ -345,6 +384,8 @@ impl PaperApp {
             collections: Vec::new(),
             selected_collection: None,
             selected: None,
+            hidden_original: None,
+            split_reader: None,
             search: String::new(),
             loaded_search: String::new(),
             loaded_collection: None,
@@ -359,12 +400,16 @@ impl PaperApp {
             sort_order: SortOrder::RecentlyAdded,
             language: Language::Chinese,
             selected_ids: HashSet::new(),
+            dedup_plan: None,
+            scroll_to_paper_id: None,
+            clipboard_paper_ids: Vec::new(),
             show_trash: false,
             show_recent: false,
             show_duplicates: false,
             new_collection_name: String::new(),
             rename_collection_id: None,
             expanded_collections: HashSet::new(),
+            collapsed_paper_groups: HashSet::new(),
             new_subcollection_parent: None,
             new_subcollection_name: String::new(),
             wallpaper: crate::wallpaper::WallpaperEngine::default(),
@@ -528,8 +573,11 @@ impl PaperApp {
         if let Some(path) = self.get_pref("wallpaper_path") {
             self.wallpaper.image_path = path;
         }
-        if let Some(op) = self.get_pref("wallpaper_opacity").and_then(|s| s.parse::<f32>().ok()) {
-            self.wallpaper.opacity = op.clamp(0.05, 0.55);
+        if let Some(op) = self
+            .get_pref("wallpaper_opacity")
+            .and_then(|s| s.parse::<f32>().ok()).filter(|o|o.is_finite())
+        {
+            self.wallpaper.opacity = op.clamp(0., 1.);
         }
         if let Some(v) = self.get_pref("wallpaper_left") {
             self.wallpaper.apply_left = v == "1";
@@ -594,10 +642,26 @@ impl PaperApp {
         }
         self.set_pref("wallpaper_mode", self.wallpaper.mode.as_str());
         self.set_pref("wallpaper_path", &self.wallpaper.image_path);
-        self.set_pref("wallpaper_opacity", &format!("{:.3}", self.wallpaper.opacity));
-        self.set_pref("wallpaper_left", if self.wallpaper.apply_left { "1" } else { "0" });
-        self.set_pref("wallpaper_center", if self.wallpaper.apply_center { "1" } else { "0" });
-        self.set_pref("wallpaper_right", if self.wallpaper.apply_right { "1" } else { "0" });
+        self.set_pref(
+            "wallpaper_opacity",
+            &format!("{:.3}", self.wallpaper.opacity),
+        );
+        self.set_pref(
+            "wallpaper_left",
+            if self.wallpaper.apply_left { "1" } else { "0" },
+        );
+        self.set_pref(
+            "wallpaper_center",
+            if self.wallpaper.apply_center {
+                "1"
+            } else {
+                "0"
+            },
+        );
+        self.set_pref(
+            "wallpaper_right",
+            if self.wallpaper.apply_right { "1" } else { "0" },
+        );
         self.set_pref("dismissed_update_tag", &self.dismissed_update_tag);
         if let Ok(json) = serde_json::to_string(&self.table_columns) {
             self.set_pref("table_columns", &json);
@@ -740,7 +804,7 @@ impl PaperApp {
         if self.update_downloading {
             return;
         }
-        let Some(url) = info.asset_url.clone().filter(|u| !u.trim().is_empty()) else {
+        let Some(asset) = info.asset.clone() else {
             let _ = open::that(&info.html_url);
             return;
         };
@@ -750,7 +814,7 @@ impl PaperApp {
         self.update_dl_error = None;
         self.update_dl_rx = Some(rx);
         std::thread::spawn(move || {
-            crate::updater::download_update_exe(&url, tx);
+            crate::updater::download_update_exe(asset, tx);
         });
     }
 
@@ -762,10 +826,10 @@ impl PaperApp {
                     Ok(crate::updater::UpdateDownloadEvent::Progress { downloaded, total }) => {
                         self.update_dl_progress = (downloaded, total);
                     }
-                    Ok(crate::updater::UpdateDownloadEvent::ReadyToRestart(tmp_exe)) => {
+                    Ok(crate::updater::UpdateDownloadEvent::ReadyToRestart(tmp_exe, expected)) => {
                         finished = true;
                         self.update_downloading = false;
-                        match crate::updater::apply_update_and_relaunch(&tmp_exe) {
+                        match crate::updater::apply_update_and_relaunch(&tmp_exe, &expected) {
                             Ok(()) => {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                                 std::process::exit(0);
@@ -1080,8 +1144,8 @@ impl PaperApp {
                     index: idx,
                     title: paper.title.clone(),
                 });
-                let pdf_path = (!paper.pdf_path.trim().is_empty())
-                    .then(|| PathBuf::from(&paper.pdf_path));
+                let pdf_path =
+                    (!paper.pdf_path.trim().is_empty()).then(|| PathBuf::from(&paper.pdf_path));
                 match pdf_tools::fetch_online_metadata(
                     &paper.title,
                     &paper.doi,
@@ -1112,30 +1176,44 @@ impl PaperApp {
         });
     }
 
-    fn apply_batch_paper_metadata(&mut self, paper_id: i64, meta: pdf_tools::ScannedMetadata) -> bool {
-        let current: Option<(String, String, String, String, String, String, String, String, String)> =
-            self.db
-                .query_row(
-                    "SELECT title, authors, year, journal, volume, issue, pages, doi, abstract_text
+    fn apply_batch_paper_metadata(
+        &mut self,
+        paper_id: i64,
+        meta: pdf_tools::ScannedMetadata,
+    ) -> bool {
+        let current: Option<(
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+            String,
+        )> = self
+            .db
+            .query_row(
+                "SELECT title, authors, year, journal, volume, issue, pages, doi, abstract_text
                      FROM papers WHERE id=?1",
-                    [paper_id],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                            r.get(6)?,
-                            r.get(7)?,
-                            r.get(8)?,
-                        ))
-                    },
-                )
-                .optional()
-                .ok()
-                .flatten();
+                [paper_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
         let Some((
             mut title,
             mut authors,

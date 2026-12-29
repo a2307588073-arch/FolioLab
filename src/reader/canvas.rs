@@ -4,11 +4,7 @@ use std::time::Duration;
 const PAGE_GAP: f32 = 14.0;
 const TOP_PAD: f32 = 12.0;
 
-fn paint_translated_block(
-    painter: &egui::Painter,
-    block: &TranslatedBlock,
-    page_rect: egui::Rect,
-) {
+fn paint_translated_block(painter: &egui::Painter, block: &TranslatedBlock, page_rect: egui::Rect) {
     let text = block.translated.trim();
     if text.is_empty() {
         return;
@@ -170,21 +166,16 @@ impl ReaderState {
                 if selected && now < self.flash_until {
                     ctx.request_repaint_after(Duration::from_millis(35));
                     let alpha = (55. + 45. * (now * 13.).sin()) as u8;
-                    ui.painter().rect_filled(
-                        r.expand(3.),
-                        4,
-                        hex_to_color32(&ann.color, alpha),
-                    );
+                    ui.painter()
+                        .rect_filled(r.expand(3.), 4, hex_to_color32(&ann.color, alpha));
                 }
                 super::paint::mark(ui, ann, r, p, selected);
                 if self.group_id.is_some() && index == 0 && ui.is_rect_visible(r) {
                     let color = hex_to_color32(&ann.author_color, 255);
                     let name: String = ann.author_name.chars().take(10).collect();
-                    let label = ui.painter().layout_no_wrap(
-                        name,
-                        egui::FontId::proportional(10.5),
-                        p.ink,
-                    );
+                    let label =
+                        ui.painter()
+                            .layout_no_wrap(name, egui::FontId::proportional(10.5), p.ink);
                     let padding = egui::vec2(4., 2.);
                     if let Some(tag) = super::paint::author_slot(
                         page_rect,
@@ -240,13 +231,8 @@ impl ReaderState {
                 );
                 for nr in &sel.rects {
                     let r = nr.screen(page_rect);
-                    ui.painter().rect(
-                        r,
-                        2.0,
-                        sel_fill,
-                        sel_stroke,
-                        egui::StrokeKind::Inside,
-                    );
+                    ui.painter()
+                        .rect(r, 2.0, sel_fill, sel_stroke, egui::StrokeKind::Inside);
                     selection_anchor = Some(egui::pos2(r.left(), r.bottom() + 6.0));
                 }
             }
@@ -331,7 +317,11 @@ impl ReaderState {
                 if (own || data.can_moderate)
                     && menu_row(
                         ui,
-                        if is_zh { "删除批注" } else { "Delete annotation" },
+                        if is_zh {
+                            "删除批注"
+                        } else {
+                            "Delete annotation"
+                        },
                         "Delete",
                     )
                 {
@@ -412,7 +402,11 @@ impl ReaderState {
                 if prefs.menu_note
                     && menu_row(
                         ui,
-                        if is_zh { "便利贴批注" } else { "Sticky Note" },
+                        if is_zh {
+                            "便利贴批注"
+                        } else {
+                            "Sticky Note"
+                        },
                         &prefs.key_note,
                     )
                 {
@@ -422,7 +416,12 @@ impl ReaderState {
                 ui.separator();
             }
             for (tool, zh, en, key) in [
-                (ReaderTool::Pan, "浏览（划词）", "Browse", prefs.key_pan.as_str()),
+                (
+                    ReaderTool::Pan,
+                    "浏览（划词）",
+                    "Browse",
+                    prefs.key_pan.as_str(),
+                ),
                 (
                     ReaderTool::Highlight,
                     "高亮工具",
@@ -441,8 +440,18 @@ impl ReaderState {
                     "Strikeout",
                     prefs.key_strikeout.as_str(),
                 ),
-                (ReaderTool::Area, "框选工具", "Area", prefs.key_area.as_str()),
-                (ReaderTool::Note, "便利贴工具", "Note", prefs.key_note.as_str()),
+                (
+                    ReaderTool::Area,
+                    "框选工具",
+                    "Area",
+                    prefs.key_area.as_str(),
+                ),
+                (
+                    ReaderTool::Note,
+                    "便利贴工具",
+                    "Note",
+                    prefs.key_note.as_str(),
+                ),
             ] {
                 if menu_row(ui, if is_zh { zh } else { en }, key) {
                     ctx_switch_tool = Some(tool);
@@ -523,13 +532,7 @@ impl ReaderState {
                                     {
                                         ctx_translate = true;
                                     }
-                                    if prefs.menu_ask_ai
-                                        && pill_btn(
-                                            ui,
-                                            "AI",
-                                            &prefs.key_ask_ai,
-                                        )
-                                    {
+                                    if prefs.menu_ask_ai && pill_btn(ui, "AI", &prefs.key_ask_ai) {
                                         ctx_ask_ai = true;
                                     }
                                     if prefs.menu_explain
@@ -774,12 +777,12 @@ impl ReaderState {
                                 ui.allocate_exact_size(page_size, egui::Sense::click_and_drag());
 
                             // Determine active page as user scrolls continuously
-                            let dist = if focus_y >= page_rect.top() && focus_y <= page_rect.bottom()
-                            {
-                                0.0
-                            } else {
-                                (page_rect.center().y - focus_y).abs()
-                            };
+                            let dist =
+                                if focus_y >= page_rect.top() && focus_y <= page_rect.bottom() {
+                                    0.0
+                                } else {
+                                    (page_rect.center().y - focus_y).abs()
+                                };
                             if dist < best_dist {
                                 best_dist = dist;
                                 visible_anchor_page = Some(page_idx);
@@ -851,7 +854,8 @@ impl ReaderState {
                                         if let Some(ann) = hit {
                                             self.selected_annotation_id = Some(ann.id.clone());
                                             self.edit = Some(ann.clone());
-                                        } else if self.tool == ReaderTool::Note && response.clicked()
+                                        } else if self.tool == ReaderTool::Note
+                                            && response.clicked()
                                         {
                                             if let Some(pos) = pointer {
                                                 self.pending_note_pos = Some((
@@ -875,7 +879,8 @@ impl ReaderState {
                                                 self.selection = None;
                                                 self.selected_annotation_id = None;
                                             }
-                                            if response.drag_started_by(egui::PointerButton::Primary)
+                                            if response
+                                                .drag_started_by(egui::PointerButton::Primary)
                                             {
                                                 self.drag_start = ui
                                                     .input(|i| i.pointer.press_origin())
@@ -953,13 +958,12 @@ impl ReaderState {
                                                                 self.tool == ReaderTool::Area,
                                                             )
                                                         {
-                                                            let kind = if self.tool
-                                                                == ReaderTool::Pan
-                                                            {
-                                                                "select"
-                                                            } else {
-                                                                self.tool.kind_str()
-                                                            };
+                                                            let kind =
+                                                                if self.tool == ReaderTool::Pan {
+                                                                    "select"
+                                                                } else {
+                                                                    self.tool.kind_str()
+                                                                };
                                                             let ann = self.annotation_on_page(
                                                                 data.identity,
                                                                 page_idx,
@@ -1107,14 +1111,19 @@ impl ReaderState {
                 if ui.small_button("×").on_hover_text("收起双语对照").clicked() {
                     self.show_bilingual_split = false;
                 }
-                let next_layout = if data.prefs.translate_split == TranslateSplitLayout::SideBySide {
+                let next_layout = if data.prefs.translate_split == TranslateSplitLayout::SideBySide
+                {
                     TranslateSplitLayout::TopBottom
                 } else {
                     TranslateSplitLayout::SideBySide
                 };
                 if ui
                     .small_button(if next_layout == TranslateSplitLayout::TopBottom {
-                        if is_zh { "切换上下" } else { "T/B" }
+                        if is_zh {
+                            "切换上下"
+                        } else {
+                            "T/B"
+                        }
                     } else if is_zh {
                         "切换左右"
                     } else {
@@ -1154,7 +1163,11 @@ impl ReaderState {
         if self.bilingual_plain_mode {
             if let Some(tp) = current_translated {
                 egui::ScrollArea::vertical()
-                    .id_salt(("bilingual_plain_scroll", &self.paper_sha256, self.current_page))
+                    .id_salt((
+                        "bilingual_plain_scroll",
+                        &self.paper_sha256,
+                        self.current_page,
+                    ))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.add_space(6.0);
@@ -1182,7 +1195,11 @@ impl ReaderState {
                     if primary_button_state(
                         ui,
                         p,
-                        if is_zh { "翻译当前页" } else { "Translate page" },
+                        if is_zh {
+                            "翻译当前页"
+                        } else {
+                            "Translate page"
+                        },
                         !data.translate_busy,
                         None,
                         None,
@@ -1243,7 +1260,10 @@ impl ReaderState {
                                 );
                                 let banner_rect = egui::Rect::from_center_size(
                                     egui::pos2(page_rect.center().x, page_rect.top() + 54.0),
-                                    egui::vec2((page_rect.width() - 36.0).clamp(200.0, 320.0), 44.0),
+                                    egui::vec2(
+                                        (page_rect.width() - 36.0).clamp(200.0, 320.0),
+                                        44.0,
+                                    ),
                                 );
                                 ui.painter().rect(
                                     banner_rect,
@@ -1311,10 +1331,7 @@ impl ReaderState {
                                 .is_some()
                                 {
                                     ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
-                                } else if matches!(
-                                    self.tool,
-                                    ReaderTool::Area | ReaderTool::Note
-                                ) {
+                                } else if matches!(self.tool, ReaderTool::Area | ReaderTool::Note) {
                                     ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
                                 } else if let Some(tp_ref) = tp {
                                     let over_block = tp_ref.blocks.iter().any(|b| {
@@ -1414,9 +1431,8 @@ impl ReaderState {
                                         self.trans_drag_page = None;
                                         if let (Some(start), Some(end)) = (
                                             self.trans_drag_start.take(),
-                                            pointer.or_else(|| {
-                                                ui.input(|i| i.pointer.latest_pos())
-                                            }),
+                                            pointer
+                                                .or_else(|| ui.input(|i| i.pointer.latest_pos())),
                                         ) {
                                             let bounds = egui::Rect::from_two_pos(start, end);
                                             let empty_blocks: &[TranslatedBlock] = &[];
@@ -1508,6 +1524,175 @@ impl ReaderState {
             if (zoom - 1.).abs() > 0.001 {
                 self.adjust_zoom((zoom - 1.) * self.zoom);
             }
+        }
+    }
+}
+
+impl ReaderState {
+    pub(crate) fn reanchor_page(&mut self) {
+        self.scroll_to_page = Some(self.current_page);
+    }
+    pub(crate) fn prepare_comparison(&mut self) {
+        self.show_outline = false;
+        self.show_bilingual_split = false;
+        self.fit_width = true;
+        self.scroll_to_page = Some(self.current_page);
+    }
+}
+
+impl Reference<'_> {
+    pub(super) fn show(
+        self,
+        ctx: &egui::Context,
+        p: &ThemePalette,
+        zh: bool,
+        action: &mut ReaderAction,
+    ) {
+        let width = ctx.available_rect().width();
+        let doc = self.view;
+        doc.engine.poll(ctx);
+        if doc.page_count == 0 && doc.engine.count > 0 {
+            doc.page_count = doc.engine.count;
+            doc.go_to(doc.current_page, None);
+        }
+        let original = doc.current_page;
+        egui::SidePanel::right("comparison_pane")
+            .resizable(true)
+            .default_width(width * 0.5)
+            .width_range(width * 0.28..=width * 0.72)
+            .frame(egui::Frame::NONE.fill(p.canvas).inner_margin(6))
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(egui::RichText::new(&doc.paper_title).strong()).truncate())
+                    .on_hover_text(&doc.paper_title);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.;
+                    ui.spacing_mut().button_padding.x = 6.;
+                    if ui.button(if zh { "交换" } else { "Swap" }).clicked() {
+                        action.switch_tab = Some(self.tab);
+                    }
+                    if ui
+                        .button(if zh { "退出分屏" } else { "End split" })
+                        .clicked()
+                    {
+                        action.end_split = true;
+                    }
+                    if doc.page_count > 0 {
+                        let mut page = doc.current_page + 1;
+                        if ui
+                            .add(egui::DragValue::new(&mut page).range(1..=doc.page_count))
+                            .changed()
+                        {
+                            doc.go_to(page - 1, None);
+                        }
+                        ui.label(format!("/ {}", doc.page_count));
+                    }
+                    if ui.button("−").clicked() {
+                        doc.adjust_zoom(-0.1);
+                    }
+                    if ui.button("+").clicked() {
+                        doc.adjust_zoom(0.1);
+                    }
+                    if ui.button(if zh { "适宽" } else { "Fit" }).clicked() {
+                        doc.fit_width = true;
+                    }
+                });
+                ui.separator();
+                if let Some(e) = &doc.engine.error {
+                    ui.colored_label(p.error, e);
+                    return;
+                }
+                if doc.page_count == 0 {
+                    ui.spinner();
+                    return;
+                }
+                if doc.fit_width {
+                    let zoom = ((ui.available_width() - 24.) / 720.).clamp(0.3, 2.5);
+                    if (doc.zoom - zoom).abs() > 0.001 {
+                        doc.scroll_to_page = Some(doc.current_page);
+                    }
+                    doc.zoom = zoom;
+                }
+                let w = 720. * doc.zoom;
+                let target = (w * ctx.pixels_per_point()).round().clamp(360., 3200.) as u32;
+                if let Err(e) = doc.engine.ensure_window(ctx, doc.current_page, target) {
+                    ui.colored_label(p.error, e);
+                    return;
+                }
+                let mut area = egui::ScrollArea::both()
+                    .id_salt(("reference_pdf", &doc.paper_sha256))
+                    .auto_shrink([false, false]);
+                if let Some(page) = doc.scroll_to_page.take() {
+                    doc.sync_orig_scroll_y = Some((doc.page_top_y(page, w) - 6.).max(0.));
+                }
+                if let Some(y) = doc.sync_orig_scroll_y.take() {
+                    area = area.vertical_scroll_offset(y);
+                }
+                let now = ctx.input(|i| i.time);
+                let shown = area.show(ui, |ui| {
+                    let clip = ui.clip_rect();
+                    let focus = clip.top() + (clip.height() * 0.35).min(240.);
+                    ui.vertical_centered(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.add_space(TOP_PAD);
+                        for page in 0..doc.page_count {
+                            let (rect, resp) = ui.allocate_exact_size(
+                                egui::vec2(w, w * doc.engine.page_aspect(page)),
+                                egui::Sense::hover(),
+                            );
+                            if rect.top() <= focus {
+                                doc.current_page = page;
+                            }
+                            if ui.is_rect_visible(rect) {
+                                ui.painter().rect_filled(rect, 0., egui::Color32::WHITE);
+                                match doc.engine.page_view(page) {
+                                    Ok(Some(image)) => {
+                                        ui.painter().image(
+                                            image.texture,
+                                            rect,
+                                            egui::Rect::from_min_max(
+                                                egui::Pos2::ZERO,
+                                                egui::pos2(1., 1.),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                        doc.paint_annotations_on_page(
+                                            ui,
+                                            ctx,
+                                            p,
+                                            page,
+                                            rect,
+                                            &resp,
+                                            &image.glyphs,
+                                            self.annotations,
+                                            now,
+                                            false,
+                                        );
+                                    }
+                                    Ok(None) => {
+                                        ctx.request_repaint_after(Duration::from_millis(30))
+                                    }
+                                    Err(e) => {
+                                        doc.engine.error = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            ui.add_space(PAGE_GAP);
+                        }
+                    });
+                });
+                doc.last_orig_scroll_y = shown.state.offset.y;
+                if ui.rect_contains_pointer(shown.inner_rect) {
+                    let delta = ctx.input(|i| i.zoom_delta());
+                    if (delta - 1.).abs() > 0.001 {
+                        doc.adjust_zoom((delta - 1.) * doc.zoom);
+                    }
+                }
+            });
+        if doc.current_page != original {
+            doc.page_jump_input = (doc.current_page + 1).to_string();
+            action.reference_page = self.personal_id.map(|id| (id, doc.current_page));
+            ctx.request_repaint();
         }
     }
 }

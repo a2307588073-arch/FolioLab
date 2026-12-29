@@ -3,6 +3,8 @@ use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Stroke, Vec2};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Icon {
     Logo,
+    Locate,
+    Disclosure { open: bool },
     Group,
     Sparkles,
     Download,
@@ -34,6 +36,22 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
     let thin = Stroke::new((s * 0.08).clamp(1.1, 1.5), color);
 
     match icon {
+        Icon::Locate => {
+            painter.circle_stroke(c, s * 0.34, stroke);
+            painter.circle_filled(c, s * 0.105, color);
+            for axis in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
+                painter.line_segment([c + axis * s * 0.29, c + axis * s * 0.48], stroke);
+            }
+        }
+        Icon::Disclosure { open } => {
+            let (x, y) = if open {
+                (Vec2::X, Vec2::Y)
+            } else {
+                (Vec2::Y, Vec2::X)
+            };
+            painter.line_segment([c - x * s * 0.26 - y * s * 0.13, c + y * s * 0.13], stroke);
+            painter.line_segment([c + y * s * 0.13, c + x * s * 0.26 - y * s * 0.13], stroke);
+        }
         Icon::Sparkles => {
             for (pt, sz) in [
                 (c + egui::vec2(-0.1 * s, 0.09 * s), 0.34 * s),
@@ -400,7 +418,10 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             ));
             // Centered reference bar `1` / citation lines inside brackets
             painter.line_segment(
-                [Pos2::new(c.x, c.y - s * 0.18), Pos2::new(c.x, c.y + s * 0.18)],
+                [
+                    Pos2::new(c.x, c.y - s * 0.18),
+                    Pos2::new(c.x, c.y + s * 0.18),
+                ],
                 stroke,
             );
             painter.line_segment(
@@ -422,9 +443,16 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             let r = Rect::from_center_size(c, Vec2::new(s * 0.64, s * 0.78));
             painter.rect_stroke(r, CornerRadius::same(2), stroke, egui::StrokeKind::Middle);
             for dy in [-0.14, 0.03, 0.20] {
-                let x1 = if dy > 0.15 { r.right() - s * 0.22 } else { r.right() - s * 0.13 };
+                let x1 = if dy > 0.15 {
+                    r.right() - s * 0.22
+                } else {
+                    r.right() - s * 0.13
+                };
                 painter.line_segment(
-                    [Pos2::new(r.left() + s * 0.13, c.y + s * dy), Pos2::new(x1, c.y + s * dy)],
+                    [
+                        Pos2::new(r.left() + s * 0.13, c.y + s * dy),
+                        Pos2::new(x1, c.y + s * dy),
+                    ],
                     thin,
                 );
             }

@@ -124,12 +124,17 @@ impl PaperApp {
                 if mode == Download::External {
                     open::that(&path).map_err(|e| format!("无法用外部程序打开 PDF：{e}"))?;
                 }
-                let added = if mode == Download::Collect {
+                let added = if matches!(mode, Download::Collect | Download::CollectInto(_)) {
+                    let target = if let Download::CollectInto(id) = mode {
+                        Some(id)
+                    } else {
+                        None
+                    };
                     let db =
                         Connection::open(dir.join("library.sqlite3")).map_err(|e| e.to_string())?;
                     db.execute_batch("PRAGMA foreign_keys=ON;")
                         .map_err(|e| e.to_string())?;
-                    Self::import_one_pdf(&db, &dir, None, &path, Some(&paper))?
+                    Self::import_one_pdf(&db, &dir, target, &path, Some(&paper))?
                 } else {
                     false
                 };
@@ -153,7 +158,7 @@ impl PaperApp {
         match mode {
             Download::External => self.set_notice(NoticeKind::Success, "已用系统程序打开 PDF。"),
             Download::Cache => self.set_notice(NoticeKind::Success, "PDF 已缓存，可离线打开。"),
-            Download::Collect => {
+            Download::Collect | Download::CollectInto(_) => {
                 self.reload()?;
                 self.set_notice(
                     NoticeKind::Success,
@@ -165,27 +170,43 @@ impl PaperApp {
                 );
             }
             Download::Read | Download::JoinRoom => {
-                self.leave_reader();
                 let group = p.group_id.clone();
-                let messages = shared::messages(&self.db, &group, &p.id)?;
-                let annotations = database::annotations(&self.db, &p.sha256, Some(&p.group_id))?;
+                let existing = self
+                    .reader_tabs_left
+                    .iter()
+                    .chain(self.reader.iter())
+                    .chain(self.reader_tabs_right.iter())
+                    .position(|r| {
+                        r.view.group_id.as_ref() == Some(&group)
+                            && r.view.room_id.as_ref() == Some(&p.id)
+                    });
+                if let Some(index) = existing {
+                    self.switch_reader_tab(index);
+                } else {
+                    let messages = shared::messages(&self.db, &group, &p.id)?;
+                    let annotations =
+                        database::annotations(&self.db, &p.sha256, Some(&p.group_id))?;
+                    if let Some(previous) = self.reader.take() {
+                        self.reader_tabs_left.push(previous);
+                    }
+                    self.reader = Some(Reading {
+                        view: ReaderState::open(
+                            p.title,
+                            p.sha256,
+                            path,
+                            0,
+                            Some(p.group_id),
+                            Some(p.id),
+                        ),
+                        personal_id: None,
+                        annotations,
+                        messages,
+                        undo_stack: Vec::new(),
+                        redo_stack: Vec::new(),
+                    });
+                }
                 self.open_rx = None;
-                self.select_group(&p.group_id, p.folder_id, false);
-                self.reader = Some(Reading {
-                    view: ReaderState::open(
-                        p.title,
-                        p.sha256,
-                        path,
-                        0,
-                        Some(p.group_id),
-                        Some(p.id),
-                    ),
-                    personal_id: None,
-                    annotations,
-                    messages,
-                    undo_stack: Vec::new(),
-                    redo_stack: Vec::new(),
-                });
+                self.select_group(&group, p.folder_id, false);
                 self.reader_hidden = false;
                 if let Some(reader) = self.reader.as_mut() {
                     reader.view.active_color = self.identity.user_color.clone();

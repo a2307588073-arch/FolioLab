@@ -35,6 +35,42 @@ fn shortened(text: &str, max: usize) -> String {
 }
 
 impl PaperApp {
+    fn root_folder_button(&mut self, ui: &mut egui::Ui, group: &str, zh: bool) {
+        if ui
+            .button(if zh {
+                "新建一级文件夹"
+            } else {
+                "New top-level folder"
+            })
+            .clicked()
+        {
+            self.lan.dialog = Some(Dialog::Folder {
+                group: group.into(),
+                id: None,
+                parent: None,
+                name: String::new(),
+            });
+            ui.close_menu();
+        }
+    }
+
+    fn admin_button(&mut self, ui: &mut egui::Ui, g: &crate::models::GroupInfo, zh: bool) {
+        if matches!(g.role.as_str(), "host" | "cloud_host")
+            && ui
+                .button(if zh {
+                    "管理员权限"
+                } else {
+                    "Administrators"
+                })
+                .clicked()
+        {
+            self.lan.dialog = Some(Dialog::Admins {
+                group: g.id.clone(),
+                selected: None,
+            });
+            ui.close_menu();
+        }
+    }
     pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -46,7 +82,10 @@ impl PaperApp {
                     ui.menu_button(
                         egui::RichText::new("+").size(14.0).strong().color(p.muted),
                         |ui| {
-                            if ui.button(if zh { "创建群组" } else { "Create group" }).clicked() {
+                            if ui
+                                .button(if zh { "创建群组" } else { "Create group" })
+                                .clicked()
+                            {
                                 self.lan.health_feedback = None;
                                 self.lan.dialog = Some(Dialog::Create {
                                     name: String::new(),
@@ -56,7 +95,10 @@ impl PaperApp {
                                 });
                                 ui.close_menu();
                             }
-                            if ui.button(if zh { "加入群组" } else { "Join group" }).clicked() {
+                            if ui
+                                .button(if zh { "加入群组" } else { "Join group" })
+                                .clicked()
+                            {
                                 self.lan.join_dialog(None, &self.cloud_server_addr);
                                 ui.close_menu();
                             }
@@ -131,21 +173,55 @@ impl PaperApp {
         for g in self.groups.clone() {
             let selected = self.lan.active.as_ref() == Some(&g.id);
             let connected = self.lan.online.contains(&g.id);
+            let count_key = ui.id().with(("group_paper_count", &g.id));
+            let count=ui.data(|data|data.get_temp::<(i64,usize)>(count_key))
+                .filter(|(seq,_)|*seq==g.last_seq).map(|(_,n)|n).unwrap_or_else(||{
+                    let n=self.db.query_row("SELECT count(*) FROM group_papers WHERE group_id=?1 AND deleted_at IS NULL",[&g.id],|r|r.get::<_,usize>(0)).unwrap_or(0);
+                    ui.data_mut(|data|data.insert_temp(count_key,(g.last_seq,n)));
+                    n
+                });
+            let chars = ((ui.available_width() - 123.) / 14.).clamp(2., 12.) as usize;
             let response = sidebar_nav_item(
                 ui,
                 p,
-                Icon::Group,
+                if selected {
+                    Icon::Disclosure {
+                        open: !self.lan.tree_collapsed,
+                    }
+                } else {
+                    Icon::Group
+                },
                 selected,
-                &shortened(&g.name, 11),
-                self.lan.members.get(&g.id).map(Vec::len),
+                &shortened(&g.name, chars),
+                None,
             );
+            ui.painter().text(
+                response.rect.right_center() - egui::vec2(50., 0.),
+                egui::Align2::RIGHT_CENTER,
+                format!("{count}篇"),
+                egui::FontId::proportional(11.5),
+                p.muted,
+            );
+            if let Some(members) = self.lan.members.get(&g.id) {
+                ui.painter().text(
+                    response.rect.right_center() - egui::vec2(10., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    members.len(),
+                    egui::FontId::proportional(12.),
+                    p.accent_teal,
+                );
+            }
             ui.painter().circle_filled(
                 egui::pos2(response.rect.right() - 35., response.rect.center().y),
                 3.5,
                 if connected { p.success } else { p.muted_soft },
             );
             if response.clicked() {
-                self.select_group(&g.id, None, false);
+                if selected {
+                    self.lan.tree_collapsed = !self.lan.tree_collapsed;
+                } else {
+                    self.select_group(&g.id, None, false);
+                }
             }
             response.clone().on_hover_text(format!(
                 "{} · {}",
@@ -153,16 +229,14 @@ impl PaperApp {
                 self.lan.status.get(&g.id).map_or("在线", String::as_str)
             ));
             response.context_menu(|ui| {
+                self.root_folder_button(ui, &g.id, zh);
+                self.admin_button(ui, &g, zh);
                 if ui.button("连接信息").clicked() {
                     self.lan.dialog = Some(Dialog::Info(g.id.clone()));
                     ui.close_menu();
                 }
                 if ui.button("修改本群用户名…").clicked() {
-                    let current = self
-                        .group_nicknames
-                        .get(&g.id)
-                        .cloned()
-                        .unwrap_or_default();
+                    let current = self.group_nicknames.get(&g.id).cloned().unwrap_or_default();
                     self.lan.dialog = Some(Dialog::GroupNickname {
                         group_id: g.id.clone(),
                         name: current,
@@ -190,84 +264,218 @@ impl PaperApp {
                     ui.close_menu();
                 }
             });
-            if selected {
+            if selected && !self.lan.tree_collapsed {
                 ui.indent(("group_tree", &g.id), |ui| {
+                    let folded = self.lan.collapsed_roots.contains(&g.id);
                     let root = sidebar_nav_item(
                         ui,
                         p,
-                        Icon::Library,
+                        Icon::Disclosure { open: !folded },
                         !self.lan.trash && self.lan.folder.is_none(),
                         if zh {
                             "全部群组文献"
                         } else {
                             "All papers"
                         },
-                        None,
+                        Some(
+                            self.lan
+                                .papers
+                                .iter()
+                                .filter(|p| p.deleted_at.is_none())
+                                .count(),
+                        ),
                     );
                     if root.clicked() {
-                        self.select_group(&g.id, None, false);
-                    }
-                    self.drop_paper(&root, &g.id, None);
-                    let mut nodes: Vec<_> = self
-                        .lan
-                        .folders
-                        .iter()
-                        .filter(|f| f.parent_id.is_none())
-                        .rev()
-                        .map(|f| (f.clone(), 0usize))
-                        .collect();
-                    let mut shown = HashSet::new();
-                    while let Some((folder, depth)) = nodes.pop() {
-                        if !shown.insert(folder.id.clone()) {
-                            continue;
+                        let arrow = root
+                            .interact_pointer_pos()
+                            .is_some_and(|pos| pos.x < root.rect.left() + 32.);
+                        if folded {
+                            self.lan.collapsed_roots.remove(&g.id);
+                        } else {
+                            self.lan.collapsed_roots.insert(g.id.clone());
                         }
-                        ui.horizontal(|ui| {
-                            if depth > 0 {
-                                ui.add_space((depth.min(5) * 10) as f32);
+                        if !arrow {
+                            self.select_group(&g.id, None, false);
+                        }
+                    }
+                    root.context_menu(|ui| self.root_folder_button(ui, &g.id, zh));
+                    self.drop_paper(&root, &g.id, None);
+                    if !self.lan.collapsed_roots.contains(&g.id) {
+                        let mut nodes: Vec<_> = self
+                            .lan
+                            .folders
+                            .iter()
+                            .filter(|f| f.parent_id.is_none())
+                            .rev()
+                            .map(|f| (f.clone(), 0usize))
+                            .collect();
+                        let mut shown = HashSet::new();
+                        while let Some((folder, depth)) = nodes.pop() {
+                            if !shown.insert(folder.id.clone()) {
+                                continue;
                             }
-                            let resp = sidebar_nav_item(
-                                ui,
-                                p,
-                                Icon::Folder,
-                                self.lan.folder.as_ref() == Some(&folder.id) && !self.lan.trash,
-                                &shortened(&folder.name, 11 - depth.min(6)),
-                                None,
-                            );
-                            if resp.clicked() {
-                                self.select_group(&g.id, Some(folder.id.clone()), false);
-                            }
-                            self.drop_paper(&resp, &g.id, Some(folder.id.clone()));
-                            resp.clone()
-                                .on_hover_text(folder_label(&self.lan.folders, Some(&folder.id)));
-                            resp.context_menu(|ui| {
-                                if ui.button("新建子文件夹").clicked() {
-                                    self.lan.dialog = Some(Dialog::Folder {
-                                        group: g.id.clone(),
-                                        id: None,
-                                        parent: Some(folder.id.clone()),
-                                        name: String::new(),
-                                    });
-                                    ui.close_menu();
-                                }
-                                if ui.button("重命名").clicked() {
-                                    self.lan.dialog = Some(Dialog::Folder {
-                                        group: g.id.clone(),
-                                        id: Some(folder.id.clone()),
-                                        parent: folder.parent_id.clone(),
-                                        name: folder.name.clone(),
-                                    });
-                                    ui.close_menu();
-                                }
-                            });
-                        });
-                        nodes.extend(
-                            self.lan
+                            let key = (g.id.clone(), folder.id.clone());
+                            let has_children = self
+                                .lan
                                 .folders
                                 .iter()
-                                .filter(|f| f.parent_id.as_ref() == Some(&folder.id))
-                                .rev()
-                                .map(|f| (f.clone(), depth + 1)),
-                        );
+                                .any(|f| f.parent_id.as_ref() == Some(&folder.id));
+                            let collapsed = self.lan.collapsed_folders.contains(&key);
+                            ui.horizontal(|ui| {
+                                if depth > 0 {
+                                    ui.add_space((depth.min(5) * 10) as f32);
+                                }
+                                if has_children {
+                                    if icon_button(
+                                        ui,
+                                        Icon::Disclosure { open: !collapsed },
+                                        p.ink,
+                                        p.surface_card,
+                                        None,
+                                        20.,
+                                    )
+                                    .clicked()
+                                    {
+                                        if collapsed {
+                                            self.lan.collapsed_folders.remove(&key);
+                                        } else {
+                                            self.lan.collapsed_folders.insert(key.clone());
+                                        }
+                                    }
+                                } else {
+                                    ui.add_space(20. + ui.spacing().item_spacing.x);
+                                }
+                                let resp = sidebar_nav_item(
+                                    ui,
+                                    p,
+                                    Icon::Folder,
+                                    self.lan.folder.as_ref() == Some(&folder.id) && !self.lan.trash,
+                                    &shortened(
+                                        &folder.name,
+                                        ((ui.available_width() - 66.) / 14.).clamp(2., 12.)
+                                            as usize,
+                                    ),
+                                    Some(
+                                        self.lan
+                                            .papers
+                                            .iter()
+                                            .filter(|p| {
+                                                p.deleted_at.is_none()
+                                                    && p.folder_id.as_ref() == Some(&folder.id)
+                                            })
+                                            .count(),
+                                    ),
+                                );
+                                if resp.clicked() {
+                                    if has_children {
+                                        if self.lan.folder.as_ref() == Some(&folder.id)
+                                            && !collapsed
+                                        {
+                                            self.lan.collapsed_folders.insert(key.clone());
+                                        } else {
+                                            self.lan.collapsed_folders.remove(&key);
+                                        }
+                                    }
+                                    self.select_group(&g.id, Some(folder.id.clone()), false);
+                                }
+                                self.drop_paper(&resp, &g.id, Some(folder.id.clone()));
+                                resp.clone().on_hover_text(folder_label(
+                                    &self.lan.folders,
+                                    Some(&folder.id),
+                                ));
+                                resp.context_menu(|ui| {
+                                    if ui.button("新建子文件夹").clicked() {
+                                        self.lan.collapsed_folders.remove(&key);
+                                        self.lan.dialog = Some(Dialog::Folder {
+                                            group: g.id.clone(),
+                                            id: None,
+                                            parent: Some(folder.id.clone()),
+                                            name: String::new(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    if !self.group_rights(&g.id).folders {
+                                        return;
+                                    }
+                                    if ui.button("重命名").clicked() {
+                                        self.lan.dialog = Some(Dialog::Folder {
+                                            group: g.id.clone(),
+                                            id: Some(folder.id.clone()),
+                                            parent: folder.parent_id.clone(),
+                                            name: folder.name.clone(),
+                                        });
+                                        ui.close_menu();
+                                    }
+                                    ui.menu_button("更改上级目录…", |ui| {
+                                        ui.weak("整个文件夹及其内容一起移动");
+                                        let mut found = false;
+                                        for dest in std::iter::once(None).chain(
+                                            self.lan
+                                                .folders
+                                                .clone()
+                                                .into_iter()
+                                                .map(|f| Some(f.id)),
+                                        ) {
+                                            let mut ancestor = dest.as_ref();
+                                            let mut cycle = false;
+                                            while let Some(id) = ancestor {
+                                                if id == &folder.id {
+                                                    cycle = true;
+                                                    break;
+                                                }
+                                                ancestor = self
+                                                    .lan
+                                                    .folders
+                                                    .iter()
+                                                    .find(|f| &f.id == id)
+                                                    .and_then(|f| f.parent_id.as_ref());
+                                            }
+                                            if cycle || dest == folder.parent_id {
+                                                continue;
+                                            }
+                                            found = true;
+                                            if ui
+                                                .button(folder_label(
+                                                    &self.lan.folders,
+                                                    dest.as_deref(),
+                                                ))
+                                                .clicked()
+                                            {
+                                                let mut moved = folder.clone();
+                                                moved.parent_id = dest;
+                                                self.submit_notice(
+                                                    &g.id,
+                                                    SyncPayload::FolderUpsert { folder: moved },
+                                                );
+                                                ui.close_menu();
+                                            }
+                                        }
+                                        if !found {
+                                            ui.weak("暂无其他可选目录");
+                                        }
+                                    });
+                                    if ui
+                                        .button(egui::RichText::new("删除文件夹…").color(p.error))
+                                        .clicked()
+                                    {
+                                        self.lan.dialog =
+                                            Some(Dialog::DeleteFolder(folder.clone()));
+                                        ui.close_menu();
+                                    }
+                                });
+                            });
+                            if !has_children || self.lan.collapsed_folders.contains(&key) {
+                                continue;
+                            }
+                            nodes.extend(
+                                self.lan
+                                    .folders
+                                    .iter()
+                                    .filter(|f| f.parent_id.as_ref() == Some(&folder.id))
+                                    .rev()
+                                    .map(|f| (f.clone(), depth + 1)),
+                            );
+                        }
                     }
                     if sidebar_nav_item(
                         ui,
@@ -275,7 +483,13 @@ impl PaperApp {
                         Icon::Trash,
                         self.lan.trash,
                         if zh { "群组回收站" } else { "Group trash" },
-                        None,
+                        Some(
+                            self.lan
+                                .papers
+                                .iter()
+                                .filter(|p| p.deleted_at.is_some())
+                                .count(),
+                        ),
                     )
                     .clicked()
                     {
@@ -294,17 +508,34 @@ impl PaperApp {
         }
     }
 
+    fn paper_rights(&self, paper: &GroupPaper) -> crate::collab::protocol::Permissions {
+        let mut rights = self.group_rights(&paper.group_id);
+        if paper.uploaded_by_id == self.identity.user_id {
+            rights.edit = true;
+            rights.trash = true;
+            rights.purge = true;
+        }
+        rights
+    }
     fn move_group_paper(&mut self, paper: &GroupPaper, target: Option<String>) {
-        if paper.folder_id == target {
+        if paper.folder_id == target || !self.paper_rights(paper).edit {
             return;
         }
         let mut moved = paper.clone();
-        moved.folder_id = target;
-        self.submit_notice(&paper.group_id, SyncPayload::PaperUpsert { paper: moved });
+        moved.folder_id = target.clone();
+        if let Err(e) =
+            self.submit_group(&paper.group_id, SyncPayload::PaperUpsert { paper: moved })
+        {
+            self.set_notice(NoticeKind::Error, e);
+        } else {
+            self.pending_moves
+                .push(PendingMove::Group(Box::new(paper.clone()), target));
+        }
     }
 
     pub(super) fn group_toolbar(&mut self, ctx: &egui::Context, p: &ThemePalette, zh: bool) {
         egui::TopBottomPanel::top("group_toolbar")
+            .exact_height(42.)
             .frame(
                 egui::Frame::NONE
                     .fill(p.sidebar)
@@ -313,53 +544,26 @@ impl PaperApp {
             .show(ctx, |ui| {
                 let bar_rect = ui.max_rect().expand2(egui::vec2(12.0, 7.0));
                 crate::theme::titlebar_drag_behavior(ctx, bar_rect, ui);
-                ui.horizontal(|ui| {
-                    if icon_button(
-                        ui,
-                        Icon::PanelLeft {
-                            open: !self.sidebar_collapsed,
-                        },
-                        p.ink,
-                        p.surface_card,
-                        None,
-                        30.,
-                    )
-                    .clicked()
-                    {
-                        self.sidebar_collapsed = !self.sidebar_collapsed;
-                    }
-                    if secondary_button(
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.set_height(28.);
+                    self.workspace_buttons(ui, p, zh);
+                    Self::search_field(
                         ui,
                         p,
+                        &mut self.lan.search,
+                        &mut self.lan.search_open,
                         if zh {
-                            "返回我的文库"
+                            "搜索群组论文…"
                         } else {
-                            "My library"
+                            "Search group…"
                         },
-                    )
-                    .clicked()
-                    {
-                        self.lan.personal();
-                    }
-                    ui.separator();
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(16., 16.), egui::Sense::hover());
-                    paint_icon(ui.painter(), rect, Icon::Search, p.muted);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.lan.search)
-                            .hint_text(if zh {
-                                "搜索群组论文…"
-                            } else {
-                                "Search group…"
-                            })
-                            .desired_width(270.),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         crate::theme::window_controls(ui, ctx, p);
                         ui.add_space(4.0);
                         ui.separator();
                         ui.add_space(2.0);
-                        if icon_button(ui, Icon::Settings, p.muted, p.surface_card, None, 30.)
+                        if icon_button(ui, Icon::Settings, p.muted, p.surface_card, None, 28.)
                             .clicked()
                         {
                             self.show_settings_modal = true;
@@ -374,7 +578,7 @@ impl PaperApp {
                             p.muted,
                             p.surface_card,
                             None,
-                            30.,
+                            28.,
                         )
                         .clicked()
                         {
@@ -441,49 +645,49 @@ impl PaperApp {
                     p,
                     self.dark_mode,
                 );
-                ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(shortened(&g.name, 18))
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 36.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.label(
+                            egui::RichText::new(shortened(
+                                &g.name,
+                                ((ui.available_width() - 405.) / 24.).clamp(3., 18.) as usize,
+                            ))
                             .size(24.)
                             .color(p.ink)
                             .strong(),
-                    )
-                    .on_hover_text(&g.name);
-                    if online {
-                        ui.colored_label(p.success, if zh { "已连接" } else { "Online" });
-                    } else {
-                        ui.colored_label(
-                            p.warning,
-                            self.lan.status.get(&g.id).map_or("离线", String::as_str),
-                        );
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !self.lan.trash {
-                            if primary_button_state(
-                                ui,
-                                p,
-                                if zh { "上传 PDF" } else { "Upload PDF" },
-                                online,
-                                Some("连接成功后可上传"),
-                                None,
-                            )
-                            .clicked()
-                            {
-                                self.pick_group_files();
-                            }
-                            if secondary_button(ui, p, if zh { "新建文件夹" } else { "New folder" })
-                                .clicked()
-                            {
-                                self.lan.dialog = Some(Dialog::Folder {
-                                    group: g.id.clone(),
-                                    id: None,
-                                    parent: self.lan.folder.clone(),
-                                    name: String::new(),
-                                });
-                            }
+                        )
+                        .on_hover_text(&g.name);
+                        if online {
+                            ui.colored_label(p.success, if zh { "已连接" } else { "Online" });
+                        } else {
+                            ui.add(egui::Label::new(
+                                egui::RichText::new("离线").color(p.warning),
+                            ))
+                            .on_hover_text(
+                                self.lan.status.get(&g.id).map_or("离线", String::as_str),
+                            );
                         }
-                    });
-                });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if !self.lan.trash {
+                                if primary_button_state(
+                                    ui,
+                                    p,
+                                    if zh { "上传 PDF" } else { "Upload PDF" },
+                                    online,
+                                    Some("连接成功后可上传"),
+                                    None,
+                                )
+                                .clicked()
+                                {
+                                    self.pick_group_files();
+                                }
+                            }
+                            self.admin_button(ui, &g, zh);
+                        });
+                    },
+                );
                 ui.add_space(4.);
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(p.muted, &path);
@@ -491,6 +695,14 @@ impl PaperApp {
                     ui.weak(match g.role.as_str() {
                         "cloud_host" => "云端群主",
                         "host" => "群主",
+                        _ if self
+                            .lan
+                            .admins
+                            .get(&g.id)
+                            .is_some_and(|m| m.contains_key(&self.identity.user_id)) =>
+                        {
+                            "管理员"
+                        }
                         _ => "成员",
                     });
                     self.ensure_avatar_texture(ctx);
@@ -535,6 +747,14 @@ impl PaperApp {
                                 );
                             }
                             let mut text = member.user_name.clone();
+                            if self
+                                .lan
+                                .admins
+                                .get(&g.id)
+                                .is_some_and(|admins| admins.contains_key(&member.user_id))
+                            {
+                                text.push_str(" · 管理员");
+                            }
                             if let Some(paper) = self
                                 .lan
                                 .papers
@@ -575,6 +795,7 @@ impl PaperApp {
                     })
                     .map(|(index, _)| index)
                     .collect();
+                ui.colored_label(p.muted, format!("{} 篇文献", display.len()));
                 if display.is_empty() {
                     ui.add_space(56.);
                     ui.vertical_centered(|ui| {
@@ -614,21 +835,21 @@ impl PaperApp {
                         for index in range {
                             let paper = &self.lan.papers[display[index]].clone();
                             ui.push_id(&paper.id, |ui| {
-                                self.group_row(
-                                    ui,
-                                    p,
-                                    paper,
-                                    matches!(g.role.as_str(), "host" | "cloud_host")
-                                        || self.identity.user_id == paper.uploaded_by_id,
-                                );
+                                self.group_row(ui, p, paper, self.paper_rights(paper));
                             });
                         }
                     });
             });
     }
 
-    fn group_row(&mut self, ui: &mut egui::Ui, p: &ThemePalette, paper: &GroupPaper, owner: bool) {
-        let cached = !paper.local_cached_path.is_empty();
+    fn group_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        paper: &GroupPaper,
+        rights: crate::collab::protocol::Permissions,
+    ) {
+        let cached = Path::new(&paper.local_cached_path).is_file();
         let busy = self.lan.jobs.contains_key(&format!("pdf:{}", paper.id));
         let trash = self.lan.trash;
         egui::Frame::NONE
@@ -637,189 +858,178 @@ impl PaperApp {
             .corner_radius(8)
             .inner_margin(10)
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let icon = if cached {
-                        Icon::BookOpen
-                    } else {
-                        Icon::Download
-                    };
-                    if icon_button(
-                        ui,
-                        icon,
-                        if cached { p.accent_teal } else { p.primary },
-                        p.surface_card,
-                        None,
-                        28.,
-                    )
-                    .on_hover_text(if cached {
-                        "已缓存，可离线阅读"
-                    } else {
-                        "缓存离线"
-                    })
-                    .clicked()
-                        && !trash
-                        && !busy
-                    {
-                        self.download_pdf(
-                            paper.clone(),
-                            if cached {
-                                Download::Read
-                            } else {
-                                Download::Cache
-                            },
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), 48.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let (icon, hover) =
+                            ui.allocate_exact_size(egui::vec2(20., 20.), egui::Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            icon,
+                            Icon::BookOpen,
+                            if cached { p.accent_teal } else { p.muted_soft },
                         );
-                    }
-                    let width = (ui.available_width() - 204.).max(100.);
-                    let info = ui.allocate_ui(egui::vec2(width, 48.), |ui| {
-                        ui.vertical(|ui| {
-                            ui.set_max_width(width);
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&paper.title)
-                                        .strong()
-                                        .size(15.)
-                                        .color(p.ink),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
-                            let folder =
-                                folder_label(&self.lan.folders, paper.folder_id.as_deref());
-                            let caption = [
-                                paper.authors.as_str(),
-                                &paper.year,
-                                &paper.journal,
-                                &folder,
-                                &format!("{} 上传", paper.uploaded_by_name),
-                            ]
-                            .into_iter()
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("  ·  ");
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(caption).size(12.).color(p.muted),
-                                )
-                                .truncate()
-                                .selectable(false),
-                            );
+                        hover.on_hover_text(if cached {
+                            "已下载，单击标题阅读"
+                        } else {
+                            "尚未下载"
                         });
-                    });
-                    let response = ui.interact(
-                        info.response.rect,
-                        ui.id().with("group_row"),
-                        egui::Sense::click_and_drag(),
-                    );
-                    if !trash {
-                        response.dnd_set_drag_payload(DragPaper(paper.clone()));
-                        if response.double_clicked() && !busy {
-                            self.download_pdf(paper.clone(), Download::Read);
+                        let width = (ui.available_width() - if cached || trash { 4. } else { 85. })
+                            .max(60.);
+                        let info = ui.allocate_ui(egui::vec2(width, 48.), |ui| {
+                            ui.vertical(|ui| {
+                                ui.set_max_width(width);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&paper.title)
+                                            .strong()
+                                            .size(15.)
+                                            .color(p.ink),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                                let folder =
+                                    folder_label(&self.lan.folders, paper.folder_id.as_deref());
+                                let caption = [
+                                    paper.authors.as_str(),
+                                    &paper.year,
+                                    &paper.journal,
+                                    &folder,
+                                    &format!("{} 上传", paper.uploaded_by_name),
+                                ]
+                                .into_iter()
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>()
+                                .join("  ·  ");
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(caption).size(12.).color(p.muted),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                );
+                            });
+                        });
+                        let response = ui.interact(
+                            info.response.rect,
+                            ui.id().with("group_row"),
+                            egui::Sense::click_and_drag(),
+                        );
+                        if !trash {
+                            if rights.edit {
+                                response.dnd_set_drag_payload(DragPaper(paper.clone()));
+                            }
+                            if cached && response.clicked() && !busy {
+                                self.download_pdf(paper.clone(), Download::Read);
+                            }
                         }
-                    }
-                    response.clone().on_hover_text(&paper.title);
-                    response.context_menu(|ui| {
-                        if self.paper_actions(ui, paper, owner) {
-                            ui.close_menu();
-                        }
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let more_btn = secondary_button(ui, p, "更多");
-                        let more_popup_id = ui.make_persistent_id(("group_more_popup", &paper.id));
-                        if more_btn.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(more_popup_id));
-                        }
-                        if ui.memory(|m| m.is_popup_open(more_popup_id)) {
-                            let area_resp = egui::Area::new(more_popup_id)
-                                .order(egui::Order::Foreground)
-                                .pivot(egui::Align2::RIGHT_TOP)
-                                .fixed_pos(egui::pos2(
-                                    more_btn.rect.right(),
-                                    more_btn.rect.bottom() + 4.0,
-                                ))
-                                .show(ui.ctx(), |ui| {
-                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                        ui.set_min_width(140.0);
-                                        if self.paper_actions(ui, paper, owner) {
-                                            ui.memory_mut(|m| m.close_popup());
-                                        }
-                                    });
-                                });
-                            if ui.input(|i| i.key_pressed(egui::Key::Escape))
-                                || (!more_btn.clicked() && area_resp.response.clicked_elsewhere())
+                        response.clone().on_hover_text(&paper.title);
+                        response.context_menu(|ui| {
+                            if self.paper_actions(ui, paper, rights) {
+                                ui.close_menu();
+                            }
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if busy {
+                                ui.spinner();
+                            } else if !trash && !cached && secondary_button(ui, p, "下载").clicked()
                             {
-                                ui.memory_mut(|m| m.close_popup());
+                                self.download_pdf(paper.clone(), Download::Cache);
                             }
-                        }
-                        if trash {
-                            if owner && secondary_button(ui, p, "恢复").clicked() {
-                                self.group_trash(paper, false);
-                            }
-                        } else if busy {
-                            ui.spinner();
-                        } else if secondary_button(
-                            ui,
-                            p,
-                            if cached { "阅读" } else { "下载并阅读" },
-                        )
-                        .clicked()
-                        {
-                            self.download_pdf(paper.clone(), Download::Read);
-                        }
-                    });
-                });
+                        });
+                    },
+                );
             });
     }
 
     fn group_trash(&mut self, paper: &GroupPaper, deleted: bool) {
         let mut moved = paper.clone();
+        if !deleted
+            && moved
+                .folder_id
+                .as_ref()
+                .is_some_and(|id| !self.lan.folders.iter().any(|f| &f.id == id))
+        {
+            moved.folder_id = None;
+        }
         moved.deleted_at = deleted.then(now);
         self.submit_notice(&paper.group_id, SyncPayload::PaperUpsert { paper: moved });
     }
 
-    fn paper_actions(&mut self, ui: &mut egui::Ui, paper: &GroupPaper, owner: bool) -> bool {
+    fn paper_actions(
+        &mut self,
+        ui: &mut egui::Ui,
+        paper: &GroupPaper,
+        rights: crate::collab::protocol::Permissions,
+    ) -> bool {
         let mut acted = false;
         if paper.deleted_at.is_some() {
-            if owner {
+            if rights.trash {
                 if ui.button("恢复到原文件夹").clicked() {
                     self.group_trash(paper, false);
                     acted = true;
                 }
+            }
+            if rights.purge {
                 if ui.button("彻底删除…").clicked() {
                     self.lan.dialog = Some(Dialog::Purge(Box::new(paper.clone())));
                     acted = true;
                 }
-            } else {
-                ui.weak("仅群主或上传者可以恢复和删除。");
+            }
+            if !rights.trash && !rights.purge {
+                ui.weak("没有回收站管理权限");
             }
             return acted;
         }
-        for (label, action) in [
-            ("打开 PDF", Download::Read),
-            ("用外部程序打开", Download::External),
-            ("缓存离线", Download::Cache),
-            ("复制到我的文库", Download::Collect),
-        ] {
-            if ui.button(label).clicked() {
-                self.download_pdf(paper.clone(), action);
-                acted = true;
-            }
+        if Path::new(&paper.local_cached_path).is_file() && ui.button("用外部程序打开").clicked()
+        {
+            self.download_pdf(paper.clone(), Download::External);
+            acted = true;
         }
-        ui.collapsing("移动到…", |ui| {
-            if ui.button("根目录").clicked() {
-                self.move_group_paper(paper, None);
+        ui.menu_button("复制到我的文库", |ui| {
+            if ui.button("仅加入文库").clicked() {
+                self.download_pdf(paper.clone(), Download::Collect);
                 acted = true;
             }
-            for folder in self.lan.folders.clone() {
-                if ui
-                    .button(folder_label(&self.lan.folders, Some(&folder.id)))
-                    .clicked()
-                {
-                    self.move_group_paper(paper, Some(folder.id));
+            let targets: Vec<_> = self
+                .collection_tree(None)
+                .into_iter()
+                .map(|(_, c)| (c.id, self.collection_full_path(c.id)))
+                .collect();
+            for (id, name) in targets {
+                if ui.button(name).clicked() {
+                    self.download_pdf(paper.clone(), Download::CollectInto(id));
                     acted = true;
                 }
             }
         });
-        if owner && ui.button("移到群组回收站").clicked() {
+        if rights.edit {
+            if ui.button("修改文献标题…").clicked() {
+                self.lan.dialog = Some(Dialog::RenamePaper(
+                    Box::new(paper.clone()),
+                    paper.title.clone(),
+                ));
+                acted = true;
+            }
+            ui.menu_button("移动到…", |ui| {
+                if ui.button("根目录").clicked() {
+                    self.move_group_paper(paper, None);
+                    acted = true;
+                }
+                for folder in self.lan.folders.clone() {
+                    if ui
+                        .button(folder_label(&self.lan.folders, Some(&folder.id)))
+                        .clicked()
+                    {
+                        self.move_group_paper(paper, Some(folder.id));
+                        acted = true;
+                    }
+                }
+            });
+        }
+        if rights.trash && ui.button("移到群组回收站").clicked() {
             self.group_trash(paper, true);
             acted = true;
         }

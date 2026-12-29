@@ -40,7 +40,7 @@ pub(crate) enum WallpaperRegion {
 pub(crate) struct WallpaperEngine {
     pub mode: WallpaperMode,
     pub image_path: String,
-    /// Overlay opacity of the wallpaper effect (0.05 ..= 0.55) so text always stays high-contrast.
+    /// Wallpaper alpha, stored as opacity for compatibility with existing preferences.
     pub opacity: f32,
     pub apply_left: bool,
     pub apply_center: bool,
@@ -67,7 +67,18 @@ impl Default for WallpaperEngine {
 }
 
 impl WallpaperEngine {
+    pub fn transparency(&self) -> u8 {
+        ((1. - self.opacity) * 100.).round() as u8
+    }
+
+    pub fn set_transparency(&mut self, percent: u8) {
+        self.opacity = (100 - percent.min(100)) as f32 / 100.;
+    }
+
     pub fn is_active(&self) -> bool {
+        if self.opacity <= 0. {
+            return false;
+        }
         match self.mode {
             WallpaperMode::None => false,
             WallpaperMode::Aurora | WallpaperMode::Starfield => true,
@@ -163,8 +174,9 @@ impl WallpaperEngine {
         {
             return;
         }
-        let active_regions =
-            usize::from(self.apply_left) + usize::from(self.apply_center) + usize::from(self.apply_right);
+        let active_regions = usize::from(self.apply_left)
+            + usize::from(self.apply_center)
+            + usize::from(self.apply_right);
         let canvas_rect = if active_regions > 1 {
             ctx.screen_rect()
         } else {
@@ -186,7 +198,7 @@ impl WallpaperEngine {
         if !self.is_active() || rect.width() < 20.0 || rect.height() < 20.0 {
             return;
         }
-        let strength = self.opacity.clamp(0.05, 0.55);
+        let strength = self.opacity.clamp(0., 1.);
         match self.mode {
             WallpaperMode::None => {}
             WallpaperMode::CustomImage => {
@@ -203,7 +215,7 @@ impl WallpaperEngine {
                             egui::pos2((1.0 - uv_w) * 0.5, (1.0 - uv_h) * 0.5),
                             egui::pos2(1.0 - (1.0 - uv_w) * 0.5, 1.0 - (1.0 - uv_h) * 0.5),
                         );
-                        let alpha = (strength * 255.0).round().clamp(12.0, 155.0) as u8;
+                        let alpha = (strength * 255.0).round() as u8;
                         let tint = if dark {
                             egui::Color32::from_rgba_unmultiplied(150, 148, 145, alpha)
                         } else {
@@ -212,7 +224,7 @@ impl WallpaperEngine {
                         painter.image(tex.id(), rect, uv, tint);
                         if dark {
                             // Dark frosted veil ensures light text & icons stay readable even over white wallpapers.
-                            let veil_alpha = (105.0 + strength * 70.0).round().clamp(105.0, 150.0) as u8;
+                            let veil_alpha = (strength * 150.).round() as u8;
                             painter.rect_filled(
                                 rect,
                                 egui::CornerRadius::ZERO,
@@ -224,7 +236,7 @@ impl WallpaperEngine {
             }
             WallpaperMode::Aurora => {
                 let t = ctx.input(|i| i.time) as f32;
-                let a = (strength * if dark { 150.0 } else { 115.0 }).clamp(10.0, 95.0) as u8;
+                let a = (strength * if dark { 150.0 } else { 115.0 }).round() as u8;
                 let blobs = [
                     (
                         0.22 + 0.10 * (t * 0.22).sin(),
@@ -262,7 +274,10 @@ impl WallpaperEngine {
                 ];
                 let clipped = painter.with_clip_rect(rect);
                 for (nx, ny, radius, col) in blobs {
-                    let center = egui::pos2(rect.left() + rect.width() * nx, rect.top() + rect.height() * ny);
+                    let center = egui::pos2(
+                        rect.left() + rect.width() * nx,
+                        rect.top() + rect.height() * ny,
+                    );
                     // Layered concentric soft glow circles
                     for (mult, alpha_mul) in [(1.0, 0.22), (0.68, 0.34), (0.40, 0.45)] {
                         let c = egui::Color32::from_rgba_unmultiplied(
@@ -295,7 +310,7 @@ fn paint_ambient_stars(
     dark: bool,
 ) {
     let count = 42usize;
-    let base_alpha = (strength * if dark { 240.0 } else { 180.0 }).clamp(24.0, 170.0);
+    let base_alpha = strength * if dark { 240.0 } else { 180.0 };
     for i in 0..count {
         let fi = i as f32;
         let sx = ((fi * 73.137).sin() * 43758.545).fract().abs();

@@ -49,6 +49,61 @@ impl PaperApp {
         self.counts = counts;
     }
 
+    fn read_paper(row: &rusqlite::Row<'_>) -> rusqlite::Result<Paper> {
+        Ok(Paper {
+            id: row.get(0)?,
+            title: row.get(1)?,
+            authors: row.get(2)?,
+            year: row.get(3)?,
+            journal: row.get(4)?,
+            doi: row.get(5)?,
+            abstract_text: row.get(6)?,
+            pdf_path: row.get(7)?,
+            source_path: row.get(17)?,
+            file_hash: row.get(16)?,
+            tags: String::new(),
+            reading_status: row.get(8)?,
+            rating: row.get(9)?,
+            notes: row.get(10)?,
+            volume: row.get(11)?,
+            issue: row.get(12)?,
+            pages: row.get(13)?,
+            current_page: row.get(14)?,
+            last_read_at: row.get(15)?,
+            collection_ids: Vec::new(),
+        })
+    }
+    pub(super) fn reader_paper(&self, id: i64) -> Result<Paper, String> {
+        self.db.query_row("SELECT id,title,authors,year,journal,doi,abstract_text,pdf_path,reading_status,rating,notes,volume,issue,pages,current_page,last_read_at,COALESCE(file_hash,''),COALESCE(source_path,'') FROM papers WHERE id=?1 AND deleted_at IS NULL",[id],Self::read_paper).map_err(|e|e.to_string())
+    }
+    pub(super) fn reload_reader_catalog(&mut self) -> rusqlite::Result<()> {
+        let mut stmt=self.db.prepare("SELECT id,title,year,trim(pdf_path) != '' FROM papers WHERE deleted_at IS NULL ORDER BY title COLLATE NOCASE")?;
+        self.reader_catalog = stmt
+            .query_map([], |r| {
+                Ok(crate::reader::ReaderLibraryEntry {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    year: r.get(2)?,
+                    has_pdf: r.get(3)?,
+                    is_open: false,
+                    is_active: false,
+                    collection_ids: Vec::new(),
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut entries: HashMap<_, _> =
+            self.reader_catalog.iter_mut().map(|e| (e.id, e)).collect();
+        let mut links = self
+            .db
+            .prepare("SELECT paper_id,collection_id FROM paper_collections")?;
+        let mut rows = links.query([])?;
+        while let Some(row) = rows.next()? {
+            if let Some(e) = entries.get_mut(&row.get::<_, i64>(0)?) {
+                e.collection_ids.push(row.get(1)?);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn reload(&mut self) -> Result<(), String> {
         self.refresh_counts();
         self.refresh_summary_index();
@@ -88,6 +143,7 @@ impl PaperApp {
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
+        self.reader_catalog_dirty = true;
         // Propagate descendant counts upward so parent collections show total papers in their subtree.
         let mut children_map: HashMap<i64, Vec<i64>> = HashMap::new();
         for c in &self.collections {
@@ -152,6 +208,15 @@ impl PaperApp {
                                        WHERE pt.paper_id = p.id AND t.name LIKE ?2))
                      ORDER BY {}",
                     match self.sort_order {
+                        SortOrder::TitleDesc => "p.title COLLATE NOCASE DESC, p.id",
+                        SortOrder::Authors => "p.authors COLLATE NOCASE, p.title",
+                        SortOrder::AuthorsDesc => "p.authors COLLATE NOCASE DESC, p.title",
+                        SortOrder::YearOldest => "CAST(p.year AS INTEGER), p.title",
+                        SortOrder::Journal => "p.journal COLLATE NOCASE, p.title",
+                        SortOrder::JournalDesc => "p.journal COLLATE NOCASE DESC, p.title",
+                        SortOrder::Status => "CASE p.reading_status WHEN 'To read' THEN 0 WHEN 'Reading' THEN 1 ELSE 2 END, p.title",
+                        SortOrder::StatusDesc => "CASE p.reading_status WHEN 'To read' THEN 0 WHEN 'Reading' THEN 1 ELSE 2 END DESC, p.title",
+                        SortOrder::RatingAsc => "p.rating, p.title",
                         SortOrder::Title => "p.title COLLATE NOCASE, p.id",
                         SortOrder::YearNewest =>
                             "CAST(p.year AS INTEGER) DESC, p.title COLLATE NOCASE",
@@ -171,36 +236,27 @@ impl PaperApp {
                         self.show_duplicates,
                         self.tag_filter
                     ],
-                    |row| {
-                        Ok(Paper {
-                            id: row.get(0)?,
-                            title: row.get(1)?,
-                            authors: row.get(2)?,
-                            year: row.get(3)?,
-                            journal: row.get(4)?,
-                            doi: row.get(5)?,
-                            abstract_text: row.get(6)?,
-                            pdf_path: row.get(7)?,
-                            source_path: row.get(17)?,
-                            file_hash: row.get(16)?,
-                            tags: String::new(),
-                            reading_status: row.get(8)?,
-                            rating: row.get(9)?,
-                            notes: row.get(10)?,
-                            volume: row.get(11)?,
-                            issue: row.get(12)?,
-                            pages: row.get(13)?,
-                            current_page: row.get(14)?,
-                            last_read_at: row.get(15)?,
-                            collection_ids: Vec::new(),
-                        })
-                    },
+                    Self::read_paper,
                 )
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<Vec<_>, _>>()
                 .map_err(|e| e.to_string())?
         };
 
+        // Load the editor baseline even if filters exclude it. Include it only in the
+        // metadata pass below, never in the displayed results or batch selection.
+        let visible_len = self.papers.len();
+        if let Some(id) = self
+            .selected
+            .as_ref()
+            .map(|p| p.id)
+            .filter(|id| !self.papers.iter().any(|p| p.id == *id))
+        {
+            let original=self.db.query_row("SELECT id,title,authors,year,journal,doi,abstract_text,pdf_path,reading_status,rating,notes,volume,issue,pages,current_page,last_read_at,COALESCE(file_hash,''),COALESCE(source_path,'') FROM papers WHERE id=?1",[id],Self::read_paper).optional().map_err(|e|e.to_string())?;
+            if let Some(p) = original {
+                self.papers.push(p);
+            }
+        }
         // Avoid a second pair of queries and a linear search for every paper.
         let rows: HashMap<i64, usize> = self
             .papers
@@ -245,6 +301,25 @@ impl PaperApp {
                     self.papers[index].collection_ids.push(cid);
                 }
             }
+        }
+        self.hidden_original = if self.papers.len() > visible_len {
+            self.papers.pop()
+        } else {
+            None
+        };
+        if self.loaded_collection != self.selected_collection
+            || self.loaded_trash != self.show_trash
+            || self.loaded_tag_filter != self.tag_filter
+            || self.loaded_recent != self.show_recent
+            || self.loaded_duplicates != self.show_duplicates
+            || self.loaded_status_filter != self.status_filter
+        {
+            self.selected_ids.clear();
+            self.selection_anchor = None;
+            self.selection_group = self.selected_collection;
+        } else if self.loaded_search != self.search {
+            // Checked items can span searches for batch actions. Range selection starts afresh.
+            self.selection_anchor = None;
         }
         self.loaded_search = self.search.clone();
         self.loaded_collection = self.selected_collection;
@@ -352,22 +427,15 @@ impl PaperApp {
             "Paper details saved."
         }
         .to_owned();
-        self.reload()
+        self.reload()?;
+        self.selected = self.saved_paper(paper.id).cloned();
+        Ok(())
     }
 
     pub(super) fn add_collection(&mut self) -> Result<(), String> {
-        let name = self.new_collection.trim();
-        if name.is_empty() {
-            return Ok(());
-        }
-        self.db
-            .execute(
-                "INSERT OR IGNORE INTO collections (name) VALUES (?1)",
-                [name],
-            )
-            .map_err(|e| e.to_string())?;
+        self.add_subcollection(None, &self.new_collection.clone())?;
         self.new_collection.clear();
-        self.reload()
+        Ok(())
     }
 
     pub(super) fn remove_to_trash(&mut self, paper_id: i64) -> Result<(), String> {
@@ -467,41 +535,386 @@ impl PaperApp {
         self.reload()
     }
 
-    pub(super) fn toggle_paper_collection(
-        &mut self,
-        paper_id: i64,
-        collection_id: i64,
-    ) -> Result<bool, String> {
-        let exists: bool = self
-            .db
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM paper_collections WHERE paper_id=?1 AND collection_id=?2)",
-                params![paper_id, collection_id],
-                |r| r.get(0),
-            )
-            .map_err(|e| e.to_string())?;
-        if exists {
-            self.db
-                .execute(
-                    "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
-                    params![paper_id, collection_id],
-                )
-                .map_err(|e| e.to_string())?;
-        } else {
-            self.db
-                .execute(
-                    "INSERT OR IGNORE INTO paper_collections (paper_id, collection_id) VALUES (?1, ?2)",
-                    params![paper_id, collection_id],
-                )
-                .map_err(|e| e.to_string())?;
+    pub(super) fn paper_shortcuts(&mut self, ctx: &egui::Context) {
+        if ctx.wants_keyboard_input() || self.dedup_plan.is_some() {
+            return;
         }
-        self.reload()?;
-        if let Some(updated) = self.papers.iter().find(|p| p.id == paper_id).cloned() {
-            if self.selected.as_ref().is_some_and(|s| s.id == paper_id) {
-                self.selected = Some(updated);
+        // Native egui integrations may translate the key into a clipboard event.
+        let (copy, paste) = ctx.input(|i| {
+            (
+                i.events.iter().any(|e| matches!(e, egui::Event::Copy))
+                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::C)),
+                i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
+                    || (i.modifiers.ctrl && i.key_pressed(egui::Key::V)),
+            )
+        });
+        if copy {
+            let mut ids: Vec<_> = self.selected_ids.iter().copied().collect();
+            ids.sort_unstable();
+            if ids.is_empty() {
+                ids.extend(self.selected.as_ref().map(|p| p.id));
+            }
+            self.clipboard_paper_ids = ids;
+            let n = self.clipboard_paper_ids.len();
+            if n > 0 {
+                // egui-winit only emits Paste when the system clipboard contains text.
+                let titles = self
+                    .papers
+                    .iter()
+                    .filter(|p| self.selected_ids.contains(&p.id))
+                    .map(|p| p.title.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = if self.selected_ids.is_empty() {
+                    self.selected
+                        .as_ref()
+                        .map(|p| p.title.clone())
+                        .unwrap_or_default()
+                } else {
+                    titles
+                };
+                ctx.copy_text(if text.trim().is_empty() {
+                    format!("{n} papers")
+                } else {
+                    text
+                });
+                self.set_notice(
+                    NoticeKind::Success,
+                    format!("已复制 {n} 篇文献，进入目标合集后按 Ctrl+V 粘贴"),
+                );
             }
         }
-        Ok(!exists)
+        if paste && !self.clipboard_paper_ids.is_empty() {
+            if let Some(target) = self.selected_collection {
+                self.transfer_papers(
+                    &DragPapers {
+                        paper_ids: self.clipboard_paper_ids.clone(),
+                        source_collection: None,
+                    },
+                    target,
+                    true,
+                );
+            }
+        }
+    }
+
+    // A child section can also display papers from deeper descendants.
+    // Only remove a link we can identify without guessing between folders.
+    fn move_sources(&self, papers: &DragPapers, source: i64) -> Result<HashMap<i64, i64>, String> {
+        let subtree: HashSet<_> = self
+            .collection_tree(Some(source))
+            .into_iter()
+            .map(|(_, c)| c.id)
+            .collect();
+        let mut sources = HashMap::new();
+        let mut query = self
+            .db
+            .prepare("SELECT collection_id FROM paper_collections WHERE paper_id=?1")
+            .map_err(|e| e.to_string())?;
+        for id in &papers.paper_ids {
+            let links = query
+                .query_map([id], |r| r.get::<_, i64>(0))
+                .map_err(|e| e.to_string())?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(|e| e.to_string())?;
+            let mut nested = links.iter().filter(|c| subtree.contains(c));
+            let actual = if links.contains(&source) {
+                source
+            } else {
+                let Some(&only) = nested.next() else {
+                    return Err("文献归属已变化，请重新选择".into());
+                };
+                if nested.next().is_some() {
+                    return Err("文献同时归属多个子合集，请进入具体合集移动".into());
+                }
+                only
+            };
+            sources.insert(*id, actual);
+        }
+        Ok(sources)
+    }
+    pub(super) fn remove_membership(&mut self, papers: &DragPapers) -> Result<(), String> {
+        let source = papers.source_collection.ok_or("请在合集中选择文献")?;
+        let removed = self.move_sources(papers, source)?;
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        for (id, col) in &removed {
+            tx.execute(
+                "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                params![id, col],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        if removed.is_empty() {
+            return Err("文献未直接归属此合集".into());
+        }
+        if let Some(p) = self.selected.as_mut() {
+            p.collection_ids.retain(|id| Some(id) != removed.get(&p.id));
+        }
+        self.selected_ids.retain(|id| !removed.contains_key(id));
+        self.pending_moves.push(PendingMove::Local {
+            target: None,
+            removed,
+            added: vec![],
+        });
+        self.reload()
+    }
+
+    pub(super) fn undo_move(&mut self) -> Result<(), String> {
+        match self.pending_moves.last() {
+            None => return Ok(()),
+            Some(PendingMove::Group(original, target)) => {
+                let mut current =
+                    database::shared::paper(&self.db, &original.group_id, &original.id)?
+                        .ok_or("文献已不存在")?;
+                if current.folder_id != *target || current.deleted_at.is_some() {
+                    return Err("请等待群组同步，或检查文献是否已被再次移动".into());
+                }
+                current.folder_id = original.folder_id.clone();
+                let group = current.group_id.clone();
+                self.submit_group(
+                    &group,
+                    crate::collab::protocol::SyncPayload::PaperUpsert { paper: current },
+                )?;
+            }
+            Some(PendingMove::Local {
+                target,
+                removed,
+                added,
+            }) => {
+                let tx = self.db.transaction().map_err(|e| e.to_string())?;
+                for (id, source) in removed {
+                    tx.execute("INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",params![id,source]).map_err(|e|e.to_string())?;
+                }
+                for id in added {
+                    tx.execute(
+                        "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                        params![id, target],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                tx.commit().map_err(|e| e.to_string())?;
+                if let Some(p) = &mut self.selected {
+                    if added.contains(&p.id) {
+                        p.collection_ids.retain(|c| Some(*c) != *target);
+                    }
+                    if let Some(source) = removed.get(&p.id) {
+                        if !p.collection_ids.contains(source) {
+                            p.collection_ids.push(*source);
+                        }
+                    }
+                }
+            }
+        }
+        self.pending_moves.pop();
+        self.reload()?;
+        self.set_notice(NoticeKind::Success, "已撤销移动");
+        Ok(())
+    }
+    pub(super) fn transfer_papers(&mut self, papers: &DragPapers, target: i64, paste: bool) {
+        if let Err(e) = self.link_papers(papers, target, paste) {
+            self.set_notice(NoticeKind::Error, e);
+        }
+    }
+
+    fn link_papers(&mut self, papers: &DragPapers, target: i64, paste: bool) -> Result<(), String> {
+        let src = papers.source_collection.filter(|&id| id != target);
+        let sources = src
+            .map(|s| self.move_sources(papers, s))
+            .transpose()?
+            .unwrap_or_default();
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let mut added = Vec::new();
+        let mut removed = HashMap::new();
+        let mut linked = Vec::new();
+        for &id in &papers.paper_ids {
+            if !tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM papers WHERE id=?1 AND deleted_at IS NULL)",
+                    [id],
+                    |r| r.get::<_, bool>(0),
+                )
+                .map_err(|e| e.to_string())?
+            {
+                continue;
+            }
+            if tx
+                .execute(
+                    "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id) VALUES(?1,?2)",
+                    params![id, target],
+                )
+                .map_err(|e| e.to_string())?
+                > 0
+            {
+                added.push(id);
+            }
+            if let Some(&source) = sources.get(&id).filter(|&&s| s != target) {
+                if tx
+                    .execute(
+                        "DELETE FROM paper_collections WHERE paper_id=?1 AND collection_id=?2",
+                        params![id, source],
+                    )
+                    .map_err(|e| e.to_string())?
+                    > 0
+                {
+                    removed.insert(id, source);
+                }
+            }
+            linked.push(id);
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        if !removed.is_empty() {
+            self.selected_ids.retain(|id| !removed.contains_key(id));
+            self.pending_moves.push(PendingMove::Local {
+                target: Some(target),
+                removed,
+                added,
+            });
+        }
+        let first = *linked.first().ok_or("没有可用的文献")?;
+        if paste {
+            self.search.clear();
+            self.status_filter = None;
+            self.tag_filter = None;
+            self.show_trash = false;
+            self.show_recent = false;
+            self.show_duplicates = false;
+            self.collapsed_paper_groups.remove(&(target, target));
+        }
+        self.reload()?;
+        if paste {
+            self.selected = self.papers.iter().find(|p| p.id == first).cloned();
+            self.scroll_to_paper_id = Some(first);
+            self.annotation_page = self.selected.as_ref().map_or(1, |p| p.current_page.max(1));
+            self.load_annotations(first)?;
+        } else if let Some(p) = &mut self.selected {
+            if linked.contains(&p.id) {
+                p.collection_ids
+                    .retain(|id| Some(id) != sources.get(&p.id) || *id == target);
+                if !p.collection_ids.contains(&target) {
+                    p.collection_ids.push(target);
+                }
+            }
+        }
+        let verb = if paste {
+            "粘贴"
+        } else if src.is_some() {
+            "移动"
+        } else {
+            "复制"
+        };
+        self.set_notice(
+            NoticeKind::Success,
+            format!(
+                "已{verb} {} 篇文献到「{}」",
+                linked.len(),
+                self.collection_full_path(target)
+            ),
+        );
+        Ok(())
+    }
+
+    pub(super) fn scan_duplicates(&mut self) -> Result<(), String> {
+        let scope = self.selected_collection.map_or_else(
+            || "全部文献".to_string(),
+            |id| self.collection_full_path(id),
+        );
+        let groups = self.duplicate_groups().map_err(|e| e.to_string())?;
+        self.dedup_plan = None;
+        if groups.is_empty() {
+            self.set_notice(NoticeKind::Info, "当前目录及子目录未发现重复文献");
+        } else {
+            self.dedup_plan = Some(DedupPlan { scope, groups });
+        }
+        Ok(())
+    }
+
+    fn duplicate_groups(&self) -> rusqlite::Result<Vec<Vec<i64>>> {
+        // Visit the most complete records first, breaking ties by creation time.
+        let mut stmt = self.db.prepare("WITH RECURSIVE scope(id) AS (
+            SELECT ?1 UNION SELECT c.id FROM collections c JOIN scope s ON c.parent_id=s.id
+        ) SELECT id,coalesce(file_hash,''),doi,title FROM papers p
+        WHERE deleted_at IS NULL AND (?1 IS NULL OR EXISTS (
+            SELECT 1 FROM paper_collections pc WHERE pc.paper_id=p.id AND collection_id IN (SELECT id FROM scope)))
+        ORDER BY ((trim(pdf_path)!='') + (trim(doi)!='') + (trim(title)!='') + (trim(authors)!='')
+            + (trim(year)!='') + (trim(journal)!='') + (trim(abstract_text)!='') + (trim(notes)!='')
+            + (trim(volume)!='') + (trim(issue)!='') + (trim(pages)!='')) DESC, created_at DESC, id DESC")?;
+        let mut rows = stmt.query([self.selected_collection])?;
+        let mut owners = HashMap::new();
+        let mut edges: HashMap<i64, Vec<i64>> = HashMap::new();
+        let mut order = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get::<_, i64>(0)?;
+            order.push(id);
+            for column in 1..=3 {
+                let raw = row.get::<_, String>(column)?;
+                if raw.trim().is_empty() {
+                    continue;
+                }
+                let key = if column == 1 {
+                    raw
+                } else {
+                    raw.trim().to_lowercase()
+                };
+                if let Some(other) = owners.insert((column, key), id) {
+                    edges.entry(other).or_default().push(id);
+                    edges.entry(id).or_default().push(other);
+                }
+            }
+        }
+        let mut groups = Vec::new();
+        for id in order {
+            if !edges.contains_key(&id) {
+                continue;
+            }
+            let mut pending = vec![id];
+            let mut group = Vec::new();
+            while let Some(next) = pending.pop() {
+                if let Some(neighbors) = edges.remove(&next) {
+                    group.push(next);
+                    pending.extend(neighbors);
+                }
+            }
+            groups.push(group);
+        }
+        Ok(groups)
+    }
+
+    pub(super) fn confirm_dedup(&mut self) -> Result<(), String> {
+        let Some(plan) = self.dedup_plan.take() else {
+            return Ok(());
+        };
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        let mut removed = HashSet::new();
+        for group in plan.groups {
+            let keep = group[0];
+            for &id in &group[1..] {
+                tx.execute(
+                    "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id)
+                    SELECT ?1,collection_id FROM paper_collections WHERE paper_id=?2",
+                    params![keep, id],
+                )
+                .map_err(|e| e.to_string())?;
+                tx.execute("UPDATE papers SET deleted_at=CURRENT_TIMESTAMP WHERE id=?1 AND deleted_at IS NULL",[id]).map_err(|e|e.to_string())?;
+                removed.insert(id);
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        self.selected_ids.retain(|id| !removed.contains(id));
+        self.clipboard_paper_ids.retain(|id| !removed.contains(id));
+        self.reload()?;
+        if let Some(selected) = &mut self.selected {
+            if removed.contains(&selected.id) {
+                self.selected = None;
+            } else if let Some(updated) = self.papers.iter().find(|p| p.id == selected.id) {
+                selected.collection_ids = updated.collection_ids.clone();
+            }
+        }
+        self.set_notice(
+            NoticeKind::Success,
+            format!("已将 {} 篇重复文献移入回收站", removed.len()),
+        );
+        Ok(())
     }
 
     pub(super) fn batch_set_status(&mut self, status: &str) -> Result<(), String> {
@@ -534,45 +947,18 @@ impl PaperApp {
         self.reload()
     }
 
-    pub(super) fn add_subcollection(&mut self, parent_id: Option<i64>, raw_name: &str) -> Result<(), String> {
+    pub(super) fn add_subcollection(
+        &mut self,
+        parent_id: Option<i64>,
+        raw_name: &str,
+    ) -> Result<(), String> {
         let name = raw_name.trim();
         if name.is_empty() {
             return Ok(());
         }
-        let stored_name = if let Some(pid) = parent_id {
-            // Avoid UNIQUE(name) collision across different parents by disambiguating if needed.
-            let exists_other: bool = self
-                .db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM collections WHERE name=?1 AND COALESCE(parent_id, -1) != ?2)",
-                    params![name, pid],
-                    |r| r.get(0),
-                )
-                .unwrap_or(false);
-            if exists_other {
-                let parent_name = self
-                    .collections
-                    .iter()
-                    .find(|c| c.id == pid)
-                    .map(|c| c.name.as_str())
-                    .unwrap_or("");
-                if parent_name.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{parent_name} / {name}")
-                }
-            } else {
-                name.to_owned()
-            }
-        } else {
-            name.to_owned()
-        };
-        self.db
-            .execute(
-                "INSERT OR IGNORE INTO collections (name, parent_id) VALUES (?1, ?2)",
-                params![stored_name, parent_id],
-            )
-            .map_err(|e| e.to_string())?;
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        database::organize::ensure_segment(&tx, parent_id, name, None)?;
+        tx.commit().map_err(|e| e.to_string())?;
         if let Some(pid) = parent_id {
             self.expanded_collections.insert(pid);
         }
@@ -580,15 +966,37 @@ impl PaperApp {
     }
 
     pub(super) fn collection_display_name(&self, col: &Collection) -> String {
-        if let Some(pid) = col.parent_id {
-            if let Some(parent) = self.collections.iter().find(|c| c.id == pid) {
-                let prefix = format!("{} / ", parent.name);
-                if let Some(stripped) = col.name.strip_prefix(&prefix) {
-                    return stripped.to_owned();
+        let Some(pid) = col.parent_id else {
+            return col.name.clone();
+        };
+        let mut name = col.name.as_str();
+        if let Some(parent) = self.collections.iter().find(|c| c.id == pid) {
+            if let Some(rest) = name.strip_prefix(&parent.name) {
+                if let Some(short) = rest.trim_start().strip_prefix(['/', '-']) {
+                    name = short;
                 }
             }
         }
-        col.name.clone()
+        name.rsplit(" / ").next().unwrap_or(name).trim().to_owned()
+    }
+
+    /// Walk the descendants in sidebar order, starting at depth zero.
+    pub(super) fn collection_tree(&self, parent: Option<i64>) -> Vec<(usize, &Collection)> {
+        let mut children = HashMap::<_, Vec<_>>::new();
+        for col in self.collections.iter().rev() {
+            children.entry(col.parent_id).or_default().push(col);
+        }
+        let mut stack = vec![(0, parent)];
+        let mut tree = Vec::new();
+        while let Some((depth, id)) = stack.last().copied() {
+            if let Some(col) = children.get_mut(&id).and_then(Vec::pop) {
+                tree.push((depth, col));
+                stack.push((depth + 1, Some(col.id)));
+            } else {
+                stack.pop();
+            }
+        }
+        tree
     }
 
     pub(super) fn collection_full_path(&self, id: i64) -> String {
@@ -627,16 +1035,41 @@ impl PaperApp {
                 .find(|c| c.id == cid)
                 .and_then(|c| c.parent_id);
         }
-        self.db
-            .execute(
-                "UPDATE collections SET parent_id=?1 WHERE id=?2",
-                params![new_parent, id],
-            )
-            .map_err(|e| e.to_string())?;
+        let col = self
+            .collections
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or("合集不存在")?;
+        let leaf = self.collection_display_name(col);
+        self.update_collection_path(id, new_parent, &leaf)?;
         if let Some(pid) = new_parent {
             self.expanded_collections.insert(pid);
         }
         self.reload()
+    }
+
+    fn update_collection_path(
+        &mut self,
+        id: i64,
+        parent: Option<i64>,
+        leaf: &str,
+    ) -> Result<(), String> {
+        let mut changes = vec![(id, parent, leaf.to_owned())];
+        changes.extend(
+            self.collection_tree(Some(id))
+                .into_iter()
+                .map(|(_, c)| (c.id, c.parent_id, self.collection_display_name(c))),
+        );
+        let tx = self.db.transaction().map_err(|e| e.to_string())?;
+        for (cid, pid, leaf) in changes {
+            let name = database::organize::collection_name(&tx, pid, &leaf)?;
+            tx.execute(
+                "UPDATE collections SET name=?1,parent_id=?2 WHERE id=?3",
+                params![name, pid, cid],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub(super) fn rename_collection(&mut self, id: i64, name: &str) -> Result<(), String> {
@@ -644,12 +1077,13 @@ impl PaperApp {
         if name.is_empty() {
             return Ok(());
         }
-        self.db
-            .execute(
-                "UPDATE collections SET name=?1 WHERE id=?2",
-                params![name, id],
-            )
-            .map_err(|e| e.to_string())?;
+        let parent = self
+            .collections
+            .iter()
+            .find(|c| c.id == id)
+            .ok_or("合集不存在")?
+            .parent_id;
+        self.update_collection_path(id, parent, name)?;
         self.rename_collection_id = None;
         self.reload()
     }
@@ -702,12 +1136,68 @@ impl PaperApp {
         self.reload()
     }
 
+    fn saved_paper(&self, id: i64) -> Option<&Paper> {
+        self.papers
+            .iter()
+            .chain(self.hidden_original.iter())
+            .find(|p| p.id == id)
+    }
+
+    pub(super) fn locate_selected(&mut self) -> Result<(), String> {
+        let Some(id) = self.selected.as_ref().map(|p| p.id) else {
+            return Ok(());
+        };
+        let trash: bool = self
+            .db
+            .query_row(
+                "SELECT deleted_at IS NOT NULL FROM papers WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let original = self.saved_paper(id).ok_or("找不到这篇文献")?;
+        let target = if trash {
+            None
+        } else {
+            self.selected_collection
+                .filter(|cid| original.collection_ids.contains(cid))
+                .or_else(|| original.collection_ids.first().copied())
+        };
+        self.search.clear();
+        self.tag_filter = None;
+        self.status_filter = None;
+        self.show_trash = trash;
+        self.show_duplicates = false;
+        self.show_recent = false;
+        self.selected_collection = target;
+        self.sidebar_collapsed = false;
+        if let Some(cid) = target {
+            self.sidebar_collections_open = true;
+            self.collapsed_paper_groups.remove(&(cid, cid));
+            let mut parent = self
+                .collections
+                .iter()
+                .find(|c| c.id == cid)
+                .and_then(|c| c.parent_id);
+            while let Some(pid) = parent {
+                self.expanded_collections.insert(pid);
+                parent = self
+                    .collections
+                    .iter()
+                    .find(|c| c.id == pid)
+                    .and_then(|c| c.parent_id);
+            }
+        }
+        self.reload()?;
+        self.scroll_to_paper_id = Some(id);
+        Ok(())
+    }
     pub(super) fn selected_is_dirty(&self) -> bool {
         let Some(sel) = &self.selected else {
             return false;
         };
-        let Some(orig) = self.papers.iter().find(|p| p.id == sel.id) else {
-            return true;
+        let Some(orig) = self.saved_paper(sel.id) else {
+            return false;
         };
         sel.title != orig.title
             || sel.authors != orig.authors
@@ -722,8 +1212,12 @@ impl PaperApp {
             || sel.tags != orig.tags
             || sel.notes != orig.notes
             || sel.abstract_text != orig.abstract_text
-            || sel.current_page != orig.current_page
-            || sel.collection_ids != orig.collection_ids
+            || sel.current_page.max(1) != orig.current_page.max(1)
+            || sel.collection_ids.len() != orig.collection_ids.len()
+            || !sel
+                .collection_ids
+                .iter()
+                .all(|id| orig.collection_ids.contains(id))
     }
 
     pub(super) fn load_annotations(&mut self, paper_id: i64) -> Result<(), String> {

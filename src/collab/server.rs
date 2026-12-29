@@ -36,11 +36,7 @@ pub(super) struct HubState {
 }
 
 impl HubState {
-    pub(super) fn open(
-        group: GroupInfo,
-        owner_id: String,
-        root: PathBuf,
-    ) -> Result<Self, String> {
+    pub(super) fn open(group: GroupInfo, owner_id: String, root: PathBuf) -> Result<Self, String> {
         let store = HubStore::open(&root, group, owner_id)?;
         let (tx, _) = broadcast::channel(512);
         Ok(Self {
@@ -365,13 +361,30 @@ fn broadcast_presence(state: &HubState, inner: &HubInner) {
             .cmp(&b.user_name)
             .then(a.user_id.cmp(&b.user_id))
     });
-    let _ = state.tx.send(Arc::new(WsMessage::Presence { members }));
+    let admins = inner.store.admins().ok();
+    let _ = state
+        .tx
+        .send(Arc::new(WsMessage::Presence { members, admins }));
 }
 
 fn submit(state: &HubState, member: &OnlineMember, msg: WsMessage) -> Option<WsMessage> {
     let mut inner = state.inner.lock().unwrap();
     let uid = &member.user_id;
     match msg {
+        WsMessage::SetAdmin {
+            request_id,
+            user_id,
+            rights,
+        } => {
+            let name = inner
+                .members
+                .get(&user_id)
+                .map(|(_, m)| m.user_name.as_str());
+            if let Err(reason) = inner.store.set_admin(uid, &user_id, name, rights) {
+                return Some(WsMessage::Rejected { request_id, reason });
+            }
+            broadcast_presence(state, &inner);
+        }
         WsMessage::Submit {
             request_id,
             payload,

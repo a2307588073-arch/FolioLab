@@ -12,6 +12,9 @@ impl PaperApp {
             return;
         };
         let title = match &dialog {
+            Dialog::Admins { .. } => "管理员权限",
+            Dialog::DeleteFolder(_) => "删除文件夹",
+            Dialog::RenamePaper(..) => "修改文献标题",
             Dialog::GroupNickname { .. } => {
                 if zh {
                     "修改本群用户名"
@@ -26,7 +29,11 @@ impl PaperApp {
                     .find(|g| &g.id == id)
                     .is_some_and(|g| matches!(g.role.as_str(), "host" | "cloud_host"));
                 if is_owner {
-                    if zh { "解散群组" } else { "Dissolve group" }
+                    if zh {
+                        "解散群组"
+                    } else {
+                        "Dissolve group"
+                    }
                 } else if zh {
                     "退出群组"
                 } else {
@@ -71,6 +78,70 @@ impl PaperApp {
                 ui.set_width(425.);
                 ui.add_space(6.);
                 match &mut dialog{
+                    Dialog::Admins{group,selected}=>{
+                        if let Some(admins)=self.lan.admins.get(group){
+                            let mut users=std::collections::BTreeMap::new();
+                            for (id,admin) in admins{users.insert(id.clone(),format!("{}（离线）",admin.name));}
+                            for member in self.lan.members.get(group).into_iter().flatten(){
+                                if member.user_id!=self.identity.user_id{users.insert(member.user_id.clone(),member.user_name.clone());}
+                            }
+                            ui.weak("选择在线成员设为管理员。已任命的管理员离线后仍可修改或撤销权限。");
+                            if users.is_empty(){ui.label("暂无可选成员");}
+                            egui::ScrollArea::vertical().max_height(150.).show(ui,|ui|{
+                                for (id,name) in &users{
+                                    let role=if admins.contains_key(id){"管理员"}else{"成员"};
+                                    let label=format!("{name}  ·  {role}  ·  {}",id.chars().take(8).collect::<String>());
+                                    if ui.selectable_label(selected.as_ref().is_some_and(|s|&s.0==id),label).clicked(){
+                                        *selected=Some((id.clone(),admins.get(id).map(|g|g.rights).unwrap_or_default()));
+                                    }
+                                }
+                            });
+                            if let Some((user,rights))=selected{
+                                ui.separator();
+                                ui.strong(users.get(user).map(String::as_str).unwrap_or("该成员已离线"));
+                                ui.checkbox(&mut rights.folders,"管理文件夹（重命名、移动、删除）");
+                                ui.checkbox(&mut rights.edit,"修改他人文献标题、移动他人文献");
+                                ui.checkbox(&mut rights.trash,"移入回收站和恢复他人文献");
+                                ui.checkbox(&mut rights.purge,"彻底删除回收站中的他人文献");
+                                ui.checkbox(&mut rights.moderate,"删除他人的共享批注");
+                                ui.weak("仅群主能分配权限和解散群组。");
+                                let assigned=admins.contains_key(user);
+                                ui.horizontal(|ui|{
+                                    let save=primary_button_state(ui,p,if assigned{"保存权限"}else{"设为管理员"},*rights!=Default::default() && users.contains_key(user),Some("请至少选择一项权限"),None).clicked();
+                                    let revoke=assigned && danger_button(ui,p,"撤销管理员").clicked();
+                                    if save||revoke{
+                                        let msg=crate::collab::protocol::WsMessage::SetAdmin{request_id:Uuid::new_v4().to_string(),user_id:user.clone(),rights:save.then_some(*rights)};
+                                        match self.lan.send(group,&msg){
+                                            Ok(())=>done=true,
+                                            Err(e)=>self.set_notice(NoticeKind::Error,e),
+                                        }
+                                    }
+                                });
+                            }
+                        }else{
+                            ui.label("请确认群组已连接，且群组服务器已更新到支持管理员权限的版本。");
+                        }
+                    }
+                    Dialog::DeleteFolder(f)=>{
+                        ui.label(format!("删除「{}」？",f.name));
+                        ui.label(format!("文献和子文件夹会保留并移到「{}」。",folder_label(&self.lan.folders,f.parent_id.as_deref())));
+                        ui.horizontal(|ui|{
+                            if danger_button(ui,p,"确认删除文件夹").clicked(){
+                                f.deleted_at=Some(now());
+                                self.submit_notice(&f.group_id,SyncPayload::FolderUpsert{folder:f.clone()});
+                                done=true;
+                            }
+                            if ui.button("取消").clicked(){done=true;}
+                        });
+                    }
+                    Dialog::RenamePaper(paper,title)=>{
+                        ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(1024));
+                        if primary_button_state(ui,p,"保存",!title.trim().is_empty() && title.trim()!=paper.title,None,None).clicked(){
+                            paper.title=title.trim().to_owned();
+                            self.submit_notice(&paper.group_id,SyncPayload::PaperUpsert{paper:(**paper).clone()});
+                            done=true;
+                        }
+                    }
                     Dialog::GroupNickname { group_id, name } => {
                         let gname = self
                             .groups
@@ -368,11 +439,11 @@ impl PaperApp {
                                     }
                                 });
                                 ui.add_space(4.);
-                                if primary_button(ui, p, "一键复制邀请信息（发给同学）")
+                                if primary_button(ui, p, "一键复制邀请信息")
                                     .clicked()
                                 {
                                     let invite = format!(
-                                        "FolioLab 共读群组「{}」\n服务器地址：{}\n邀请码（PIN）：{}",
+                                        "FolioLab 共读群组「{}」\n服务器地址：{}\n邀请码：{}",
                                         g.name, share_addr, g.pin
                                     );
                                     ctx.copy_text(invite);
@@ -440,11 +511,15 @@ impl PaperApp {
                         if primary_button_state(ui,p,"保存",!name.trim().is_empty(),None,None).clicked(){
                             let folder=GroupFolder{id:id.clone().unwrap_or_else(||Uuid::new_v4().to_string()),
                                 group_id:group.clone(),parent_id:parent.clone(),name:name.trim().to_owned(),sort_order:0,updated_at:now(),deleted_at:None};
+                            if id.is_none() {
+                                self.lan.collapsed_roots.remove(group);
+                                self.lan.tree_collapsed=false;
+                            }
                             self.submit_notice(group,SyncPayload::FolderUpsert{folder});done=true;
                         }
                     }
-                    Dialog::Share{paper,group,folder}=>{
-                        ui.label(egui::RichText::new(&paper.title).strong());
+                    Dialog::Share{papers,group,folder}=>{
+                        ui.label(egui::RichText::new(format!("共享 {} 篇文献",papers.len())).strong());
                         ui.weak("会共享 PDF 与文献元数据。私人笔记、标签和个人批注保留在本机。");
                         ui.add_space(8.);
                         let label=self.groups.iter().find(|g|&g.id==group).map_or("选择群组",|g|g.name.as_str());
@@ -458,7 +533,9 @@ impl PaperApp {
                         });
                         ui.add_space(8.);
                         if primary_button_state(ui,p,"共享论文",self.lan.online.contains(group),Some("请先连接该群组"),None).clicked(){
-                            self.upload_pdf(group,folder.clone(),paper.pdf_path.clone().into(),Some((**paper).clone()));
+                            for paper in papers.drain(..) {
+                                self.upload_pdf(group,folder.clone(),paper.pdf_path.clone().into(),Some(paper));
+                            }
                             done=true;
                         }
                     }

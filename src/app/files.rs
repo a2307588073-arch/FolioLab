@@ -74,7 +74,8 @@ impl PaperApp {
         if !papers_dir.exists() {
             return;
         }
-        let Ok(mut stmt) = db.prepare("SELECT id, title, pdf_path FROM papers WHERE pdf_path != ''")
+        let Ok(mut stmt) =
+            db.prepare("SELECT id, title, pdf_path FROM papers WHERE pdf_path != ''")
         else {
             return;
         };
@@ -275,7 +276,17 @@ impl PaperApp {
             )
             .optional()
             .map_err(|e| e.to_string())?;
-        if exists.is_some() {
+        if let Some(id) = exists {
+            if let (Some(target), Some(_)) = (collection, group_meta) {
+                return db
+                    .execute(
+                        "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id)
+                    SELECT id,?2 FROM papers WHERE id=?1 AND deleted_at IS NULL",
+                        params![id, target],
+                    )
+                    .map(|n| n > 0)
+                    .map_err(|e| e.to_string());
+            }
             return Ok(false);
         }
 
@@ -287,7 +298,8 @@ impl PaperApp {
         let clean_name: String = filename
             .chars()
             .map(|c| {
-                if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+                if c.is_control()
+                    || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
                 {
                     '_'
                 } else {

@@ -139,6 +139,30 @@ pub(crate) struct SyncEvent {
     pub payload: SyncPayload,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Permissions {
+    pub folders: bool,
+    pub edit: bool,
+    pub trash: bool,
+    pub purge: bool,
+    pub moderate: bool,
+}
+impl Permissions {
+    pub const ALL: Self = Self {
+        folders: true,
+        edit: true,
+        trash: true,
+        purge: true,
+        moderate: true,
+    };
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct AdminGrant {
+    pub name: String,
+    pub rights: Permissions,
+}
+pub(crate) type Admins = std::collections::HashMap<String, AdminGrant>;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind")]
 pub(crate) enum WsMessage {
@@ -158,6 +182,13 @@ pub(crate) enum WsMessage {
     /// Live presence broadcast of online group members.
     Presence {
         members: Vec<OnlineMember>,
+        #[serde(default)]
+        admins: Option<Admins>,
+    },
+    SetAdmin {
+        request_id: String,
+        user_id: String,
+        rights: Option<Permissions>,
     },
     /// Client updates its current reading paper/page.
     PresenceReport {

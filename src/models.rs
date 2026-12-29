@@ -52,6 +52,15 @@ pub(crate) enum SortOrder {
     YearNewest,
     RecentlyAdded,
     Rating,
+    TitleDesc,
+    Authors,
+    AuthorsDesc,
+    YearOldest,
+    Journal,
+    JournalDesc,
+    Status,
+    StatusDesc,
+    RatingAsc,
 }
 
 /// Normalized rectangle on a PDF page (`0.0..=1.0` relative to page width & height)

@@ -46,6 +46,56 @@ impl eframe::App for PaperApp {
 }
 
 impl PaperApp {
+    fn search_field(
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        text: &mut String,
+        expanded: &mut bool,
+        hint: &str,
+    ) {
+        let clicked = icon_button(ui, Icon::Search, p.muted, p.surface_card, None, 26.)
+            .on_hover_text(hint)
+            .clicked();
+        if clicked {
+            *expanded = !*expanded;
+            if !*expanded {
+                text.clear();
+            }
+        }
+        if *expanded || !text.is_empty() {
+            let width = (ui.available_width() - 320.).clamp(62., 290.);
+            let response = ui.add(
+                egui::TextEdit::singleline(text)
+                    .hint_text(hint)
+                    .desired_width(width),
+            );
+            if clicked {
+                response.request_focus();
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (response.lost_focus() && text.is_empty())
+            {
+                text.clear();
+                *expanded = false;
+            }
+        }
+    }
+
+    fn workspace_buttons(&mut self, ui: &mut egui::Ui, p:&ThemePalette, is_zh:bool) {
+        use crate::theme::Workspace;
+        let current = if self.lan.active.is_some() { Workspace::Groups } else { Workspace::Library };
+        match crate::theme::workspace_buttons(ui,p,is_zh,Some(current)) {
+            Some(Workspace::Library) => self.lan.personal(),
+            Some(Workspace::Groups) => self.go_to_group(),
+            None => {}
+        }
+        if icon_button(ui,Icon::PanelLeft{open:!self.sidebar_collapsed},
+            if self.sidebar_collapsed {p.muted} else {p.ink},p.surface_card,None,28.)
+            .on_hover_text(match (is_zh,self.sidebar_collapsed){
+                (true,true)=>"展开左侧边栏",(true,false)=>"收起左侧边栏",
+                (false,true)=>"Show sidebar",(false,false)=>"Hide sidebar",
+            }).clicked(){ self.sidebar_collapsed=!self.sidebar_collapsed; }
+    }
     pub(super) fn draw_frame(&mut self, ctx: &egui::Context) {
         crate::theme::handle_window_resize_edges(ctx);
         let title = tr(self.language, "window_title");
@@ -126,6 +176,7 @@ impl PaperApp {
         self.poll_update(ctx);
         self.invitation_bar(ctx, &p, is_zh);
         self.poll_reader_open(ctx);
+        self.draw_detached(ctx, &p, is_zh);
         if self.reader.is_some() && !self.reader_hidden {
             if self.ai.job.is_some() {
                 egui::TopBottomPanel::bottom("reading_ai_status").show(ctx, |ui| {
@@ -165,6 +216,9 @@ impl PaperApp {
                 self.notice = error;
             }
         }
+        if self.lan.active.is_none() {
+            self.paper_shortcuts(ctx);
+        }
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let dropped_paths: Vec<PathBuf> = dropped
             .into_iter()
@@ -194,6 +248,34 @@ impl PaperApp {
             self.details_panel(ctx, p, is_zh);
         }
         self.status_bar(ctx, p, is_zh);
+        if let Some(change) = self.pending_moves.last() {
+            let label = match change {
+                PendingMove::Local {
+                    removed, target, ..
+                } => format!(
+                    "已移动 {} 篇 → {}",
+                    removed.len(),
+                    self.collections
+                        .iter()
+                        .find(|c| Some(c.id) == *target)
+                        .map_or_else(|| "文库".to_owned(), |c| self.collection_display_name(c))
+                ),
+                PendingMove::Group(p, _) => format!("群组移动 · {}", p.title),
+            };
+            egui::TopBottomPanel::bottom("move_review").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("确认").clicked() {
+                        self.pending_moves.pop();
+                    }
+                    if ui.button("撤销").clicked() {
+                        if let Err(e) = self.undo_move() {
+                            self.set_notice(NoticeKind::Error, e);
+                        }
+                    }
+                    ui.add(egui::Label::new(label).truncate());
+                });
+            });
+        }
         if self.lan.active.is_some() {
             self.group_library(ctx, &p, is_zh);
         } else {
