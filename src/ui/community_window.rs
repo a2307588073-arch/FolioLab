@@ -87,7 +87,7 @@ impl PaperApp {
                             .inner_margin(egui::Margin::symmetric(16, 7)),
                     )
                     .show(child, |ui| {
-                        ui.horizontal_centered(|ui| {
+                        crate::theme::row_centered(ui, 28.0, |ui| {
                             ui.label(egui::RichText::new(&msg).size(TEXT_SM).color(fg));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -124,7 +124,7 @@ impl PaperApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             if self.community.editing_nickname {
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.community.nickname_draft)
                                             .desired_width((ui.available_width() - 56.0).max(60.0)),
@@ -146,7 +146,7 @@ impl PaperApp {
                                     }
                                 });
                             } else {
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     let (dot, _) = ui.allocate_exact_size(
                                         egui::vec2(10.0, 10.0),
                                         egui::Sense::hover(),
@@ -336,7 +336,7 @@ impl PaperApp {
                                             .color(cp.ink),
                                     );
                                     ui.add_space(6.0);
-                                    ui.horizontal_centered(|ui| {
+                                    crate::theme::row_centered(ui, 28.0, |ui| {
                                         ui.label(
                                             egui::RichText::new(&post.author_name)
                                                 .size(TEXT_SM)
@@ -418,7 +418,7 @@ impl PaperApp {
                 .inner_margin(egui::Margin::symmetric(16, 14))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
-                        ui.horizontal_centered(|ui| {
+                        crate::theme::row_centered(ui, 28.0, |ui| {
                             ui.label("名称");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.community.new_pool_title)
@@ -431,7 +431,7 @@ impl PaperApp {
                             );
                         });
                         ui.add_space(6.0);
-                        ui.horizontal_centered(|ui| {
+                        crate::theme::row_centered(ui, 28.0, |ui| {
                             ui.label("高校");
                             ui.add(
                                 egui::TextEdit::singleline(&mut self.community.new_pool_uni)
@@ -444,7 +444,7 @@ impl PaperApp {
                             );
                         });
                         ui.add_space(8.0);
-                        ui.horizontal_centered(|ui| {
+                        crate::theme::row_centered(ui, 28.0, |ui| {
                             ui.checkbox(
                                 &mut self.community.new_pool_campus_only,
                                 "仅本校已认证成员可见",
@@ -469,7 +469,7 @@ impl PaperApp {
         }
 
         // Search + visibility filter + tag filter strip
-        ui.horizontal_centered(|ui| {
+        crate::theme::row_centered(ui, 28.0, |ui| {
             ui.label("搜索");
             ui.add(
                 egui::TextEdit::singleline(&mut self.community.pool_search).desired_width(200.0),
@@ -582,7 +582,7 @@ impl PaperApp {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.vertical(|ui| {
-                                                ui.horizontal_centered(|ui| {
+                                                crate::theme::row_centered(ui, 28.0, |ui| {
                                                     let (ic, _) = ui.allocate_exact_size(
                                                         egui::vec2(14.0, 14.0),
                                                         egui::Sense::hover(),
@@ -820,7 +820,7 @@ impl PaperApp {
                                                         .color(p.ink),
                                                 );
                                                 ui.add_space(3.0);
-                                                ui.horizontal_centered(|ui| {
+                                                crate::theme::row_centered(ui, 28.0, |ui| {
                                                     ui.label(
                                                         egui::RichText::new(format!(
                                                             "{} · {}",
@@ -946,7 +946,7 @@ impl PaperApp {
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.vertical(|ui| {
-                                                ui.horizontal_centered(|ui| {
+                                                crate::theme::row_centered(ui, 28.0, |ui| {
                                                     ui.label(
                                                         egui::RichText::new(&c.author_name)
                                                             .size(TEXT_XS)
@@ -1004,7 +1004,7 @@ impl PaperApp {
                                     ui.add_space(4.0);
                                 }
                                 ui.add_space(6.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(
                                             &mut self.community.pool_comment_draft,
@@ -1067,7 +1067,7 @@ impl PaperApp {
         // Separate Blog Composer view (Item 15: Markdown mode + Plain text mode + file attachments)
         if self.community.blog_sub_tab == BlogSubTab::Compose {
             ui.vertical(|ui| {
-                ui.horizontal_centered(|ui| {
+                crate::theme::row_centered(ui, 28.0, |ui| {
                     ui.label("标题");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.community.new_post_title)
@@ -1080,7 +1080,7 @@ impl PaperApp {
                     );
                 });
                 ui.add_space(8.0);
-                ui.horizontal_centered(|ui| {
+                crate::theme::row_centered(ui, 28.0, |ui| {
                     ui.label("编辑模式");
                     if ui
                         .selectable_label(self.community.new_post_is_markdown, "Markdown")
@@ -1143,7 +1143,7 @@ impl PaperApp {
                     egui::TextEdit::multiline(&mut self.community.new_post_body),
                 );
                 ui.add_space(10.0);
-                ui.horizontal_centered(|ui| {
+                crate::theme::row_centered(ui, 28.0, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_button(ui, p, "发布").clicked() {
                             let uid = self.identity.user_id.clone();
@@ -1217,7 +1217,7 @@ impl PaperApp {
                                                         .color(p.ink),
                                                 );
                                                 ui.add_space(4.0);
-                                                ui.horizontal_centered(|ui| {
+                                                crate::theme::row_centered(ui, 28.0, |ui| {
                                                     ui.label(
                                                         egui::RichText::new(&post.author_name)
                                                             .size(TEXT_XS)
@@ -1306,7 +1306,7 @@ impl PaperApp {
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label(
                                         egui::RichText::new(&post.title)
                                             .size(20.0)
@@ -1330,7 +1330,7 @@ impl PaperApp {
                                     );
                                 });
                                 ui.add_space(6.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label(
                                         egui::RichText::new(&post.author_name)
                                             .size(TEXT_SM)
@@ -1420,7 +1420,7 @@ impl PaperApp {
 
                                 // Bottom icon action bar (Item 18: icons for Like & Comment!)
                                 ui.add_space(16.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     if icon_button(
                                         ui,
                                         Icon::Heart,
@@ -1482,7 +1482,7 @@ impl PaperApp {
                                             .show(ui, |ui| {
                                                 ui.set_width(ui.available_width());
                                                 ui.vertical(|ui| {
-                                                    ui.horizontal_centered(|ui| {
+                                                    crate::theme::row_centered(ui, 28.0, |ui| {
                                                         ui.label(
                                                             egui::RichText::new(&c.author_name)
                                                                 .size(TEXT_SM)
@@ -1541,7 +1541,7 @@ impl PaperApp {
                                 // Comment composer
                                 ui.add_space(8.0);
                                 if let Some(target_author) = self.community.reply_to_author.clone() {
-                                    ui.horizontal_centered(|ui| {
+                                    crate::theme::row_centered(ui, 28.0, |ui| {
                                         ui.colored_label(
                                             p.primary,
                                             format!("回复 @{target_author}"),
@@ -1562,7 +1562,7 @@ impl PaperApp {
                                     self.community.focus_comment_input = false;
                                 }
                                 ui.add_space(6.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
@@ -1608,7 +1608,7 @@ impl PaperApp {
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.vertical(|ui| {
-                                    ui.horizontal_centered(|ui| {
+                                    crate::theme::row_centered(ui, 28.0, |ui| {
                                         crate::theme::status_pill(
                                             ui,
                                             if entry.kind == "blog" { "博客" } else { "文库池" },
@@ -1757,7 +1757,7 @@ impl PaperApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label(
                                         egui::RichText::new("通道 1 · .edu.cn 教育邮箱认证")
                                             .size(TEXT_MD)
@@ -1786,7 +1786,7 @@ impl PaperApp {
                                     .color(p.muted),
                                 );
                                 ui.add_space(10.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label("教育邮箱");
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -1803,7 +1803,7 @@ impl PaperApp {
                                     ui.colored_label(p.primary, &self.community.edu_sent_hint);
                                 }
                                 ui.add_space(8.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label("验证码　");
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -1821,7 +1821,7 @@ impl PaperApp {
                                 egui::CollapsingHeader::new("SMTP 发信配置（真实发送邮件）")
                                     .id_salt("edu_smtp_cfg")
                                     .show(ui, |ui| {
-                                        ui.horizontal_centered(|ui| {
+                                        crate::theme::row_centered(ui, 28.0, |ui| {
                                             ui.label("SMTP 主机");
                                             ui.add(
                                                 egui::TextEdit::singleline(
@@ -1838,7 +1838,7 @@ impl PaperApp {
                                             );
                                         });
                                         ui.add_space(6.0);
-                                        ui.horizontal_centered(|ui| {
+                                        crate::theme::row_centered(ui, 28.0, |ui| {
                                             ui.label("发信账号");
                                             ui.add(
                                                 egui::TextEdit::singleline(
@@ -1870,7 +1870,7 @@ impl PaperApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label(
                                         egui::RichText::new("通道 2 · 校友邀请码")
                                             .size(TEXT_MD)
@@ -1891,7 +1891,7 @@ impl PaperApp {
                                     }
                                 });
                                 ui.add_space(10.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label("邀请码　");
                                     ui.add(
                                         egui::TextEdit::singleline(
@@ -1905,7 +1905,7 @@ impl PaperApp {
                                     }
                                 });
                                 ui.add_space(10.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label("签发次数");
                                     ui.add(
                                         egui::DragValue::new(
@@ -1931,7 +1931,7 @@ impl PaperApp {
                                 if !self.community.endorse_codes.is_empty() {
                                     ui.add_space(8.0);
                                     for rec in self.community.endorse_codes.clone() {
-                                        ui.horizontal_centered(|ui| {
+                                        crate::theme::row_centered(ui, 28.0, |ui| {
                                             ui.label(
                                                 egui::RichText::new(&rec.code)
                                                     .monospace()
@@ -1982,7 +1982,7 @@ impl PaperApp {
                                     .color(p.muted),
                                 );
                                 ui.add_space(10.0);
-                                ui.horizontal_centered(|ui| {
+                                crate::theme::row_centered(ui, 28.0, |ui| {
                                     ui.label("高校");
                                     ui.add(
                                         egui::TextEdit::singleline(

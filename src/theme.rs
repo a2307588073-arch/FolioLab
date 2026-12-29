@@ -1973,6 +1973,21 @@ pub(crate) fn ctx_menu_sep(ui: &mut egui::Ui, p: &ThemePalette) {
     );
 }
 
+/// Fixed-height vertically-centered horizontal row.
+/// Unlike `ui.horizontal_centered`, this NEVER expands to consume the parent's full remaining height.
+pub(crate) fn row_centered<R>(
+    ui: &mut egui::Ui,
+    height: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
+    ui.allocate_ui_with_layout(
+        egui::vec2(ui.available_width(), height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        add_contents,
+    )
+    .inner
+}
+
 /// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).
 pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE
