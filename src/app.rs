@@ -647,6 +647,52 @@ impl PaperApp {
                 self.group_nicknames = map;
             }
         }
+        if let Some(raw) = self.get_pref("community_win_pos") {
+            if let Some((xs, ys)) = raw.split_once(',') {
+                if let (Ok(x), Ok(y)) = (xs.trim().parse::<f32>(), ys.trim().parse::<f32>()) {
+                    self.community.last_pos = Some(egui::pos2(x, y));
+                }
+            }
+        }
+        if let Some(raw) = self.get_pref("community_win_size") {
+            if let Some((ws, hs)) = raw.split_once(',') {
+                if let (Ok(w), Ok(h)) = (ws.trim().parse::<f32>(), hs.trim().parse::<f32>()) {
+                    if w >= 600.0 && h >= 420.0 {
+                        self.community.last_size = Some(egui::vec2(w, h));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn saved_main_window_rect(&self) -> (Option<[f32; 2]>, Option<[f32; 2]>) {
+        let pos = self.get_pref("main_win_pos").and_then(|raw| {
+            let (xs, ys) = raw.split_once(',')?;
+            Some([xs.trim().parse::<f32>().ok()?, ys.trim().parse::<f32>().ok()?])
+        });
+        let size = self.get_pref("main_win_size").and_then(|raw| {
+            let (ws, hs) = raw.split_once(',')?;
+            let (w, h) = (ws.trim().parse::<f32>().ok()?, hs.trim().parse::<f32>().ok()?);
+            (w >= 900.0 && h >= 600.0).then_some([w, h])
+        });
+        (pos, size)
+    }
+
+    pub(super) fn persist_main_window_rect(&self, ctx: &egui::Context) {
+        ctx.input(|i| {
+            let vp = i.viewport();
+            if vp.maximized.unwrap_or(false) || vp.minimized.unwrap_or(false) {
+                return;
+            }
+            if let Some(outer) = vp.outer_rect {
+                self.set_pref("main_win_pos", &format!("{},{}", outer.min.x, outer.min.y));
+            }
+            if let Some(inner) = vp.inner_rect {
+                if inner.width() >= 900.0 && inner.height() >= 600.0 {
+                    self.set_pref("main_win_size", &format!("{},{}", inner.width(), inner.height()));
+                }
+            }
+        });
     }
 
     fn save_prefs(&self) {

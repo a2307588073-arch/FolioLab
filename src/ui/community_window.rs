@@ -50,19 +50,31 @@ impl PaperApp {
 
         ctx.show_viewport_immediate(vp_id, builder, |child, _| {
             if child.input(|i| i.viewport().close_requested()) {
+                if let Some(pos) = self.community.last_pos {
+                    self.set_pref("community_win_pos", &format!("{},{}", pos.x, pos.y));
+                }
+                if let Some(sz) = self.community.last_size {
+                    self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
+                }
                 self.community.open = false;
                 self.community.applied_theme = None;
+                self.community.open_frames = 0;
                 return;
             }
-            // Remember last moved window position & size (Item 5)
-            child.input(|i| {
-                if let Some(outer) = i.viewport().outer_rect {
-                    self.community.last_pos = Some(outer.min);
-                }
-                if let Some(inner) = i.viewport().inner_rect {
-                    self.community.last_size = Some(inner.size());
-                }
-            });
+            // Wait 3 frames before recording outer_rect so initial OS placement never overwrites saved pos
+            self.community.open_frames = self.community.open_frames.saturating_add(1);
+            if self.community.open_frames >= 3 {
+                child.input(|i| {
+                    if let Some(outer) = i.viewport().outer_rect {
+                        self.community.last_pos = Some(outer.min);
+                    }
+                    if let Some(inner) = i.viewport().inner_rect {
+                        if inner.width() >= 400.0 && inner.height() >= 300.0 {
+                            self.community.last_size = Some(inner.size());
+                        }
+                    }
+                });
+            }
             // Cache theme per viewport to eliminate multi-monitor drag lag (Item 1)
             let cp = if self.community.applied_theme != Some((dark, accent)) {
                 self.community.applied_theme = Some((dark, accent));

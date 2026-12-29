@@ -143,6 +143,15 @@ impl PaperApp {
         }
     }
     pub(super) fn draw_frame(&mut self, ctx: &egui::Context) {
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.persist_main_window_rect(ctx);
+            if let Some(pos) = self.community.last_pos {
+                self.set_pref("community_win_pos", &format!("{},{}", pos.x, pos.y));
+            }
+            if let Some(sz) = self.community.last_size {
+                self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
+            }
+        }
         crate::theme::handle_window_resize_edges(ctx);
         let title = tr(self.language, "window_title");
         if self.applied_window_title != title {

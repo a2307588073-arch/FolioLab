@@ -38,11 +38,15 @@ fn main() -> eframe::Result<()> {
         eprintln!("Could not open the local library: {error}");
         std::process::exit(1);
     });
+    let (saved_pos, saved_size) = app.saved_main_window_rect();
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1440.0, 900.0])
+        .with_inner_size(saved_size.unwrap_or([1440.0, 900.0]))
         .with_min_inner_size([1040.0, 680.0])
         .with_decorations(false)
         .with_transparent(false);
+    if let Some(pos) = saved_pos {
+        viewport = viewport.with_position(pos);
+    }
     if let Some(icon) = load_window_icon() {
         viewport = viewport.with_icon(icon);
     }
