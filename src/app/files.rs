@@ -277,11 +277,11 @@ impl PaperApp {
             .optional()
             .map_err(|e| e.to_string())?;
         if let Some(id) = exists {
-            if let (Some(target), Some(_)) = (collection, group_meta) {
+            if let Some(target) = collection {
                 return db
                     .execute(
                         "INSERT OR IGNORE INTO paper_collections(paper_id,collection_id)
-                    SELECT id,?2 FROM papers WHERE id=?1 AND deleted_at IS NULL",
+                         SELECT id,?2 FROM papers WHERE id=?1 AND deleted_at IS NULL",
                         params![id, target],
                     )
                     .map(|n| n > 0)

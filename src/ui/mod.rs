@@ -77,6 +77,43 @@ impl PaperApp {
 
     fn workspace_buttons(&mut self, ui: &mut egui::Ui, p:&ThemePalette, is_zh:bool) {
         use crate::theme::Workspace;
+        // 1. App Logo first
+        let (logo_rect, logo_resp) =
+            ui.allocate_exact_size(egui::vec2(26., 26.), egui::Sense::click());
+        paint_icon(
+            ui.painter(),
+            egui::Rect::from_center_size(logo_rect.center(), egui::vec2(18., 18.)),
+            Icon::Logo,
+            p.primary,
+        );
+        if logo_resp
+            .on_hover_text("FolioLab")
+            .clicked()
+        {
+            self.lan.personal();
+        }
+        // 2. Sidebar collapse toggle right next to Logo
+        if icon_button(
+            ui,
+            Icon::PanelLeft {
+                open: !self.sidebar_collapsed,
+            },
+            if self.sidebar_collapsed { p.muted } else { p.ink },
+            p.surface_card,
+            None,
+            28.,
+        )
+        .on_hover_text(match (is_zh, self.sidebar_collapsed) {
+            (true, true) => "展开左侧边栏",
+            (true, false) => "收起左侧边栏",
+            (false, true) => "Show sidebar",
+            (false, false) => "Hide sidebar",
+        })
+        .clicked()
+        {
+            self.sidebar_collapsed = !self.sidebar_collapsed;
+        }
+        // 3. Workspace switchers: Library, Groups, Public Community
         let current = if self.lan.active.is_some() { Workspace::Groups } else { Workspace::Library };
         match crate::theme::workspace_buttons(ui,p,is_zh,Some(current)) {
             Some(Workspace::Library) => self.lan.personal(),
@@ -92,9 +129,9 @@ impl PaperApp {
             28.,
         )
         .on_hover_text(if is_zh {
-            "公开文库与学术博客（独立窗口）"
+            "公开文库与博客（独立窗口）"
         } else {
-            "Public Library & Academic Blog (Standalone Window)"
+            "Public Library & Blog (Window)"
         })
         .clicked()
         {
@@ -104,12 +141,6 @@ impl PaperApp {
                 self.community.reload_local(&uid);
             }
         }
-        if icon_button(ui,Icon::PanelLeft{open:!self.sidebar_collapsed},
-            if self.sidebar_collapsed {p.muted} else {p.ink},p.surface_card,None,28.)
-            .on_hover_text(match (is_zh,self.sidebar_collapsed){
-                (true,true)=>"展开左侧边栏",(true,false)=>"收起左侧边栏",
-                (false,true)=>"Show sidebar",(false,false)=>"Hide sidebar",
-            }).clicked(){ self.sidebar_collapsed=!self.sidebar_collapsed; }
     }
     pub(super) fn draw_frame(&mut self, ctx: &egui::Context) {
         crate::theme::handle_window_resize_edges(ctx);
@@ -350,7 +381,7 @@ impl PaperApp {
         self.group_dialogs(ctx, &p, is_zh);
         self.ai_windows(ctx, &p, is_zh);
         if self.maintenance.is_some()
-            || self.reader.is_some()
+            || (self.reader.is_some() && !self.reader_hidden)
             || self.open_rx.is_some()
             || self.import_rx.is_some()
             || self.ai.job.is_some()

@@ -171,11 +171,23 @@ impl HubStore {
         }
         if let Some(rights) = rights {
             let old = self.admins()?;
-            let name = name
-                .or_else(|| old.get(user).map(|a| a.name.as_str()))
-                .ok_or("请等该成员上线后再任命。")?;
+            let fallback_name: Option<String> = name
+                .map(str::to_owned)
+                .or_else(|| old.get(user).map(|a| a.name.clone()))
+                .or_else(|| {
+                    self.db
+                        .query_row(
+                            "SELECT uploaded_by_name FROM group_papers WHERE uploaded_by_id=?1 AND uploaded_by_name != '' ORDER BY updated_at DESC LIMIT 1",
+                            [user],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()
+                });
+            let resolved_name = fallback_name.unwrap_or_else(|| user.to_owned());
             let json = serde_json::to_string(&rights).map_err(|e| e.to_string())?;
-            self.db.execute("INSERT INTO hub_admins VALUES(?1,?2,?3) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,rights=excluded.rights",params![user,name,json]).map_err(sql)?;
+            self.db.execute("INSERT INTO hub_admins VALUES(?1,?2,?3) ON CONFLICT(user_id) DO UPDATE SET name=excluded.name,rights=excluded.rights",params![user,resolved_name,json]).map_err(sql)?;
         } else {
             self.db
                 .execute("DELETE FROM hub_admins WHERE user_id=?1", [user])

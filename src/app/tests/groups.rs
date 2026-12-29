@@ -761,7 +761,7 @@ fn root_folder_and_admin_buttons_work_from_child_directory() {
         assert!(!app.lan.tree_collapsed);
     }
     let collapsed = app.sidebar_collapsed;
-    for (x, group_active) in [(26., false), (60., true)] {
+    for (x, group_active) in [(92., false), (126., true)] {
         frame(&mut app, &ctx, vec![]);
         for pressed in [true, false] {
             frame(&mut app, &ctx, pointer(egui::pos2(x, 21.), pressed));

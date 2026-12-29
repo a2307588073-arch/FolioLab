@@ -68,6 +68,7 @@ enum SettingsTab {
     General,
     Reader,
     Profile,
+    Verification,
     WordCraft,
     EndNote,
     Ai,

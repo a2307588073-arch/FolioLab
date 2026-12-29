@@ -16,7 +16,8 @@ use uuid::Uuid;
 pub(in crate::app) enum Dialog {
     Admins {
         group: String,
-        selected: Option<(String, Permissions)>,
+        selected: Option<(String, Permissions, String, String)>,
+        known: std::collections::BTreeMap<String, String>,
     },
     DeleteFolder(GroupFolder),
     RenamePaper(Box<GroupPaper>, String),
@@ -93,6 +94,7 @@ pub(super) struct Lan {
     pub search: String,
     pub search_open: bool,
     pub last_group: Option<String>,
+    pub member_roles: HashMap<(String, String), (String, String)>,
     pub admins: HashMap<String, Admins>,
     pub folders: Vec<GroupFolder>,
     pub papers: Vec<GroupPaper>,
@@ -213,7 +215,21 @@ impl PaperApp {
             .map(|a| a.rights)
             .unwrap_or_default()
     }
+    pub(super) fn save_member_roles(&self) {
+        // JSON object keys cannot be tuples. Store the entries as pairs instead.
+        let entries: Vec<_> = self.lan.member_roles.iter().collect();
+        if let Ok(json) = serde_json::to_string(&entries) {
+            self.set_pref("group_member_roles", &json);
+        }
+    }
+
     pub(super) fn resume_groups(&mut self) {
+        type RoleEntry = ((String, String), (String, String));
+        if let Some(entries) = self.get_pref("group_member_roles")
+            .and_then(|raw| serde_json::from_str::<Vec<RoleEntry>>(&raw).ok())
+        {
+            self.lan.member_roles = entries.into_iter().collect();
+        }
         for g in self.groups.clone() {
             if g.role == "host" {
                 self.start_group(g, false);

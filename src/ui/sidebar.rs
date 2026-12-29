@@ -1,4 +1,14 @@
+use super::paper_list::centered_row;
 use super::*;
+
+fn focus_collection_input(response: &egui::Response, parent: Option<i64>) {
+    let key = egui::Id::new("focus_new_collection");
+    if response.ctx.data_mut(|d| d.get_temp::<Option<i64>>(key)) == Some(parent) {
+        response.ctx.data_mut(|d| d.remove::<Option<i64>>(key));
+        response.request_focus();
+        response.scroll_to_me(Some(egui::Align::Center));
+    }
+}
 
 impl PaperApp {
     pub(super) fn sidebar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
@@ -53,7 +63,7 @@ impl PaperApp {
                                 .as_ref()
                                 .map(|info| info.tag_name.clone());
                             if let Some(tag) = update_tag {
-                                ui.horizontal(|ui| {
+                                centered_row(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let badge_text = if is_zh { "有新版本" } else { "Update" };
                                     let badge_galley = ui.painter().layout_no_wrap(
@@ -764,7 +774,7 @@ impl PaperApp {
                                         }
                                     });
                                     if self.rename_collection_id == Some(collection.id) {
-                                        ui.horizontal(|ui| {
+                                        centered_row(ui, |ui| {
                                             ui.add_space(indent + 12.0);
                                             ui.add(
                                                 egui::TextEdit::singleline(
@@ -789,19 +799,16 @@ impl PaperApp {
                                         });
                                     }
                                     if self.new_subcollection_parent == Some(collection.id) {
-                                        ui.horizontal(|ui| {
+                                        centered_row(ui, |ui| {
                                             ui.add_space(indent + 16.0);
+                                            ui.label(if is_zh { "子合集" } else { "Child" });
                                             let te = ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.new_subcollection_name,
                                                 )
-                                                .desired_width((panel_w - indent - 84.0).max(50.0))
-                                                .hint_text(if is_zh {
-                                                    "子合集名称…"
-                                                } else {
-                                                    "Sub-collection…"
-                                                }),
+                                                .desired_width((panel_w - indent - 146.0).max(50.0)),
                                             );
+                                            focus_collection_input(&te, Some(collection.id));
                                             let enter = te.lost_focus()
                                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                             if ui.small_button("+").clicked() || enter {
@@ -823,18 +830,19 @@ impl PaperApp {
                                     }
                                 }
                                 ui.add_space(6.0);
-                                ui.horizontal(|ui| {
+                                centered_row(ui, |ui| {
+                                    ui.label(if is_zh { "合集" } else { "New" });
                                     let te = ui
                                         .add(
                                             egui::TextEdit::singleline(&mut self.new_collection)
-                                                .desired_width((panel_w - 46.0).max(60.0))
-                                                .hint_text("..."),
+                                                .desired_width((panel_w - 96.0).max(60.0)),
                                         )
                                         .on_hover_text(if is_zh {
                                             "新建合集"
                                         } else {
                                             "New collection"
                                         });
+                                    focus_collection_input(&te, None);
                                     let enter = te.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                     if icon_button(
@@ -891,7 +899,7 @@ impl PaperApp {
                                 for tag in self.tags.clone() {
                                     let active = self.lan.active.is_none()
                                         && self.tag_filter.as_deref() == Some(&tag.name);
-                                    let response = ui.horizontal(|ui| {
+                                    let response = centered_row(ui, |ui| {
                                         let (dot, _) = ui.allocate_exact_size(
                                             egui::vec2(8.0, 8.0),
                                             egui::Sense::hover(),
@@ -919,7 +927,7 @@ impl PaperApp {
                                             .color(p.muted),
                                         );
                                         ui.add_space(4.0);
-                                        ui.horizontal(|ui| {
+                                        centered_row(ui, |ui| {
                                             ui.spacing_mut().item_spacing.x = 6.0;
                                             for (zh_name, en_name, hex) in [
                                                 ("陶土红", "Terracotta", "#CC785C"),
@@ -1010,7 +1018,7 @@ impl PaperApp {
                                         self.show_duplicates = false;
                                     }
                                     if self.rename_tag_id == Some(tag.id) {
-                                        ui.horizontal(|ui| {
+                                        centered_row(ui, |ui| {
                                             ui.add(
                                                 egui::TextEdit::singleline(
                                                     &mut self.rename_tag_name,

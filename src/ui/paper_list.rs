@@ -1,5 +1,14 @@
 use super::*;
 
+// Bound the row height so centering never consumes the remaining panel.
+pub(super) fn centered_row<R>(ui: &mut egui::Ui, content: impl FnOnce(&mut egui::Ui) -> R) -> egui::InnerResponse<R> {
+    let size = egui::vec2(ui.available_width(), 28.);
+    ui.allocate_ui_with_layout(size, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+        ui.spacing_mut().interact_size.y = 28.;
+        content(ui)
+    })
+}
+
 mod selection;
 use selection::SelectionArea;
 enum ListRow {
@@ -382,6 +391,95 @@ impl PaperApp {
             "Batch actions"
         });
     }
+    pub(super) fn pool_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, paper: &Paper) {
+        let zh = self.language == Language::Chinese;
+        ui.menu_button(if zh { "上传到公开文库池…" } else { "Share to public pool…" }, |ui| {
+            crate::theme::apply_context_menu_style(ui, p);
+            let mut chosen = None;
+            let mut empty = true;
+            for pool in self.community.pools.iter().filter(|pool| self.community.can_access_pool(pool)) {
+                empty = false;
+                if ui.button(&pool.title).clicked() {
+                    chosen = Some((pool.id.clone(), pool.title.clone()));
+                }
+            }
+            if empty {
+                ui.weak(if zh { "暂无可用文库池" } else { "No accessible pools" });
+            }
+            if let Some((id, title)) = chosen {
+                self.community.contribute_paper_to_pool(&id, paper, &self.identity.user_id, &self.identity.user_name);
+                if let Some((false, reason)) = &self.community.feedback {
+                    self.set_notice(NoticeKind::Error, reason.clone());
+                } else {
+                    self.set_notice(NoticeKind::Success, if zh { format!("已分享到「{title}」") } else { format!("Shared to {title}") });
+                }
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn library_background_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
+        use crate::theme::ctx_menu_item;
+        crate::theme::apply_context_menu_style(ui, p);
+        if ctx_menu_item(ui, p, if zh { "导入 PDF" } else { "Import PDF" }, None, true).clicked() {
+            self.import_pdfs();
+            ui.close_menu();
+        }
+        let parent = self.selected_collection;
+        let label = match (parent.is_some(), zh) {
+            (true, true) => "新建子合集",
+            (true, false) => "New sub-collection",
+            (false, true) => "新建合集",
+            (false, false) => "New collection",
+        };
+        if ctx_menu_item(ui, p, label, None, true).clicked() {
+            self.sidebar_collapsed = false;
+            self.sidebar_collections_open = true;
+            self.new_subcollection_parent = parent;
+            if let Some(id) = parent {
+                self.new_subcollection_name.clear();
+                let mut current = Some(id);
+                for _ in 0..self.collections.len() {
+                    let Some(cid) = current else { break };
+                    self.expanded_collections.insert(cid);
+                    current = self.collections.iter().find(|c| c.id == cid).and_then(|c| c.parent_id);
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("focus_new_collection"), parent));
+            ui.close_menu();
+        }
+        ui.separator();
+        let paste = if zh { "粘贴" } else { "Paste" };
+        let can_paste = !self.clipboard_paper_ids.is_empty();
+        if parent.is_none() && can_paste {
+            ui.menu_button(format!("{paste}    Ctrl+V"), |ui| {
+                crate::theme::apply_context_menu_style(ui, p);
+                let targets: Vec<_> = self.collection_tree(None).into_iter()
+                    .map(|(_, c)| (c.id, self.collection_full_path(c.id))).collect();
+                if targets.is_empty() {
+                    ui.weak(if zh { "请先新建合集" } else { "Create a collection first" });
+                }
+                for (id, name) in targets {
+                    if ui.button(name).clicked() {
+                        self.paste_papers_to(id);
+                        ui.close_menu();
+                    }
+                }
+            });
+        } else if ctx_menu_item(ui, p, paste, Some("Ctrl+V"), can_paste).clicked() {
+            if let Some(id) = parent {
+                self.paste_papers_to(id);
+            }
+            ui.close_menu();
+        }
+        if ctx_menu_item(ui, p, if zh { "撤销" } else { "Undo" }, Some("Ctrl+Z"), !self.pending_moves.is_empty()).clicked() {
+            if let Err(e) = self.undo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+            ui.close_menu();
+        }
+    }
+
     pub(super) fn paper_list(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Central warm-ivory paper table
         egui::CentralPanel::default()
@@ -409,7 +507,7 @@ impl PaperApp {
                 };
                 ui.style_mut().spacing.scroll.floating = true;
                 let compact=ui.available_width()<560.;
-                ui.horizontal(|ui| {
+                centered_row(ui, |ui| {
                     ui.vertical(|ui| {
                         let collection_title;
                         let view_title = if self.show_trash {
@@ -446,7 +544,7 @@ impl PaperApp {
                                 .find(|c| c.id == cid)
                                 .and_then(|c| c.parent_id);
                             let full_path = self.collection_full_path(cid);
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 if compact_button(
                                     ui,
                                     &p,
@@ -657,7 +755,7 @@ impl PaperApp {
                         .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             ui.set_min_width((avail_w - 16.).max(0.));
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 self.folder_checkbox(ui,&p,is_zh);
 
                                 let mut header_cols: Vec<(&'static str, f32, bool)> =
@@ -865,7 +963,7 @@ impl PaperApp {
                                         ("status", &mut self.table_columns.show_status),
                                         ("rating", &mut self.table_columns.show_rating),
                                     ] {
-                                        ui.horizontal(|ui| {
+                                        centered_row(ui, |ui| {
                                             let cb = clean_checkbox(ui, &p, *flag, false);
                                             let lbl = ui.add(
                                                 egui::Label::new(
@@ -914,6 +1012,11 @@ impl PaperApp {
                     );
                     ui.add_space(4.);
                 }
+                // Register first so row and header interactions take precedence.
+                if !self.show_trash && !self.show_duplicates && !self.show_recent {
+                    ui.interact(ui.available_rect_before_wrap(), ui.id().with("library_background"), egui::Sense::click())
+                        .context_menu(|ui| self.library_background_menu(ui, &p, is_zh));
+                }
                 let groups = self.grouped_paper_rows(is_zh);
                 if self.papers.is_empty() && groups.is_none() {
                     ui.add_space(48.0);
@@ -934,7 +1037,7 @@ impl PaperApp {
                             .color(p.muted),
                         );
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
+                        centered_row(ui, |ui| {
                             ui.add_space((ui.available_width() - 260.0).max(0.0) * 0.5);
                             if primary_button(ui, &p, &format!("+ {}", tr(self.language, "import")))
                                 .clicked()
@@ -1062,7 +1165,7 @@ impl PaperApp {
                                         if checkbox.clicked(){
                                             self.click_paper(paper.id,source,groups.as_deref(),modifiers,true);
                                         }
-                                        let cells = ui.horizontal(|ui| {
+                                        let cells = centered_row(ui, |ui| {
                                             let status = match paper.reading_status.as_str() {
                                                 "To read" => "status_to_read",
                                                 "Reading" => "status_reading",
@@ -1541,6 +1644,9 @@ impl PaperApp {
                             }
                             response.context_menu(|ui| {
                                 crate::theme::apply_context_menu_style(ui, &p);
+                                if !self.show_trash {
+                                    self.pool_menu(ui, &p, &paper);
+                                }
                                 if !self.show_trash
                                     && !paper.pdf_path.is_empty()
                                     && crate::theme::ctx_menu_item(

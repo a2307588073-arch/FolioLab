@@ -1,3 +1,4 @@
+use super::paper_list::centered_row;
 use super::group_library::folder_label;
 use super::*;
 use crate::app::lan::Dialog;
@@ -88,27 +89,89 @@ impl PaperApp {
                 ui.separator();
                 ui.add_space(10.);
                 match &mut dialog{
-                    Dialog::Admins{group,selected}=>{
-                        if let Some(admins)=self.lan.admins.get(group){
-                            let mut users=std::collections::BTreeMap::new();
-                            for (id,admin) in admins{users.insert(id.clone(),format!("{}（离线）",admin.name));}
-                            for member in self.lan.members.get(group).into_iter().flatten(){
-                                if member.user_id!=self.identity.user_id{users.insert(member.user_id.clone(),member.user_name.clone());}
+                    Dialog::Admins { group, selected, known } => {
+                        let admins = self.lan.admins.get(group).cloned().unwrap_or_default();
+                        let users = known;
+                        for paper in self.lan.papers.iter().filter(|p| &p.group_id == group) {
+                            users.entry(paper.uploaded_by_id.clone()).or_insert_with(|| paper.uploaded_by_name.clone());
+                        }
+                        for (id, grant) in &admins {
+                            users.insert(id.clone(), grant.name.clone());
+                        }
+                        for (gid, id) in self.lan.member_roles.keys() {
+                            if gid == group {
+                                users.entry(id.clone()).or_insert_with(|| id.clone());
                             }
-                            ui.weak("选择在线成员设为管理员。已任命的管理员离线后仍可修改或撤销权限。");
-                            if users.is_empty(){ui.label("暂无可选成员");}
-                            egui::ScrollArea::vertical().max_height(150.).show(ui,|ui|{
-                                for (id,name) in &users{
-                                    let role=if admins.contains_key(id){"管理员"}else{"成员"};
-                                    let label=format!("{name}  ·  {role}  ·  {}",id.chars().take(8).collect::<String>());
-                                    if ui.selectable_label(selected.as_ref().is_some_and(|s|&s.0==id),label).clicked(){
-                                        *selected=Some((id.clone(),admins.get(id).map(|g|g.rights).unwrap_or_default()));
+                        }
+                        users.insert(self.identity.user_id.clone(), self.identity.user_name.clone());
+                        let mut online = std::collections::HashSet::new();
+                        for m in self.lan.members.get(group).into_iter().flatten() {
+                            online.insert(m.user_id.clone());
+                            users.insert(m.user_id.clone(), m.user_name.clone());
+                        }
+                        if self.lan.online.contains(group) {
+                            online.insert(self.identity.user_id.clone());
+                        }
+                        egui::ScrollArea::vertical().max_height(150.).show(ui, |ui| {
+                            for (id, name) in users.iter() {
+                                let role = if id == &self.identity.user_id { "群主" }
+                                    else if admins.contains_key(id) { "管理员" } else { "成员" };
+                                let label = format!("{name}  ·  {role}  ·  {}", id.chars().take(8).collect::<String>());
+                                centered_row(ui, |ui| {
+                                    if online.contains(id) {
+                                        ui.colored_label(p.success, "在线");
+                                    } else {
+                                        ui.weak("离线");
+                                    }
+                                    let saved = self.lan.member_roles.get(&(group.clone(), id.clone()));
+                                    if ui.selectable_label(selected.as_ref().is_some_and(|s| &s.0 == id), label).on_hover_text(id).clicked() {
+                                        let rights = admins.get(id).map(|g| g.rights).unwrap_or_default();
+                                        let (title, color) = saved.cloned().unwrap_or_else(|| (String::new(), "#D97706".into()));
+                                        *selected = Some((id.clone(), rights, title, color));
+                                    }
+                                    if let Some((title, color)) = saved {
+                                        ui.colored_label(parse_hex_color(color), title);
+                                    }
+                                });
+                            }
+                        });
+                        if let Some((user, rights, title, color)) = selected {
+                            ui.separator();
+                            ui.strong(users.get(user).map(String::as_str).unwrap_or("该成员已离线"));
+                            centered_row(ui, |ui| {
+                                ui.label("专属头衔（本机）");
+                                ui.add(egui::TextEdit::singleline(title).char_limit(10).desired_width(112.));
+                                for preset in ["老师", "导师", "助教", "组长"] {
+                                    if ui.button(preset).clicked() {
+                                        *title = preset.into();
                                     }
                                 }
                             });
-                            if let Some((user,rights))=selected{
-                                ui.separator();
-                                ui.strong(users.get(user).map(String::as_str).unwrap_or("该成员已离线"));
+                            centered_row(ui, |ui| {
+                                ui.label("颜色");
+                                for hex in ["#D97706", "#2563EB", "#7C3AED", "#059669", "#DC2626"] {
+                                    let mark = if color == hex { "✓" } else { " " };
+                                    let swatch = egui::Button::new(egui::RichText::new(mark).color(egui::Color32::WHITE))
+                                        .fill(parse_hex_color(hex)).min_size(egui::vec2(24., 24.));
+                                    if ui.add(swatch).on_hover_text(hex).clicked() {
+                                        *color = hex.into();
+                                    }
+                                }
+                                let key = (group.clone(), user.clone());
+                                let save = ui.add_enabled(!title.trim().is_empty(), egui::Button::new("保存头衔")).clicked();
+                                let clear = ui.add_enabled(self.lan.member_roles.contains_key(&key), egui::Button::new("清除头衔")).clicked();
+                                if save || clear {
+                                    if save {
+                                        self.lan.member_roles.insert(key, (title.trim().into(), color.clone()));
+                                    } else {
+                                        self.lan.member_roles.remove(&key);
+                                        title.clear();
+                                    }
+                                    self.save_member_roles();
+                                    self.set_notice(NoticeKind::Success, "已更新群组头衔");
+                                }
+                            });
+                            if user != &self.identity.user_id {
                                 ui.checkbox(&mut rights.folders,"管理文件夹（重命名、移动、删除）");
                                 ui.checkbox(&mut rights.edit,"修改他人文献标题、移动他人文献");
                                 ui.checkbox(&mut rights.trash,"移入回收站和恢复他人文献");
@@ -116,7 +179,7 @@ impl PaperApp {
                                 ui.checkbox(&mut rights.moderate,"删除他人的共享批注");
                                 ui.weak("仅群主能分配权限和解散群组。");
                                 let assigned=admins.contains_key(user);
-                                ui.horizontal(|ui|{
+                                centered_row(ui, |ui|{
                                     let save=primary_button_state(ui,p,if assigned{"保存权限"}else{"设为管理员"},*rights!=Default::default() && users.contains_key(user),Some("请至少选择一项权限"),None).clicked();
                                     let revoke=assigned && danger_button(ui,p,"撤销管理员").clicked();
                                     if save||revoke{
@@ -129,13 +192,13 @@ impl PaperApp {
                                 });
                             }
                         }else{
-                            ui.label("请确认群组已连接，且群组服务器已更新到支持管理员权限的版本。");
+                            ui.weak("选择成员，设置专属头衔或管理员权限。");
                         }
                     }
                     Dialog::DeleteFolder(f)=>{
                         ui.label(format!("删除「{}」？",f.name));
                         ui.label(format!("文献和子文件夹会保留并移到「{}」。",folder_label(&self.lan.folders,f.parent_id.as_deref())));
-                        ui.horizontal(|ui|{
+                        centered_row(ui, |ui|{
                             if danger_button(ui,p,"确认删除文件夹").clicked(){
                                 f.deleted_at=Some(now());
                                 self.submit_notice(&f.group_id,SyncPayload::FolderUpsert{folder:f.clone()});
@@ -145,6 +208,7 @@ impl PaperApp {
                         });
                     }
                     Dialog::RenamePaper(paper,title)=>{
+                        ui.label("文献标题");
                         ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(1024));
                         if primary_button_state(ui,p,"保存",!title.trim().is_empty() && title.trim()!=paper.title,None,None).clicked(){
                             paper.title=title.trim().to_owned();
@@ -171,7 +235,6 @@ impl PaperApp {
                         ));
                         let resp = ui.add(
                             egui::TextEdit::singleline(name)
-                                .hint_text(&self.identity.user_name)
                                 .char_limit(40)
                                 .desired_width(f32::INFINITY),
                         );
@@ -180,7 +243,7 @@ impl PaperApp {
                         ui.add_space(8.0);
                         ui.weak("仅影响你在该群组的在线列表、群聊和新建批注中显示的名称，不影响账号用户名和其他群组。");
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
+                        centered_row(ui, |ui| {
                             if primary_button(ui, p, "保存").clicked() || enter {
                                 match self.set_group_nickname(group_id, name) {
                                     Ok(()) => done = true,
@@ -214,7 +277,7 @@ impl PaperApp {
                             }
                             ui.add_space(12.0);
                             let busy = self.lan.jobs.contains_key(&format!("dissolve:{}", g.id));
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 let label = if busy {
                                     "处理中…"
                                 } else if is_owner {
@@ -240,7 +303,7 @@ impl PaperApp {
                         server_addr,
                         server_key,
                     } => {
-                        ui.horizontal(|ui| {
+                        centered_row(ui, |ui| {
                             if ui.radio(*use_cloud, "云服务器（公网推荐，免域名）").clicked() {
                                 *use_cloud = true;
                             }
@@ -252,18 +315,16 @@ impl PaperApp {
                         ui.label("群组名称");
                         ui.add(
                             egui::TextEdit::singleline(name)
-                                .hint_text("例如 视觉计算课题组")
                                 .char_limit(80)
                                 .desired_width(f32::INFINITY),
                         );
                         if *use_cloud {
                             ui.add_space(8.);
                             ui.label("云服务器地址（公网 IP:端口，默认端口 19876）");
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 let test_busy = self.lan.jobs.contains_key("health");
                                 ui.add(
                                     egui::TextEdit::singleline(server_addr)
-                                        .hint_text("例如 123.45.67.89:19876")
                                         .desired_width(310.0),
                                 );
                                 if secondary_button_state(
@@ -289,7 +350,6 @@ impl PaperApp {
                             ui.add(
                                 egui::TextEdit::singleline(server_key)
                                     .password(true)
-                                    .hint_text("选填")
                                     .desired_width(f32::INFINITY),
                             );
                             ui.add_space(6.);
@@ -345,7 +405,6 @@ impl PaperApp {
                         ui.label("服务器地址（公网 IP:19876、域名或局域网 IP）");
                         ui.add(
                             egui::TextEdit::singleline(addr)
-                                .hint_text("例如 123.45.67.89:19876")
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(4.);
@@ -354,7 +413,6 @@ impl PaperApp {
                             egui::TextEdit::singleline(pin)
                                 .password(true)
                                 .char_limit(6)
-                                .hint_text("输入 6 位数字 PIN")
                                 .desired_width(f32::INFINITY),
                         );
                         ui.weak("提示：若不写端口号将自动使用默认端口 19876。");
@@ -379,7 +437,7 @@ impl PaperApp {
                         }
                         ui.add_space(10.);
                         ui.collapsing("局域网自动发现（同路由器直连）", |ui| {
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 if self.lan.jobs.contains_key("scan") {
                                     ui.spinner();
                                     ui.weak("正在扫描局域网…");
@@ -426,7 +484,7 @@ impl PaperApp {
                                 _ => "局域网群组成员",
                             });
                             ui.separator();
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 ui.label(if is_cloud { "服务器" } else { "IP:Port" });
                                 ui.monospace(&share_addr);
                                 if compact_button(ui, p, "复制地址").clicked() {
@@ -435,7 +493,7 @@ impl PaperApp {
                                 }
                             });
                             if is_owner && !g.pin.is_empty() {
-                                ui.horizontal(|ui| {
+                                centered_row(ui, |ui| {
                                     ui.label("邀请 PIN");
                                     ui.label(
                                         egui::RichText::new(&g.pin)
@@ -483,7 +541,7 @@ impl PaperApp {
                             ui.weak(format!("已同步至事件 #{}", g.last_seq));
                             ui.add_space(6.);
                             let cur_nick = self.identity_for_group(&g.id).user_name;
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 ui.label(format!("本群用户名：{cur_nick}"));
                                 if compact_button(ui, p, "修改…").clicked() {
                                     let existing = self
@@ -517,7 +575,8 @@ impl PaperApp {
                     }
                     Dialog::Folder{group,id,parent,name}=>{
                         ui.label(format!("上级目录　{}",folder_label(&self.lan.folders,parent.as_deref())));
-                        ui.add(egui::TextEdit::singleline(name).hint_text("文件夹名称").char_limit(100).desired_width(f32::INFINITY));
+                        ui.label("文件夹名称");
+                        ui.add(egui::TextEdit::singleline(name).char_limit(100).desired_width(f32::INFINITY));
                         if primary_button_state(ui,p,"保存",!name.trim().is_empty(),None,None).clicked(){
                             let folder=GroupFolder{id:id.clone().unwrap_or_else(||Uuid::new_v4().to_string()),
                                 group_id:group.clone(),parent_id:parent.clone(),name:name.trim().to_owned(),sort_order:0,updated_at:now(),deleted_at:None};

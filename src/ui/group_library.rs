@@ -1,3 +1,4 @@
+use super::paper_list::centered_row;
 use super::*;
 use crate::app::lan::{Dialog, Download};
 use crate::collab::protocol::SyncPayload;
@@ -64,7 +65,20 @@ impl PaperApp {
                 })
                 .clicked()
         {
+            // A sidebar menu may belong to a group other than the visible library.
+            let mut known = std::collections::BTreeMap::new();
+            if self.lan.active.as_ref() != Some(&g.id) {
+                match crate::database::shared::papers(&self.db, &g.id) {
+                    Ok(papers) => {
+                        for paper in papers {
+                            known.entry(paper.uploaded_by_id).or_insert(paper.uploaded_by_name);
+                        }
+                    }
+                    Err(e) => self.set_notice(NoticeKind::Error, e),
+                }
+            }
             self.lan.dialog = Some(Dialog::Admins {
+                known,
                 group: g.id.clone(),
                 selected: None,
             });
@@ -72,7 +86,7 @@ impl PaperApp {
         }
     }
     pub(super) fn group_sidebar(&mut self, ui: &mut egui::Ui, p: &ThemePalette, zh: bool) {
-        ui.horizontal(|ui| {
+        centered_row(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.scope(|ui| {
                     let v = ui.visuals_mut();
@@ -321,7 +335,7 @@ impl PaperApp {
                                 .iter()
                                 .any(|f| f.parent_id.as_ref() == Some(&folder.id));
                             let collapsed = self.lan.collapsed_folders.contains(&key);
-                            ui.horizontal(|ui| {
+                            centered_row(ui, |ui| {
                                 if depth > 0 {
                                     ui.add_space((depth.min(5) * 10) as f32);
                                 }
@@ -700,6 +714,38 @@ impl PaperApp {
         }
     }
 
+    fn group_background_menu(&mut self, ui: &mut egui::Ui, p: &ThemePalette, group: &str, zh: bool) {
+        use crate::theme::ctx_menu_item;
+        crate::theme::apply_context_menu_style(ui, p);
+        let online = self.lan.online.contains(group);
+        if ctx_menu_item(ui, p, if zh { "上传 PDF" } else { "Upload PDF" }, None, online).clicked() {
+            self.pick_group_files();
+            ui.close_menu();
+        }
+        if ctx_menu_item(ui, p, if zh { "新建文件夹" } else { "New folder" }, None, online).clicked() {
+            self.lan.dialog = Some(Dialog::Folder {
+                group: group.into(),
+                id: None,
+                parent: self.lan.folder.clone(),
+                name: String::new(),
+            });
+            ui.close_menu();
+        }
+        ui.separator();
+        let can_paste = online && self.group_clipboard.as_ref()
+            .is_some_and(|(id, papers, _)| id == group && !papers.is_empty());
+        if ctx_menu_item(ui, p, if zh { "粘贴" } else { "Paste" }, Some("Ctrl+V"), can_paste).clicked() {
+            self.paste_group_papers(group, self.lan.folder.clone());
+            ui.close_menu();
+        }
+        if ctx_menu_item(ui, p, if zh { "撤销" } else { "Undo" }, Some("Ctrl+Z"), !self.pending_moves.is_empty()).clicked() {
+            if let Err(e) = self.undo_move() {
+                self.set_notice(NoticeKind::Error, e);
+            }
+            ui.close_menu();
+        }
+    }
+
     pub(super) fn group_library(&mut self, ctx: &egui::Context, p: &ThemePalette, zh: bool) {
         let Some(g) = self
             .groups
@@ -883,6 +929,10 @@ impl PaperApp {
                     .map(|(index, _)| index)
                     .collect();
                 ui.colored_label(p.muted, format!("{} 篇文献", display.len()));
+                if !self.lan.trash {
+                    ui.interact(ui.available_rect_before_wrap(), ui.id().with(("group_background", &g.id)), egui::Sense::click())
+                        .context_menu(|ui| self.group_background_menu(ui, p, &g.id, zh));
+                }
                 if display.is_empty() {
                     ui.add_space(56.);
                     ui.vertical_centered(|ui| {
@@ -939,7 +989,11 @@ impl PaperApp {
         let cached = Path::new(&paper.local_cached_path).is_file();
         let busy = self.lan.jobs.contains_key(&format!("pdf:{}", paper.id));
         let trash = self.lan.trash;
-        egui::Frame::NONE
+        let mine = paper.uploaded_by_id == self.identity.user_id;
+        let role = self.lan.member_roles.get(&(paper.group_id.clone(), paper.uploaded_by_id.clone())).cloned();
+        let accent = role.as_ref().map(|(_, hex)| parse_hex_color(hex)).or_else(|| mine.then_some(p.primary));
+        let zh = self.language == Language::Chinese;
+        let card = egui::Frame::NONE
             .fill(p.surface_input)
             .stroke(egui::Stroke::new(1_f32, p.hairline_soft))
             .corner_radius(8)
@@ -984,19 +1038,28 @@ impl PaperApp {
                                     &paper.year,
                                     &paper.journal,
                                     &folder,
-                                    &format!("{} 上传", paper.uploaded_by_name),
                                 ]
                                 .into_iter()
                                 .filter(|s| !s.is_empty())
                                 .collect::<Vec<_>>()
                                 .join("  ·  ");
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(caption).size(TEXT_SM).color(p.muted),
-                                    )
-                                    .truncate()
-                                    .selectable(false),
-                                );
+                                ui.allocate_ui_with_layout(egui::vec2(width, 20.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.;
+                                    let pill = |ui: &mut egui::Ui, text: &str, color: egui::Color32| {
+                                        crate::theme::status_pill(ui, text, color, color.gamma_multiply(0.10), color.gamma_multiply(0.25));
+                                    };
+                                    if mine {
+                                        pill(ui, if zh { "我上传" } else { "My upload" }, p.primary);
+                                    }
+                                    let name = if paper.uploaded_by_name.trim().is_empty() { &paper.uploaded_by_id } else { &paper.uploaded_by_name };
+                                    let limit = if width < 340. { 5 } else { 10 };
+                                    let uploader = if zh { format!("上传者 {}", shortened(name, limit)) } else { format!("By {}", shortened(name, limit)) };
+                                    ui.add(egui::Label::new(egui::RichText::new(uploader).size(TEXT_SM).color(p.ink)).selectable(false).extend());
+                                    if let Some((title, hex)) = &role {
+                                        pill(ui, &shortened(title, limit), parse_hex_color(hex));
+                                    }
+                                    ui.add(egui::Label::new(egui::RichText::new(caption).size(TEXT_SM).color(p.muted)).truncate().selectable(false));
+                                });
                             });
                         });
                         let response = ui.interact(
@@ -1012,7 +1075,7 @@ impl PaperApp {
                                 self.download_pdf(paper.clone(), Download::Read);
                             }
                         }
-                        response.clone().on_hover_text(&paper.title);
+                        response.clone().on_hover_text(format!("{}\n{} · {}", paper.title, paper.uploaded_by_name, paper.uploaded_by_id));
                         response.context_menu(|ui| {
                             crate::theme::apply_context_menu_style(ui, p);
                             if self.paper_actions(ui, p, paper, rights) {
@@ -1030,6 +1093,11 @@ impl PaperApp {
                     },
                 );
             });
+        if let Some(color) = accent {
+            let rect = card.response.rect;
+            ui.painter().vline(rect.left() + 2., rect.top() + 7. ..=rect.bottom() - 7.,
+                egui::Stroke::new(3_f32, color.gamma_multiply(0.78)));
+        }
     }
 
     fn group_trash(&mut self, paper: &GroupPaper, deleted: bool) {
@@ -1078,6 +1146,15 @@ impl PaperApp {
             self.download_pdf(paper.clone(), Download::External);
             acted = true;
         }
+        self.pool_menu(ui, p, &Paper {
+            title: paper.title.clone(),
+            authors: paper.authors.clone(),
+            year: paper.year.clone(),
+            journal: paper.journal.clone(),
+            doi: paper.doi.clone(),
+            abstract_text: paper.abstract_text.clone(),
+            ..Paper::default()
+        });
         ui.menu_button("复制到我的文库", |ui| {
             crate::theme::apply_context_menu_style(ui, p);
             if crate::theme::ctx_menu_item(ui, p, "仅加入文库", None, true).clicked() {

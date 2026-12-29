@@ -406,6 +406,21 @@ impl PaperApp {
                                     {
                                         self.settings_tab = SettingsTab::Profile;
                                     }
+                                    if matches_q(
+                                        "高校 认证 邮箱 edu 校友 邀请码",
+                                        "university verification edu email alumni",
+                                    ) && sidebar_nav_item(
+                                        ui,
+                                        &p,
+                                        Icon::ShieldCheck,
+                                        self.settings_tab == SettingsTab::Verification,
+                                        if is_zh { "高校认证" } else { "Verification" },
+                                        None,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.settings_tab = SettingsTab::Verification;
+                                    }
 
                                     ui.add_space(10.0);
                                     section_header(
@@ -653,6 +668,9 @@ impl PaperApp {
                                         }
                                         SettingsTab::Profile => {
                                             self.settings_profile(ui, &p, is_zh, inner_w)
+                                        }
+                                        SettingsTab::Verification => {
+                                            self.community_verification_view(ui, &p, is_zh)
                                         }
                                         SettingsTab::WordCraft => {
                                             self.settings_wordcraft(ui, &p, is_zh, inner_w)

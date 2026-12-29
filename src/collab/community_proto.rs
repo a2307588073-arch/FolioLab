@@ -198,12 +198,40 @@ pub(crate) struct PublicPool {
     pub university: String,
     pub department: String,
     pub discipline: String,
-    /// `"public"` (全网跨校公开) | `"campus_verified"` (仅本校已认证成员可见 — 要求通道 1 .edu.cn 认证)
+    #[serde(default)]
+    pub tags: String,
+    /// `"public"` (全网公开) | `"campus_verified"` (仅本校已认证成员可见 — 要求通道 1 .edu.cn 认证)
     pub visibility: String,
     pub owner_id: String,
     pub owner_name: String,
     pub owner_edu_verified: bool,
     pub paper_count: usize,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PoolComment {
+    pub id: String,
+    pub pool_id: String,
+    pub author_id: String,
+    pub author_name: String,
+    pub author_university: String,
+    pub author_edu_verified: bool,
+    pub content: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct NotificationItem {
+    pub id: String,
+    pub target_user_name: String,
+    pub from_user_name: String,
+    pub kind: String, // "mention" | "comment" | "paper_blog" | "pool_comment"
+    pub title: String,
+    pub content: String,
+    pub ref_pool_id: Option<String>,
+    pub ref_post_id: Option<String>,
+    pub read: bool,
     pub created_at: String,
 }
 
@@ -246,8 +274,14 @@ pub(crate) struct AddPoolPaperRequest {
 pub(crate) struct BlogPost {
     pub id: String,
     pub pool_id: Option<String>,
+    #[serde(default)]
+    pub ref_paper_title: String,
     pub title: String,
     pub content_md: String,
+    #[serde(default = "default_true")]
+    pub is_markdown: bool,
+    #[serde(default)]
+    pub attachments: String,
     pub tags: String,
     pub author_id: String,
     pub author_name: String,
@@ -258,6 +292,10 @@ pub(crate) struct BlogPost {
     pub liked_by_me: bool,
     pub comment_count: usize,
     pub created_at: String,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

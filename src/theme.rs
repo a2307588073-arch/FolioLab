@@ -433,8 +433,8 @@ pub(crate) fn apply_reader_scroll_style(ui: &mut egui::Ui) {
     scroll.handle_min_length = 32.0;
 }
 
-/// Render lightweight GitHub-style Markdown (headings, bullets, **bold**, `code`, blockquotes)
-/// cleanly inside egui without showing raw `##` or `**` syntax.
+/// Render full GitHub-style Markdown (headings, bullets, numbered lists, **bold**, *italic*,
+/// `inline code`, fenced code blocks, blockquotes, horizontal rules, and [links](url)).
 pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdown: &str) {
     let append_inline = |job: &mut egui::text::LayoutJob, line: &str, base_size: f32| {
         let mut rest = line;
@@ -470,9 +470,53 @@ pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdow
                     continue;
                 }
             }
-            let next_bold = rest.find("**").unwrap_or(rest.len());
-            let next_code = rest.find('`').unwrap_or(rest.len());
-            let next = next_bold.min(next_code);
+            if let Some(after) = rest.strip_prefix('*') {
+                if let Some(end) = after.find('*') {
+                    if end > 0 {
+                        job.append(
+                            &after[..end],
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(base_size),
+                                color: p.body,
+                                italics: true,
+                                ..Default::default()
+                            },
+                        );
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                }
+            }
+            if let Some(after) = rest.strip_prefix('[') {
+                if let Some(close_br) = after.find("](") {
+                    if let Some(close_par) = after[close_br + 2..].find(')') {
+                        let link_label = &after[..close_br];
+                        job.append(
+                            link_label,
+                            0.0,
+                            egui::TextFormat {
+                                font_id: egui::FontId::proportional(base_size),
+                                color: p.primary,
+                                underline: egui::Stroke::new(1.0_f32, p.primary),
+                                ..Default::default()
+                            },
+                        );
+                        rest = &after[close_br + 2 + close_par + 1..];
+                        continue;
+                    }
+                }
+            }
+            let next = [
+                rest.find("**"),
+                rest.find('`'),
+                rest.find('*'),
+                rest.find('['),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+            .unwrap_or(rest.len());
             let cut = if next == 0 {
                 rest.chars().next().map_or(rest.len(), char::len_utf8)
             } else {
@@ -491,34 +535,75 @@ pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdow
         }
     };
 
+    let mut in_code_block = false;
+    let mut code_buf = String::new();
+
     for raw_line in markdown.lines() {
-        let line = raw_line.trim();
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            if in_code_block {
+                egui::Frame::NONE
+                    .fill(p.surface_card)
+                    .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(code_buf.trim_end())
+                                    .monospace()
+                                    .size(TEXT_SM)
+                                    .color(p.ink),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(4.0);
+                code_buf.clear();
+                in_code_block = false;
+            } else {
+                in_code_block = true;
+            }
+            continue;
+        }
+        if in_code_block {
+            code_buf.push_str(raw_line);
+            code_buf.push('\n');
+            continue;
+        }
+        let line = trimmed;
         if line.is_empty() {
-            ui.add_space(4.0);
+            ui.add_space(5.0);
+            continue;
+        }
+        if line == "---" || line == "***" || line == "___" {
+            ui.separator();
             continue;
         }
         if let Some(h) = line.strip_prefix("### ") {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(h.trim())
-                    .size(13.0)
+                    .size(14.0)
                     .strong()
                     .color(p.ink),
             );
             ui.add_space(2.0);
         } else if let Some(h) = line.strip_prefix("## ") {
-            ui.add_space(2.0);
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(h.trim())
-                    .size(14.5)
+                    .size(15.5)
                     .strong()
                     .color(p.ink),
             );
             ui.add_space(2.0);
         } else if let Some(h) = line.strip_prefix("# ") {
+            ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(h.trim())
-                    .size(15.5)
+                    .size(17.5)
                     .strong()
                     .color(p.ink),
             );
