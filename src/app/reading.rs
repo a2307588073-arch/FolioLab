@@ -276,6 +276,37 @@ impl PaperApp {
         Ok(())
     }
 
+    pub(super) fn open_community_pdf(
+        &mut self,
+        title: &str,
+        sha256: &str,
+        pdf_path: &str,
+    ) -> Result<(), String> {
+        let path = PathBuf::from(pdf_path);
+        if !path.is_file() {
+            return Err("该文献尚未关联本地 PDF 文件，请先上传 PDF。".into());
+        }
+        let hash = if valid_hash(sha256) {
+            sha256.to_owned()
+        } else {
+            pdf_tools::file_hash(&path)?
+        };
+        let annotations = database::annotations(&self.db, &hash, None)?;
+        let view = ReaderState::open(title.to_owned(), hash, path, 0, None, None);
+        let reading = Reading {
+            view,
+            personal_id: None,
+            annotations,
+            messages: Vec::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+        // Open in a dedicated standalone Reader window so the user stays seamlessly in the Community window too
+        let vp_id = egui::ViewportId::from_hash_of(("community_pdf_reader", pdf_path, now()));
+        self.detached.push((vp_id, reading, WindowTabs::default()));
+        Ok(())
+    }
+
     pub(super) fn open_external(&mut self, paper: &Paper) -> Result<(), String> {
         open::that(&paper.pdf_path).map_err(|e| e.to_string())?;
         self.mark_read(paper)

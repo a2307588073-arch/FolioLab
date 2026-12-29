@@ -126,6 +126,12 @@ pub(crate) struct VerificationProfile {
     pub self_university: String,
     #[serde(default)]
     pub self_department: String,
+    #[serde(default)]
+    pub self_campus: String,
+    #[serde(default)]
+    pub bio: String,
+    #[serde(default)]
+    pub research_interests: String,
 }
 
 impl VerificationProfile {
@@ -210,6 +216,15 @@ pub(crate) struct PublicPool {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PoolFolder {
+    pub id: String,
+    pub pool_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct PoolComment {
     pub id: String,
     pub pool_id: String,
@@ -218,6 +233,12 @@ pub(crate) struct PoolComment {
     pub author_university: String,
     pub author_edu_verified: bool,
     pub content: String,
+    #[serde(default)]
+    pub media_paths: Vec<String>,
+    #[serde(default)]
+    pub likes_count: usize,
+    #[serde(default)]
+    pub liked_by_me: bool,
     pub created_at: String,
 }
 
@@ -226,13 +247,46 @@ pub(crate) struct NotificationItem {
     pub id: String,
     pub target_user_name: String,
     pub from_user_name: String,
-    pub kind: String, // "mention" | "comment" | "paper_blog" | "pool_comment"
+    /// Bilibili-style categories: `"reply" | "mention" | "like" | "system"`
+    pub kind: String,
     pub title: String,
     pub content: String,
     pub ref_pool_id: Option<String>,
     pub ref_post_id: Option<String>,
     pub read: bool,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct DirectMessage {
+    pub id: String,
+    pub peer_name: String,
+    pub from_name: String,
+    pub to_name: String,
+    pub content: String,
+    #[serde(default)]
+    pub media_paths: Vec<String>,
+    pub read: bool,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct MessageSettings {
+    pub notify_reply: bool,
+    pub notify_mention: bool,
+    pub notify_like: bool,
+    pub allow_stranger_dm: bool,
+}
+
+impl Default for MessageSettings {
+    fn default() -> Self {
+        Self {
+            notify_reply: true,
+            notify_mention: true,
+            notify_like: true,
+            allow_stranger_dm: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -249,6 +303,12 @@ pub(crate) struct CreatePoolRequest {
 pub(crate) struct PublicPoolPaper {
     pub id: String,
     pub pool_id: String,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub pdf_path: String,
     pub title: String,
     pub authors: String,
     pub year: String,
@@ -258,6 +318,8 @@ pub(crate) struct PublicPoolPaper {
     pub contributor_id: String,
     pub contributor_name: String,
     pub created_at: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -277,6 +339,10 @@ pub(crate) struct BlogPost {
     #[serde(default)]
     pub ref_paper_title: String,
     pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default = "default_public")]
+    pub visibility: String, // "public" | "campus" | "draft"
     pub content_md: String,
     #[serde(default = "default_true")]
     pub is_markdown: bool,
@@ -290,12 +356,18 @@ pub(crate) struct BlogPost {
     pub author_endorsed: bool,
     pub likes_count: usize,
     pub liked_by_me: bool,
+    #[serde(default)]
+    pub bookmarked_by_me: bool,
     pub comment_count: usize,
     pub created_at: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_public() -> String {
+    "public".to_owned()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -317,6 +389,12 @@ pub(crate) struct BlogComment {
     pub author_edu_verified: bool,
     pub author_endorsed: bool,
     pub content: String,
+    #[serde(default)]
+    pub media_paths: Vec<String>,
+    #[serde(default)]
+    pub likes_count: usize,
+    #[serde(default)]
+    pub liked_by_me: bool,
     pub created_at: String,
 }
 

@@ -19,7 +19,7 @@ eframe = "0.31"
 futures-util = "0.3"
 hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "gif", "webp"] }
 open = "5.3"
 pdfium-render = "0.8"
 rfd = "0.15"

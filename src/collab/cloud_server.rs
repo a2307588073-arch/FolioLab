@@ -958,6 +958,9 @@ fn load_verification_profile(db: &Connection, user_id: &str) -> VerificationProf
                 endorsed_by: r.get(7)?,
                 self_university: r.get(8)?,
                 self_department: r.get(9)?,
+                self_campus: String::new(),
+                bio: String::new(),
+                research_interests: String::new(),
             })
         },
     )
@@ -1400,6 +1403,9 @@ async fn handle_list_pool_papers(
             Ok(PublicPoolPaper {
                 id: r.get(0)?,
                 pool_id: r.get(1)?,
+                folder_id: None,
+                sha256: String::new(),
+                pdf_path: String::new(),
                 title: r.get(2)?,
                 authors: r.get(3)?,
                 year: r.get(4)?,
@@ -1409,6 +1415,7 @@ async fn handle_list_pool_papers(
                 contributor_id: r.get(8)?,
                 contributor_name: r.get(9)?,
                 created_at: r.get(10)?,
+                updated_at: r.get(10)?,
             })
         })
         .ok()
@@ -1477,6 +1484,9 @@ async fn handle_add_pool_paper(
     Json(PublicPoolPaper {
         id,
         pool_id,
+        folder_id: None,
+        sha256: String::new(),
+        pdf_path: String::new(),
         title,
         authors: req.authors.trim().to_owned(),
         year: req.year.trim().to_owned(),
@@ -1485,7 +1495,8 @@ async fn handle_add_pool_paper(
         abstract_text: req.abstract_text.trim().to_owned(),
         contributor_id: acc.user_id,
         contributor_name: acc.display_name,
-        created_at: ts,
+        created_at: ts.clone(),
+        updated_at: ts,
     })
     .into_response()
 }
@@ -1513,6 +1524,8 @@ async fn handle_list_posts(State(cloud): State<CloudState>, headers: HeaderMap) 
                 pool_id: r.get(1)?,
                 ref_paper_title: String::new(),
                 title: r.get(2)?,
+                summary: String::new(),
+                visibility: "public".into(),
                 content_md: r.get(3)?,
                 is_markdown: true,
                 attachments: String::new(),
@@ -1525,6 +1538,7 @@ async fn handle_list_posts(State(cloud): State<CloudState>, headers: HeaderMap) 
                 created_at: r.get(10)?,
                 likes_count: r.get::<_, i64>(11)?.max(0) as usize,
                 liked_by_me: r.get::<_, i64>(12)? != 0,
+                bookmarked_by_me: false,
                 comment_count: r.get::<_, i64>(13)?.max(0) as usize,
             })
         })
@@ -1576,6 +1590,8 @@ async fn handle_create_post(
         pool_id: req.pool_id,
         ref_paper_title: String::new(),
         title,
+        summary: String::new(),
+        visibility: "public".into(),
         content_md,
         is_markdown: true,
         attachments: String::new(),
@@ -1587,6 +1603,7 @@ async fn handle_create_post(
         author_endorsed: prof.endorsed,
         likes_count: 0,
         liked_by_me: false,
+        bookmarked_by_me: false,
         comment_count: 0,
         created_at: ts,
     })
@@ -1618,6 +1635,9 @@ async fn handle_list_comments(
                 author_edu_verified: r.get::<_, i64>(6)? != 0,
                 author_endorsed: r.get::<_, i64>(7)? != 0,
                 content: r.get(8)?,
+                media_paths: Vec::new(),
+                likes_count: 0,
+                liked_by_me: false,
                 created_at: r.get(9)?,
             })
         })
@@ -1673,6 +1693,9 @@ async fn handle_create_comment(
         author_edu_verified: prof.edu_verified,
         author_endorsed: prof.endorsed,
         content,
+        media_paths: Vec::new(),
+        likes_count: 0,
+        liked_by_me: false,
         created_at: ts,
     })
     .into_response()

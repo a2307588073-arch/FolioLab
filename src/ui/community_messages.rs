@@ -1,0 +1,651 @@
+//! Bilibili (Image #8/#9) + WeChat (Image #4) style 3-pane Message Center & Direct Messaging.
+//! Supports: 我的消息 (1-on-1 DM chat with emoji/image/GIF), 回复我的, @我的, 收到的赞, 系统通知, 消息设置.
+
+use super::*;
+use crate::community::{
+    format_short_time, BlogSubTab, CommunityTab, MessageCategory, EMOJI_PRESETS,
+};
+use std::collections::BTreeMap;
+
+impl PaperApp {
+    pub(super) fn community_messages_view(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        is_zh: bool,
+    ) {
+        crate::theme::row_centered(ui, 34.0, |ui| {
+            ui.label(
+                egui::RichText::new(if is_zh { "消息中心" } else { "Message Center" })
+                    .size(TEXT_LG)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if secondary_button(ui, p, "全部已读").clicked() {
+                    let uid = self.identity.user_id.clone();
+                    self.community.mark_all_notifications_read(&uid);
+                }
+            });
+        });
+        ui.add_space(6.0);
+        ui.separator();
+        ui.add_space(8.0);
+
+        let avail_w = ui.available_width();
+        let avail_h = ui.available_height();
+        let cat_w = 148.0;
+        let body_w = (avail_w - cat_w - 17.0).max(320.0);
+
+        ui.horizontal_top(|ui| {
+            // Pane 1: Bilibili Image #9 left category rail
+            ui.allocate_ui(egui::vec2(cat_w, avail_h), |ui| {
+                ui.vertical(|ui| {
+                    let dm_unread = self.community.unread_dm_count();
+                    let reply_unread = self.community.unread_count_by_kind("reply");
+                    let mention_unread = self.community.unread_count_by_kind("mention");
+                    let like_unread = self.community.unread_count_by_kind("like");
+                    let sys_unread = self.community.unread_count_by_kind("system");
+                    let cats = [
+                        (MessageCategory::DirectMessages, Icon::Send, "我的消息", dm_unread),
+                        (MessageCategory::Replies, Icon::MessageSquare, "回复我的", reply_unread),
+                        (MessageCategory::Mentions, Icon::User, "@ 我的", mention_unread),
+                        (MessageCategory::Likes, Icon::Heart, "收到的赞", like_unread),
+                        (MessageCategory::System, Icon::Bell, "系统通知", sys_unread),
+                        (MessageCategory::Settings, Icon::Settings, "消息设置", 0),
+                    ];
+                    for (cat, icon, label, cnt) in cats {
+                        if sidebar_nav_item(
+                            ui,
+                            p,
+                            icon,
+                            self.community.msg_category == cat,
+                            label,
+                            (cnt > 0).then_some(cnt),
+                        )
+                        .clicked()
+                        {
+                            self.community.msg_category = cat;
+                            let uid = self.identity.user_id.clone();
+                            match cat {
+                                MessageCategory::Replies => {
+                                    self.community.mark_kind_notifications_read("reply", &uid)
+                                }
+                                MessageCategory::Mentions => {
+                                    self.community.mark_kind_notifications_read("mention", &uid)
+                                }
+                                MessageCategory::Likes => {
+                                    self.community.mark_kind_notifications_read("like", &uid)
+                                }
+                                MessageCategory::System => {
+                                    self.community.mark_kind_notifications_read("system", &uid)
+                                }
+                                _ => {}
+                            }
+                        }
+                        ui.add_space(3.0);
+                    }
+                });
+            });
+
+            // 1px vertical divider
+            let (d1, _) = ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
+            ui.painter().line_segment(
+                [d1.center_top(), d1.center_bottom()],
+                egui::Stroke::new(1.0_f32, p.hairline_soft),
+            );
+            ui.add_space(12.0);
+
+            // Pane 2 + 3: Category content
+            ui.allocate_ui(egui::vec2(body_w, avail_h), |ui| {
+                ui.vertical(|ui| match self.community.msg_category {
+                    MessageCategory::DirectMessages => {
+                        self.community_dm_panes(ctx, ui, p, body_w, avail_h)
+                    }
+                    MessageCategory::Replies => {
+                        self.community_notification_list(ui, p, "reply", "暂无回复消息")
+                    }
+                    MessageCategory::Mentions => {
+                        self.community_notification_list(ui, p, "mention", "暂无 @ 我的消息")
+                    }
+                    MessageCategory::Likes => {
+                        self.community_notification_list(ui, p, "like", "暂无收到的赞")
+                    }
+                    MessageCategory::System => {
+                        self.community_notification_list(ui, p, "system", "暂无系统通知")
+                    }
+                    MessageCategory::Settings => self.community_message_settings_panel(ui, p),
+                });
+            });
+        });
+    }
+
+    /// Bilibili Image #9 / WeChat Image #4 two-pane Direct Message chat.
+    fn community_dm_panes(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        total_w: f32,
+        avail_h: f32,
+    ) {
+        // Group messages by peer_name
+        let mut peers: BTreeMap<String, (String, String, usize)> = BTreeMap::new();
+        for m in &self.community.direct_messages {
+            let entry = peers
+                .entry(m.peer_name.clone())
+                .or_insert_with(|| (String::new(), String::new(), 0));
+            let preview = if !m.content.is_empty() {
+                m.content.clone()
+            } else if !m.media_paths.is_empty() {
+                "[图片]".into()
+            } else {
+                String::new()
+            };
+            entry.0 = preview;
+            entry.1 = m.created_at.clone();
+            if !m.read {
+                entry.2 += 1;
+            }
+        }
+        if let Some(active) = &self.community.active_dm_peer {
+            peers
+                .entry(active.clone())
+                .or_insert_with(|| (String::new(), String::new(), 0));
+        }
+
+        let list_w = (total_w * 0.34).clamp(170.0, 230.0);
+        let chat_w = (total_w - list_w - 17.0).max(200.0);
+
+        ui.horizontal_top(|ui| {
+            // Left: Recent DM conversations + Start new DM
+            ui.allocate_ui(egui::vec2(list_w, avail_h), |ui| {
+                ui.vertical(|ui| {
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.community.new_dm_peer_draft)
+                                .desired_width((list_w - 64.0).max(80.0)),
+                        );
+                        if compact_button(ui, p, "发私信").clicked() {
+                            let peer = self.community.new_dm_peer_draft.trim().to_owned();
+                            if !peer.is_empty() {
+                                self.community.active_dm_peer = Some(peer);
+                                self.community.new_dm_peer_draft.clear();
+                            }
+                        }
+                    });
+                    ui.add_space(6.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("dm_peer_list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                if peers.is_empty() {
+                                    ui.add_space(20.0);
+                                    ui.weak("暂无私信会话");
+                                }
+                                for (peer, (preview, ts, unread)) in &peers {
+                                    let active =
+                                        self.community.active_dm_peer.as_deref() == Some(peer.as_str());
+                                    let resp = egui::Frame::NONE
+                                        .fill(if active { p.primary_tint } else { p.surface_input })
+                                        .stroke(egui::Stroke::new(
+                                            1.0_f32,
+                                            if active { p.primary } else { p.hairline_soft },
+                                        ))
+                                        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                                        .inner_margin(egui::Margin::symmetric(10, 8))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.vertical(|ui| {
+                                                crate::theme::row_centered(ui, 20.0, |ui| {
+                                                    ui.label(
+                                                        egui::RichText::new(peer)
+                                                            .size(TEXT_SM)
+                                                            .strong()
+                                                            .color(p.ink),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if *unread > 0 {
+                                                                crate::theme::status_pill(
+                                                                    ui,
+                                                                    &unread.to_string(),
+                                                                    p.on_primary,
+                                                                    p.error,
+                                                                    p.error,
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                                if !preview.is_empty() {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(preview)
+                                                                .size(TEXT_XS)
+                                                                .color(p.muted),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                }
+                                                if !ts.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(format_short_time(ts))
+                                                            .size(10.0)
+                                                            .color(p.muted_soft),
+                                                    );
+                                                }
+                                            });
+                                        })
+                                        .response
+                                        .interact(egui::Sense::click());
+                                    if resp.clicked() {
+                                        self.community.active_dm_peer = Some(peer.clone());
+                                        let uid = self.identity.user_id.clone();
+                                        self.community.mark_dm_peer_read(peer, &uid);
+                                    }
+                                    ui.add_space(5.0);
+                                }
+                            });
+                        });
+                });
+            });
+
+            let (d2, _) = ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
+            ui.painter().line_segment(
+                [d2.center_top(), d2.center_bottom()],
+                egui::Stroke::new(1.0_f32, p.hairline_soft),
+            );
+            ui.add_space(12.0);
+
+            // Right: Active DM conversation window
+            ui.allocate_ui(egui::vec2(chat_w, avail_h), |ui| {
+                ui.vertical(|ui| {
+                    let Some(peer) = self.community.active_dm_peer.clone() else {
+                        ui.add_space(64.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak("选择一个会话或输入对方用户名发起私信");
+                        });
+                        return;
+                    };
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        let resp = ui
+                            .link(
+                                egui::RichText::new(&peer)
+                                    .size(TEXT_MD)
+                                    .strong()
+                                    .color(p.ink),
+                            )
+                            .on_hover_text("查看个人主页");
+                        if resp.clicked() {
+                            self.community.viewing_user_name = Some(peer.clone());
+                            self.community.tab = CommunityTab::Profile;
+                        }
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    let composer_h = if self.community.show_dm_emoji { 164.0 } else { 116.0 };
+                    let msgs_h = (ui.available_height() - composer_h).max(120.0);
+                    let my_name = self.identity.user_name.clone();
+                    let msgs: Vec<_> = self
+                        .community
+                        .direct_messages
+                        .iter()
+                        .filter(|m| m.peer_name == peer)
+                        .cloned()
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .id_salt(("dm_chat_scroll", &peer))
+                        .max_height(msgs_h)
+                        .auto_shrink([false, false])
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                for m in &msgs {
+                                    let is_me = m.from_name == my_name;
+                                    ui.with_layout(
+                                        if is_me {
+                                            egui::Layout::top_down(egui::Align::Max)
+                                        } else {
+                                            egui::Layout::top_down(egui::Align::Min)
+                                        },
+                                        |ui| {
+                                            let bubble = ui
+                                                .scope_builder(
+                                                    egui::UiBuilder::new()
+                                                        .sense(egui::Sense::click()),
+                                                    |ui| {
+                                                        egui::Frame::NONE
+                                                            .fill(if is_me {
+                                                                p.primary_tint
+                                                            } else {
+                                                                p.surface_input
+                                                            })
+                                                            .stroke(egui::Stroke::new(
+                                                                1.0_f32,
+                                                                if is_me {
+                                                                    p.primary
+                                                                } else {
+                                                                    p.hairline_soft
+                                                                },
+                                                            ))
+                                                            .corner_radius(
+                                                                egui::CornerRadius::same(RADIUS_MD),
+                                                            )
+                                                            .inner_margin(egui::Margin::symmetric(
+                                                                10, 7,
+                                                            ))
+                                                            .show(ui, |ui| {
+                                                                ui.set_max_width(
+                                                                    (chat_w * 0.72).max(160.0),
+                                                                );
+                                                                ui.vertical(|ui| {
+                                                                    if !m.content.is_empty() {
+                                                                        ui.add(
+                                                                            egui::Label::new(
+                                                                                egui::RichText::new(
+                                                                                    &m.content,
+                                                                                )
+                                                                                .size(TEXT_SM)
+                                                                                .color(p.ink),
+                                                                            )
+                                                                            .wrap(),
+                                                                        );
+                                                                    }
+                                                                    for mp in &m.media_paths {
+                                                                        ui.add_space(4.0);
+                                                                        self.community
+                                                                            .media_cache
+                                                                            .paint_media(
+                                                                                ctx, ui, mp, 180.0,
+                                                                                140.0,
+                                                                            );
+                                                                    }
+                                                                    ui.label(
+                                                                        egui::RichText::new(
+                                                                            format_short_time(
+                                                                                &m.created_at,
+                                                                            ),
+                                                                        )
+                                                                        .size(10.0)
+                                                                        .color(p.muted_soft),
+                                                                    );
+                                                                });
+                                                            });
+                                                    },
+                                                )
+                                                .response;
+                                            bubble.context_menu(|ui| {
+                                                crate::theme::apply_context_menu_style(ui, p);
+                                                if crate::theme::ctx_menu_item(
+                                                    ui,
+                                                    p,
+                                                    "复制消息",
+                                                    None,
+                                                    !m.content.is_empty(),
+                                                )
+                                                .clicked()
+                                                {
+                                                    ctx.copy_text(m.content.clone());
+                                                    ui.close_menu();
+                                                }
+                                            });
+                                        },
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                            });
+                        });
+
+                    ui.separator();
+                    ui.add_space(4.0);
+                    crate::theme::row_centered(ui, 26.0, |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Smile,
+                            if self.community.show_dm_emoji {
+                                p.primary
+                            } else {
+                                p.muted
+                            },
+                            p.surface_card,
+                            None,
+                            24.0,
+                        )
+                        .on_hover_text("表情")
+                        .clicked()
+                        {
+                            self.community.show_dm_emoji = !self.community.show_dm_emoji;
+                        }
+                        if icon_button(ui, Icon::Image, p.muted, p.surface_card, None, 24.0)
+                            .on_hover_text("发送图片 / GIF")
+                            .clicked()
+                        {
+                            let picked = self.community.pick_media_files();
+                            self.community.dm_media_draft.extend(picked);
+                        }
+                        if !self.community.dm_media_draft.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "已选 {} 张图",
+                                    self.community.dm_media_draft.len()
+                                ))
+                                .size(TEXT_XS)
+                                .color(p.primary),
+                            );
+                            if ui.small_button("清空").clicked() {
+                                self.community.dm_media_draft.clear();
+                            }
+                        }
+                    });
+                    if self.community.show_dm_emoji {
+                        ui.horizontal_wrapped(|ui| {
+                            for &em in EMOJI_PRESETS {
+                                if ui.small_button(em).clicked() {
+                                    self.community.dm_input_draft.push_str(em);
+                                    self.community.show_dm_emoji = false;
+                                }
+                            }
+                        });
+                    }
+                    ui.add_space(4.0);
+                    crate::theme::row_centered(ui, 30.0, |ui| {
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.community.dm_input_draft)
+                                .desired_width((ui.available_width() - 78.0).max(120.0)),
+                        );
+                        let enter =
+                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        if primary_button(ui, p, "发送").clicked() || enter {
+                            let uid = self.identity.user_id.clone();
+                            let from = self.identity.user_name.clone();
+                            self.community.send_direct_message(&peer, &from, &uid);
+                        }
+                    });
+                });
+            });
+        });
+    }
+
+    fn community_notification_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        kind: &str,
+        empty_label: &str,
+    ) {
+        let items: Vec<_> = self
+            .community
+            .notifications
+            .iter()
+            .filter(|n| n.kind == kind)
+            .cloned()
+            .collect();
+        egui::ScrollArea::vertical()
+            .id_salt(("msg_notif_list", kind))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.vertical(|ui| {
+                    if items.is_empty() {
+                        ui.add_space(32.0);
+                        ui.weak(empty_label);
+                        return;
+                    }
+                    for item in items {
+                        egui::Frame::NONE
+                            .fill(if item.read {
+                                p.surface_input
+                            } else {
+                                p.primary_tint
+                            })
+                            .stroke(egui::Stroke::new(
+                                1.0_f32,
+                                if item.read { p.hairline_soft } else { p.primary },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical(|ui| {
+                                    crate::theme::row_centered(ui, 22.0, |ui| {
+                                        ui.label(
+                                            egui::RichText::new(&item.title)
+                                                .size(TEXT_SM)
+                                                .strong()
+                                                .color(p.ink),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    egui::RichText::new(format_short_time(
+                                                        &item.created_at,
+                                                    ))
+                                                    .size(TEXT_XS)
+                                                    .color(p.muted_soft),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    if !item.content.is_empty() {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&item.content)
+                                                    .size(TEXT_SM)
+                                                    .color(p.body),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                    ui.add_space(6.0);
+                                    crate::theme::row_centered(ui, 24.0, |ui| {
+                                        if let Some(post_id) = item.ref_post_id.clone() {
+                                            if compact_button(ui, p, "查看原文").clicked() {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.tab = CommunityTab::Blog;
+                                                self.community.blog_sub_tab = BlogSubTab::Plaza;
+                                                self.community.selected_post_id =
+                                                    Some(post_id.clone());
+                                                self.community.load_post_comments(&post_id, &uid);
+                                            }
+                                            if kind == "reply" || kind == "mention" {
+                                                if compact_button(ui, p, "快捷回复").clicked() {
+                                                    self.community.quick_reply_id =
+                                                        Some(item.id.clone());
+                                                    self.community.quick_reply_text.clear();
+                                                }
+                                            }
+                                        } else if let Some(pool_id) = item.ref_pool_id.clone() {
+                                            if compact_button(ui, p, "前往文库池").clicked() {
+                                                let uid = self.identity.user_id.clone();
+                                                self.community.tab = CommunityTab::Pools;
+                                                self.community.selected_pool_id =
+                                                    Some(pool_id.clone());
+                                                self.community.load_pool_folders(&pool_id);
+                                                self.community.load_pool_papers(&pool_id);
+                                                self.community.load_pool_comments(&pool_id, &uid);
+                                            }
+                                        }
+                                        if item.from_user_name != "系统"
+                                            && item.from_user_name != self.identity.user_name
+                                            && compact_button(ui, p, "发私信").clicked()
+                                        {
+                                            self.community.msg_category =
+                                                MessageCategory::DirectMessages;
+                                            self.community.active_dm_peer =
+                                                Some(item.from_user_name.clone());
+                                        }
+                                    });
+                                    if self.community.quick_reply_id.as_deref() == Some(&item.id) {
+                                        if let Some(post_id) = item.ref_post_id.clone() {
+                                            ui.add_space(6.0);
+                                            crate::theme::row_centered(ui, 28.0, |ui| {
+                                                ui.add(
+                                                    egui::TextEdit::singleline(
+                                                        &mut self.community.quick_reply_text,
+                                                    )
+                                                    .desired_width(
+                                                        (ui.available_width() - 78.0).max(120.0),
+                                                    ),
+                                                );
+                                                if primary_button(ui, p, "回复").clicked() {
+                                                    let uid = self.identity.user_id.clone();
+                                                    let uname = self.identity.user_name.clone();
+                                                    self.community.new_comment_draft =
+                                                        self.community.quick_reply_text.clone();
+                                                    self.community.reply_to_author =
+                                                        Some(item.from_user_name.clone());
+                                                    self.community
+                                                        .post_comment(&post_id, &uid, &uname);
+                                                    self.community.quick_reply_id = None;
+                                                    self.community.quick_reply_text.clear();
+                                                }
+                                            });
+                                        }
+                                    }
+                                });
+                            });
+                        ui.add_space(6.0);
+                    }
+                });
+            });
+    }
+
+    pub(super) fn community_message_settings_panel(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+        egui::Frame::NONE
+            .fill(p.sidebar)
+            .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+            .corner_radius(egui::CornerRadius::same(RADIUS_LG))
+            .inner_margin(egui::Margin::symmetric(18, 16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("消息通知设置")
+                            .size(TEXT_MD)
+                            .strong()
+                            .color(p.ink),
+                    );
+                    ui.add_space(10.0);
+                    ui.checkbox(&mut self.community.msg_settings.notify_reply, "接收「回复我的」通知");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.community.msg_settings.notify_mention, "接收「@ 我的」提醒");
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut self.community.msg_settings.notify_like, "接收「收到的赞」提醒");
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.community.msg_settings.allow_stranger_dm,
+                        "允许所有用户向我发送私信",
+                    );
+                });
+            });
+    }
+}
