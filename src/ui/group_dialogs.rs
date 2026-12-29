@@ -191,7 +191,7 @@ impl PaperApp {
                             ui.label(
                                 egui::RichText::new(format!("群组：{}", g.name))
                                     .strong()
-                                    .size(15.0)
+                                    .size(TEXT_MD)
                                     .color(p.ink),
                             );
                             ui.add_space(6.0);
@@ -373,7 +373,7 @@ impl PaperApp {
                                 if self.lan.jobs.contains_key("scan") {
                                     ui.spinner();
                                     ui.weak("正在扫描局域网…");
-                                } else if ui.small_button("扫描局域网群组").clicked() {
+                                } else if compact_button(ui, p, "扫描局域网群组").clicked() {
                                     self.lan.scan();
                                 }
                             });
@@ -419,7 +419,7 @@ impl PaperApp {
                             ui.horizontal(|ui| {
                                 ui.label(if is_cloud { "服务器" } else { "IP:Port" });
                                 ui.monospace(&share_addr);
-                                if ui.small_button("复制地址").clicked() {
+                                if compact_button(ui, p, "复制地址").clicked() {
                                     ctx.copy_text(share_addr.clone());
                                     self.set_notice(NoticeKind::Success, "已复制服务器地址。");
                                 }
@@ -433,7 +433,7 @@ impl PaperApp {
                                             .color(p.primary)
                                             .monospace(),
                                     );
-                                    if ui.small_button("复制 PIN").clicked() {
+                                    if compact_button(ui, p, "复制 PIN").clicked() {
                                         ctx.copy_text(g.pin.clone());
                                         self.set_notice(NoticeKind::Success, "已复制邀请码。");
                                     }
@@ -475,7 +475,7 @@ impl PaperApp {
                             let cur_nick = self.identity_for_group(&g.id).user_name;
                             ui.horizontal(|ui| {
                                 ui.label(format!("本群用户名：{cur_nick}"));
-                                if ui.small_button("修改…").clicked() {
+                                if compact_button(ui, p, "修改…").clicked() {
                                     let existing = self
                                         .group_nicknames
                                         .get(&g.id)

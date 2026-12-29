@@ -20,7 +20,7 @@ fn setting_card(
                     ui.set_max_width((width - 210.0).max(140.0));
                     ui.label(
                         egui::RichText::new(title)
-                            .size(13.5)
+                            .size(TEXT_BASE)
                             .strong()
                             .color(p.ink),
                     );
@@ -29,7 +29,7 @@ fn setting_card(
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(subtitle)
-                                    .size(11.5)
+                                    .size(TEXT_XS)
                                     .color(p.muted),
                             )
                             .wrap(),
@@ -61,7 +61,7 @@ fn segmented_pill(
                     let active = right_active == is_right;
                     let btn = egui::Button::new(
                         egui::RichText::new(label)
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(if active { p.ink } else { p.muted }),
                     )
                     .fill(if active {
@@ -74,7 +74,7 @@ fn segmented_pill(
                     } else {
                         egui::Stroke::NONE
                     })
-                    .corner_radius(egui::CornerRadius::same(13));
+                    .corner_radius(egui::CornerRadius::same(RADIUS_PILL));
                     if ui.add(btn).clicked() && !active {
                         changed = Some(is_right);
                     }
@@ -103,7 +103,7 @@ fn segmented_pill_3<T: Copy + PartialEq>(
                     let active = current == val;
                     let btn = egui::Button::new(
                         egui::RichText::new(label)
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(if active { p.ink } else { p.muted }),
                     )
                     .fill(if active {
@@ -116,7 +116,7 @@ fn segmented_pill_3<T: Copy + PartialEq>(
                     } else {
                         egui::Stroke::NONE
                     })
-                    .corner_radius(egui::CornerRadius::same(13));
+                    .corner_radius(egui::CornerRadius::same(RADIUS_PILL));
                     if ui.add(btn).clicked() && !active {
                         changed = Some(val);
                     }
@@ -166,13 +166,13 @@ fn theme_choice_card(
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(title)
-                        .size(13.5)
+                        .size(TEXT_BASE)
                         .strong()
                         .color(p.ink),
                 );
                 ui.add_space(3.0);
                 ui.add(
-                    egui::Label::new(egui::RichText::new(desc).size(11.5).color(p.muted)).wrap(),
+                    egui::Label::new(egui::RichText::new(desc).size(TEXT_XS).color(p.muted)).wrap(),
                 );
             });
         });
@@ -316,7 +316,7 @@ impl PaperApp {
                             egui::Frame::NONE
                                 .fill(p.surface_input)
                                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                                .corner_radius(egui::CornerRadius::same(10))
+                                .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                                 .inner_margin(egui::Margin::symmetric(9, 6))
                                 .show(ui, |ui| {
                                     ui.set_width((rail_w_inner - 18.0).max(120.0));
@@ -358,7 +358,7 @@ impl PaperApp {
                                     section_header(
                                         ui,
                                         &p,
-                                        if is_zh { "偏好设置" } else { "PREFERENCES" },
+                                        if is_zh { "偏好设置" } else { "Preferences" },
                                     );
                                     ui.add_space(2.0);
                                     if matches_q(
@@ -414,7 +414,7 @@ impl PaperApp {
                                         if is_zh {
                                             "工具与集成"
                                         } else {
-                                            "INTEGRATIONS"
+                                            "Integrations"
                                         },
                                     );
                                     ui.add_space(2.0);
@@ -468,7 +468,7 @@ impl PaperApp {
                                     section_header(
                                         ui,
                                         &p,
-                                        if is_zh { "数据与系统" } else { "SYSTEM" },
+                                        if is_zh { "数据与系统" } else { "System" },
                                     );
                                     ui.add_space(2.0);
                                     if matches_q(
@@ -572,7 +572,7 @@ impl PaperApp {
                                 ui.label(
                                     egui::RichText::new(top_name)
                                         .strong()
-                                        .size(12.5)
+                                        .size(TEXT_SM)
                                         .color(p.ink),
                                 );
                                 if !self.cloud_auth_token.is_empty() {
@@ -582,7 +582,7 @@ impl PaperApp {
                                         } else {
                                             "Signed in · Cloud"
                                         })
-                                        .size(10.5)
+                                        .size(TEXT_XS)
                                         .color(p.success),
                                     );
                                 } else {
@@ -592,7 +592,7 @@ impl PaperApp {
                                         } else {
                                             "Sign in to cloud"
                                         })
-                                        .size(10.5)
+                                        .size(TEXT_XS)
                                         .color(p.primary),
                                     );
                                 }
@@ -737,7 +737,7 @@ impl PaperApp {
                                     );
                                     egui::Frame::NONE
                                         .fill(p.primary_tint)
-                                        .corner_radius(egui::CornerRadius::same(10))
+                                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                                         .inner_margin(egui::Margin::symmetric(8, 2))
                                         .show(ui, |ui| {
                                             ui.label(
@@ -746,7 +746,7 @@ impl PaperApp {
                                                     env!("CARGO_PKG_VERSION"),
                                                     info.version
                                                 ))
-                                                .size(11.5)
+                                                .size(TEXT_XS)
                                                 .strong()
                                                 .color(p.primary_active),
                                             );
@@ -853,14 +853,14 @@ impl PaperApp {
                                         } else {
                                             "FolioLab will automatically apply the update and restart…"
                                         })
-                                        .size(11.5)
+                                        .size(TEXT_XS)
                                         .color(p.muted),
                                     );
                                 } else {
                                     if let Some(err) = &self.update_dl_error {
                                         ui.label(
                                             egui::RichText::new(err)
-                                                .size(11.5)
+                                                .size(TEXT_XS)
                                                 .color(p.error),
                                         );
                                         ui.add_space(6.0);
@@ -969,7 +969,7 @@ impl PaperApp {
                             } else {
                                 "Enter new paper title (Enter to save, Esc to cancel):"
                             })
-                            .size(12.5)
+                            .size(TEXT_SM)
                             .color(p.muted),
                         );
                         ui.add_space(6.0);
@@ -1043,7 +1043,7 @@ impl PaperApp {
                         } else {
                             "Choose which papers to enrich from online scholarly sources:"
                         })
-                        .size(12.5)
+                        .size(TEXT_SM)
                         .color(p.muted),
                     );
                     ui.add_space(8.0);
@@ -1131,7 +1131,7 @@ impl PaperApp {
                                 } else {
                                     "Skip papers that already have DOI, authors, abstract & clean title"
                                 })
-                                .size(12.0)
+                                .size(TEXT_SM)
                                 .color(p.body),
                             )
                             .sense(egui::Sense::click()),
@@ -1150,7 +1150,7 @@ impl PaperApp {
                         } else {
                             format!("Will process {target_count} papers; progress is shown in the bottom status bar.")
                         })
-                        .size(11.5)
+                        .size(TEXT_XS)
                         .color(p.muted),
                     );
                     ui.add_space(10.0);
@@ -1335,7 +1335,7 @@ impl PaperApp {
                     egui::Frame::NONE
                         .fill(p.surface_input)
                         .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                        .corner_radius(egui::CornerRadius::same(10))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                         .inner_margin(egui::Margin::symmetric(14, 12))
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -1493,7 +1493,7 @@ impl PaperApp {
     fn settings_general(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
         ui.label(
             egui::RichText::new(if is_zh { "常规与外观" } else { "General" })
-                .size(21.0)
+                .size(TEXT_LG)
                 .strong()
                 .color(p.ink),
         );
@@ -1503,13 +1503,13 @@ impl PaperApp {
             } else {
                 "Configure visual theme, interface language, and workspace defaults."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(16.0);
         ui.label(
             egui::RichText::new(if is_zh { "界面主题" } else { "Appearance" })
-                .size(13.0)
+                .size(TEXT_BASE)
                 .strong()
                 .color(p.ink),
         );
@@ -1554,10 +1554,78 @@ impl PaperApp {
                 self.save_prefs();
             }
         });
+        ui.add_space(12.0);
+        setting_card(
+            ui,
+            p,
+            w,
+            if is_zh { "主题颜色" } else { "Theme Color" },
+            if is_zh {
+                "选择按钮、选中态与焦点边框的主题强调色"
+            } else {
+                "Choose the theme color for buttons, selections, and focus rings"
+            },
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    for preset in AccentPreset::ALL {
+                        let active = self.accent_preset == preset;
+                        let swatch = preset.swatch(self.dark_mode);
+                        let label = preset.label(is_zh);
+                        let galley = ui.painter().layout_no_wrap(
+                            label.to_owned(),
+                            egui::FontId::proportional(TEXT_SM),
+                            if active { p.ink } else { p.muted },
+                        );
+                        let (rect, resp) = ui.allocate_exact_size(
+                            egui::vec2(galley.size().x + 28.0, 26.0),
+                            egui::Sense::click(),
+                        );
+                        if ui.is_rect_visible(rect) {
+                            let bg = if active {
+                                p.primary_tint
+                            } else if resp.hovered() {
+                                p.surface_card
+                            } else {
+                                p.surface_input
+                            };
+                            let stroke = if active {
+                                egui::Stroke::new(1.2_f32, p.primary)
+                            } else {
+                                egui::Stroke::new(1.0_f32, p.hairline)
+                            };
+                            ui.painter().rect(
+                                rect,
+                                egui::CornerRadius::same(RADIUS_PILL),
+                                bg,
+                                stroke,
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().circle_filled(
+                                egui::pos2(rect.left() + 12.0, rect.center().y),
+                                4.5,
+                                swatch,
+                            );
+                            ui.painter().text(
+                                egui::pos2(rect.left() + 21.0, rect.center().y),
+                                egui::Align2::LEFT_CENTER,
+                                label,
+                                egui::FontId::proportional(TEXT_SM),
+                                if active { p.ink } else { p.body },
+                            );
+                        }
+                        if resp.clicked() && !active {
+                            self.accent_preset = preset;
+                            self.save_prefs();
+                        }
+                    }
+                });
+            },
+        );
         ui.add_space(16.0);
         ui.label(
             egui::RichText::new(if is_zh { "语言与地区" } else { "Language" })
-                .size(13.0)
+                .size(TEXT_BASE)
                 .strong()
                 .color(p.ink),
         );
@@ -1597,7 +1665,7 @@ impl PaperApp {
             } else {
                 "Wallpaper & Ambient Engine"
             })
-            .size(13.0)
+            .size(TEXT_BASE)
             .strong()
             .color(p.ink),
         );
@@ -1615,7 +1683,7 @@ impl PaperApp {
                     } else {
                         "Background mode (native GPU aurora/starfield or custom local wallpaper)"
                     })
-                    .size(12.0)
+                    .size(TEXT_SM)
                     .color(p.muted),
                 );
                 ui.add_space(8.0);
@@ -1668,7 +1736,7 @@ impl PaperApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(&self.wallpaper.image_path)
-                                    .size(11.0)
+                                    .size(TEXT_XS)
                                     .color(p.muted_soft),
                             )
                             .truncate(),
@@ -1683,7 +1751,7 @@ impl PaperApp {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             egui::RichText::new(if is_zh { "生效区域" } else { "Apply to" })
-                                .size(12.0)
+                                .size(TEXT_SM)
                                 .color(p.muted),
                         );
                         if ui
@@ -1725,7 +1793,7 @@ impl PaperApp {
                     });
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(if is_zh {"背景透明度"}else{"Background transparency"}).size(12.).color(p.muted));
+                    ui.label(egui::RichText::new(if is_zh {"背景透明度"}else{"Background transparency"}).size(TEXT_SM).color(p.muted));
                     // The preference stores opacity, so old wallpaper settings keep their appearance.
                     let mut transparency = self.wallpaper.transparency();
                     ui.spacing_mut().slider_width = (ui.available_width()-62.).clamp(70.,215.);
@@ -1749,7 +1817,7 @@ impl PaperApp {
             } else {
                 "Reader & Shortcuts"
             })
-            .size(21.0)
+            .size(TEXT_LG)
             .strong()
             .color(p.ink),
         );
@@ -1759,7 +1827,7 @@ impl PaperApp {
             } else {
                 "Customize PDF reader keyboard shortcuts and right-click selection menu items."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(14.0);
@@ -1814,7 +1882,7 @@ impl PaperApp {
                             } else {
                                 "Full-Document Bilingual Layout"
                             })
-                            .size(13.5)
+                            .size(TEXT_BASE)
                             .strong()
                             .color(p.ink),
                         );
@@ -1826,7 +1894,7 @@ impl PaperApp {
                                 } else {
                                     "Choose side-by-side, top-bottom, or sidebar-only layout for full-page translation"
                                 })
-                                .size(11.5)
+                                .size(TEXT_XS)
                                 .color(p.muted),
                             )
                             .wrap(),
@@ -1874,7 +1942,7 @@ impl PaperApp {
                     } else {
                         "Selection & Context Menu Items"
                     })
-                    .size(13.5)
+                    .size(TEXT_BASE)
                     .strong()
                     .color(p.ink),
                 );
@@ -1885,7 +1953,7 @@ impl PaperApp {
                     } else {
                         "Toggle which actions appear in the PDF selection bar and right-click menu."
                     })
-                    .size(11.5)
+                    .size(TEXT_XS)
                     .color(p.muted),
                 );
                 ui.add_space(8.0);
@@ -1958,7 +2026,7 @@ impl PaperApp {
                         } else {
                             "Keyboard Shortcuts"
                         })
-                        .size(13.5)
+                        .size(TEXT_BASE)
                         .strong()
                         .color(p.ink),
                     );
@@ -1982,13 +2050,13 @@ impl PaperApp {
                     } else {
                         "Supports single keys (H, T, Q, 1) or combos (Ctrl+C, Alt+T). Leave empty to disable."
                     })
-                    .size(11.5)
+                    .size(TEXT_XS)
                     .color(p.muted),
                 );
                 ui.add_space(8.0);
                 let rp = &mut self.reader_prefs;
                 let mut row = |ui: &mut egui::Ui, label: &str, val: &mut String| {
-                    ui.label(egui::RichText::new(label).size(12.5).color(p.body));
+                    ui.label(egui::RichText::new(label).size(TEXT_SM).color(p.body));
                     if ui
                         .add_sized(
                             [104.0, 26.0],
@@ -2044,7 +2112,7 @@ impl PaperApp {
             } else {
                 "Account & Group Profile"
             })
-            .size(21.0)
+            .size(TEXT_LG)
             .strong()
             .color(p.ink),
         );
@@ -2054,7 +2122,7 @@ impl PaperApp {
             } else {
                 "Manage your cloud login account and per-group display nicknames."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(14.0);
@@ -2079,7 +2147,7 @@ impl PaperApp {
                     if is_zh {
                         "云端账号（账号用户名）"
                     } else {
-                        "CLOUD ACCOUNT"
+                        "Cloud account"
                     },
                 );
                 ui.add_space(8.0);
@@ -2094,7 +2162,7 @@ impl PaperApp {
                         ui.label(
                             egui::RichText::new(format!("账号用户名：{}", self.cloud_username))
                                 .strong()
-                                .size(13.5)
+                                .size(TEXT_BASE)
                                 .color(p.ink),
                         );
                         ui.colored_label(p.success, "已登录");
@@ -2103,7 +2171,7 @@ impl PaperApp {
                         egui::RichText::new(format!(
                             "已同步云端群组：{cloud_count} 个"
                         ))
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted),
                     );
                     ui.add_space(4.0);
@@ -2165,23 +2233,26 @@ impl PaperApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new("云服务器：已配置（地址已隐藏）")
-                                    .size(12.0)
+                                    .size(TEXT_SM)
                                     .color(p.muted),
                             );
-                            if ui.small_button("修改地址").clicked() {
+                            if compact_button(ui, p, "修改地址").clicked() {
                                 self.cloud_auth_draft.editing_server_addr = true;
                             }
                         });
                     } else {
                         ui.horizontal(|ui| {
                             ui.label("云服务器地址（IP:端口，默认 19876）");
-                            if ui
-                                .small_button(if self.cloud_auth_draft.show_server_addr {
+                            if compact_button(
+                                ui,
+                                p,
+                                if self.cloud_auth_draft.show_server_addr {
                                     "隐藏"
                                 } else {
                                     "显示"
-                                })
-                                .clicked()
+                                },
+                            )
+                            .clicked()
                             {
                                 self.cloud_auth_draft.show_server_addr =
                                     !self.cloud_auth_draft.show_server_addr;
@@ -2321,7 +2392,7 @@ impl PaperApp {
                             ui.label(
                                 egui::RichText::new(&g.name)
                                     .strong()
-                                    .size(12.5)
+                                    .size(TEXT_SM)
                                     .color(p.ink),
                             );
                             ui.with_layout(
@@ -2336,7 +2407,7 @@ impl PaperApp {
                                     }
                                     ui.label(
                                         egui::RichText::new(shown)
-                                            .size(12.0)
+                                            .size(TEXT_SM)
                                             .color(p.muted),
                                     );
                                 },
@@ -2355,7 +2426,7 @@ impl PaperApp {
             } else {
                 "Word & WordCraft Citations"
             })
-            .size(21.0)
+            .size(TEXT_LG)
             .strong()
             .color(p.ink),
         );
@@ -2365,7 +2436,7 @@ impl PaperApp {
             } else {
                 "Insert live citations into Microsoft Word or local WordCraft documents."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(16.0);
@@ -2501,7 +2572,7 @@ impl PaperApp {
                         "WordCraft folder (optional)"
                     })
                     .strong()
-                    .size(13.5)
+                    .size(TEXT_BASE)
                     .color(p.ink),
                 );
                 ui.add_space(6.0);
@@ -2523,7 +2594,7 @@ impl PaperApp {
                     } else {
                         "wordcraft-cli.exe not found (safe to ignore if using Microsoft Word)."
                     })
-                    .size(11.5)
+                    .size(TEXT_XS)
                     .color(if ok { p.success } else { p.muted }),
                 );
             });
@@ -2532,7 +2603,7 @@ impl PaperApp {
     fn settings_endnote(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
         ui.label(
             egui::RichText::new(if is_zh { "EndNote 互通" } else { "EndNote Interop" })
-                .size(21.0)
+                .size(TEXT_LG)
                 .strong()
                 .color(p.ink),
         );
@@ -2542,7 +2613,7 @@ impl PaperApp {
             } else {
                 "Import from EndNote/RIS libraries or export to EndNote & Word Sources.xml."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(16.0);
@@ -2661,7 +2732,7 @@ impl PaperApp {
             } else {
                 "AI Model & API"
             })
-            .size(21.0)
+            .size(TEXT_LG)
             .strong()
             .color(p.ink),
         );
@@ -2671,7 +2742,7 @@ impl PaperApp {
             } else {
                 "Connect any OpenAI-compatible API for paper Q&A, summaries, and organization."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(16.0);
@@ -2693,7 +2764,7 @@ impl PaperApp {
             } else {
                 "Local Storage & Backup"
             })
-            .size(21.0)
+            .size(TEXT_LG)
             .strong()
             .color(p.ink),
         );
@@ -2703,7 +2774,7 @@ impl PaperApp {
             } else {
                 "All library metadata and PDF files are stored locally on your machine."
             })
-            .size(12.5)
+            .size(TEXT_SM)
             .color(p.muted),
         );
         ui.add_space(16.0);
@@ -2802,7 +2873,7 @@ impl PaperApp {
             if zh {
                 "账号头像与默认群组用户名"
             } else {
-                "AVATAR & DEFAULT GROUP NICKNAME"
+                "Avatar & default group nickname"
             },
         );
         ui.add_space(8.0);

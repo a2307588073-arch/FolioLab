@@ -381,7 +381,23 @@ fn cloud_account_register_login_group_roaming_and_restart() {
     )
     .unwrap();
 
-    // 2. Owner registers account with existing_user_id -> adopts the previously created room
+    // 2a. An attacker knowing only owner_id WITHOUT a room token proof MUST NOT hijack owner_id
+    let (_, attacker_reg) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "attacker".into(),
+            password: "password123".into(),
+            display_name: "Attacker".into(),
+            user_color: "#2F7D6D".into(),
+            existing_user_id: Some(owner_id.clone()),
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+    assert_ne!(attacker_reg.user_id, owner_id);
+    assert!(attacker_reg.groups.is_empty());
+
+    // 2b. Owner registers account with valid room claim_proof -> safely adopts the previously created room
     let (_, alice_reg) = auth_register(
         &base_addr,
         &AuthRegisterRequest {
@@ -390,6 +406,10 @@ fn cloud_account_register_login_group_roaming_and_restart() {
             display_name: "Alice".into(),
             user_color: "#CC785C".into(),
             existing_user_id: Some(owner_id.clone()),
+            claim_proofs: vec![ClaimProof {
+                group_id: room.group_id.clone(),
+                access_token: room.token.clone(),
+            }],
         },
     )
     .unwrap();
@@ -409,6 +429,7 @@ fn cloud_account_register_login_group_roaming_and_restart() {
             display_name: "Other".into(),
             user_color: "#2F7D6D".into(),
             existing_user_id: None,
+            claim_proofs: vec![],
         },
     )
     .is_err());
@@ -422,6 +443,7 @@ fn cloud_account_register_login_group_roaming_and_restart() {
             display_name: "Bob".into(),
             user_color: "#2F7D6D".into(),
             existing_user_id: None,
+            claim_proofs: vec![],
         },
     )
     .unwrap();
@@ -534,4 +556,108 @@ fn admin_permissions_survive_restart_and_support_offline_revocation() {
     store.set_admin(owner, uid, None, None).unwrap();
     drop(store);
     assert!(open().admins().unwrap().is_empty());
+}
+
+#[test]
+fn cloud_security_blocks_impersonation_and_rate_limit_reset() {
+    use crate::collab::cloud_server::start_test_cloud_server;
+    let lab = Lab::new();
+    let cloud_dir = lab.root.join("cloud-sec");
+    let srv = start_test_cloud_server(&cloud_dir, Some("xd".into())).unwrap();
+    let base_addr = srv.addr.clone();
+
+    let (_, alice) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "alice_sec".into(),
+            password: "password123".into(),
+            display_name: "Alice".into(),
+            user_color: "#1F6E5C".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+    let (_, bob) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "bob_sec".into(),
+            password: "password123".into(),
+            display_name: "Bob".into(),
+            user_color: "#2B5B84".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+
+    // F-03a: Unauthenticated caller cannot create a room impersonating Alice's registered user_id.
+    assert!(create_cloud_group(
+        &base_addr,
+        &CreateGroupRequest {
+            group_name: "Spoofed".into(),
+            user_id: alice.user_id.clone(),
+            user_name: "Fake".into(),
+            user_color: "#1F6E5C".into(),
+            server_key: Some("xd".into()),
+        },
+    )
+    .is_err());
+
+    // F-03b: Authenticated Bob passing Alice's user_id in body gets ownership bound to Bob's session.
+    let (_, bob_room) = create_cloud_group_with_auth(
+        &base_addr,
+        Some(&bob.auth_token),
+        &CreateGroupRequest {
+            group_name: "Bob Real Room".into(),
+            user_id: alice.user_id.clone(),
+            user_name: "Bob".into(),
+            user_color: "#2B5B84".into(),
+            server_key: Some("xd".into()),
+        },
+    )
+    .unwrap();
+    assert!(auth_groups(&base_addr, &alice.auth_token)
+        .unwrap()
+        .1
+        .groups
+        .is_empty());
+    let (_, bob_groups) = auth_groups(&base_addr, &bob.auth_token).unwrap();
+    assert_eq!(bob_groups.groups.len(), 1);
+    assert_eq!(bob_groups.groups[0].group_id, bob_room.group_id);
+
+    // F-02: Successful logins between failed guesses must NOT reset the per-IP auth failure counter.
+    for i in 0..20 {
+        if i == 10 {
+            assert!(auth_login(
+                &base_addr,
+                &AuthLoginRequest {
+                    username: "bob_sec".into(),
+                    password: "password123".into(),
+                },
+            )
+            .is_ok());
+        }
+        assert!(auth_login(
+            &base_addr,
+            &AuthLoginRequest {
+                username: "alice_sec".into(),
+                password: "wrongpassword".into(),
+            },
+        )
+        .is_err());
+    }
+    let blocked = auth_login(
+        &base_addr,
+        &AuthLoginRequest {
+            username: "alice_sec".into(),
+            password: "password123".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        blocked.contains("尝试次数过多"),
+        "expected rate limit 429 error, got: {blocked}"
+    );
+    drop(srv);
 }

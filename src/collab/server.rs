@@ -60,6 +60,20 @@ impl HubState {
         !token.is_empty() && inner.store.group.access_token == token
     }
 
+    pub(super) fn has_user(&self, user_id: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        inner.store.owner == user_id || inner.store.member_token(user_id).is_some()
+    }
+
+    pub(super) fn verify_member_token(&self, user_id: &str, token: &str) -> bool {
+        let Ok(inner) = self.inner.lock() else {
+            return false;
+        };
+        !token.is_empty() && inner.store.authenticated(token).as_deref() == Some(user_id)
+    }
+
     pub(super) fn account_group_record(
         &self,
         user_id: &str,
@@ -273,24 +287,27 @@ pub(super) async fn handle_join_with_prefix(
     inner
         .attempts
         .retain(|_, (at, _)| start.duration_since(*at) < Duration::from_secs(60));
-    let attempts = inner.attempts.entry(client_ip).or_insert((start, 0));
-    if attempts.1 >= 10 {
+    if inner
+        .attempts
+        .get(&client_ip)
+        .is_some_and(|(_, count)| *count >= 10)
+    {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    attempts.1 += 1;
     match inner.store.admit(&req) {
-        Ok(token) => {
-            inner.attempts.remove(&client_ip);
-            Json(JoinResponse {
-                group_id: inner.store.group.id.clone(),
-                group_name: inner.store.group.name.clone(),
-                token,
-                current_seq: inner.store.next_seq,
-                route_prefix,
-            })
-            .into_response()
+        Ok(token) => Json(JoinResponse {
+            group_id: inner.store.group.id.clone(),
+            group_name: inner.store.group.name.clone(),
+            token,
+            current_seq: inner.store.next_seq,
+            route_prefix,
+        })
+        .into_response(),
+        Err(msg) => {
+            let entry = inner.attempts.entry(client_ip).or_insert((start, 0));
+            entry.1 = entry.1.saturating_add(1);
+            (StatusCode::UNAUTHORIZED, msg).into_response()
         }
-        Err(msg) => (StatusCode::UNAUTHORIZED, msg).into_response(),
     }
 }
 

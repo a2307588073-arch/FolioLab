@@ -755,9 +755,13 @@ impl ReaderState {
                 }
 
                 // Continuous-scroll Original PDF canvas
+                crate::theme::apply_reader_scroll_style(ui);
                 let mut scroll = egui::ScrollArea::both()
                     .id_salt(("pdf_canvas", &self.paper_sha256))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    );
                 if let Some(sync_y) = self.sync_orig_scroll_y.take() {
                     scroll = scroll.vertical_scroll_offset(sync_y);
                     self.last_orig_scroll_y = sync_y;
@@ -1214,9 +1218,11 @@ impl ReaderState {
         }
 
         // Continuous-scroll Layout-Preserving Translated PDF canvas (pixel-locked to Original!)
+        crate::theme::apply_reader_scroll_style(ui);
         let mut scroll = egui::ScrollArea::both()
             .id_salt(("pdf_bilingual_canvas", &self.paper_sha256))
-            .auto_shrink([false, false]);
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded);
         if let Some(sync_y) = self.sync_trans_scroll_y.take() {
             scroll = scroll.vertical_scroll_offset(sync_y);
             self.last_trans_scroll_y = sync_y;
@@ -1618,9 +1624,13 @@ impl Reference<'_> {
                     ui.colored_label(p.error, e);
                     return;
                 }
+                crate::theme::apply_reader_scroll_style(ui);
                 let mut area = egui::ScrollArea::both()
                     .id_salt(("reference_pdf", &doc.paper_sha256))
-                    .auto_shrink([false, false]);
+                    .auto_shrink([false, false])
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    );
                 if let Some(page) = doc.scroll_to_page.take() {
                     doc.sync_orig_scroll_y = Some((doc.page_top_y(page, w) - 6.).max(0.));
                 }

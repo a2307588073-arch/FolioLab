@@ -3,9 +3,11 @@ use crate::i18n::{text as tr, Language};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::models::{Annotation, Collection, Paper, SortOrder, Tag};
 use crate::theme::{
-    apply_theme, citation_preview_box, clean_checkbox, danger_button, primary_button,
-    primary_button_state, secondary_button, secondary_button_state, section_header,
-    sidebar_footer_item, sidebar_nav_item, status_badge,
+    apply_theme_with_accent, citation_preview_box, clean_checkbox, compact_button,
+    danger_button, primary_button, primary_button_state, secondary_button,
+    secondary_button_state, section_header, sidebar_footer_item, sidebar_nav_item, status_badge,
+    AccentPreset, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_BASE, TEXT_LG, TEXT_MD,
+    TEXT_SM, TEXT_XS,
 };
 use crate::word_bridge::{
     endnote_enw_for, endnote_temp_citation, endnote_xml_for_papers, format_reference,
@@ -285,6 +287,7 @@ pub(crate) struct PaperApp {
     rename_paper_title: String,
     rename_paper_focus_pending: bool,
     dark_mode: bool,
+    accent_preset: AccentPreset,
     app_mode: AppMode,
     target_engine: TargetEngine,
     show_details_panel: bool,
@@ -332,7 +335,7 @@ pub(crate) struct PaperApp {
     notes_preview_mode: bool,
     citation_history: Vec<CitationHistoryItem>,
     reader_prefs: crate::reader::ReaderPrefs,
-    applied_theme_mode: Option<bool>,
+    applied_theme_mode: Option<(bool, AccentPreset)>,
     applied_window_title: String,
 }
 
@@ -438,6 +441,7 @@ impl PaperApp {
             rename_paper_title: String::new(),
             rename_paper_focus_pending: false,
             dark_mode: false,
+            accent_preset: AccentPreset::InkTeal,
             applied_theme_mode: None,
             applied_window_title: String::new(),
             app_mode: AppMode::Details,
@@ -526,6 +530,9 @@ impl PaperApp {
 
     fn load_prefs(&mut self) {
         self.dark_mode = self.get_pref("dark_mode").as_deref() == Some("1");
+        if let Some(accent) = self.get_pref("accent_preset") {
+            self.accent_preset = AccentPreset::from_str(&accent);
+        }
         if let Some(lang) = self.get_pref("language") {
             self.language = if lang == "en" {
                 Language::English
@@ -614,6 +621,7 @@ impl PaperApp {
 
     fn save_prefs(&self) {
         self.set_pref("dark_mode", if self.dark_mode { "1" } else { "0" });
+        self.set_pref("accent_preset", self.accent_preset.as_str());
         self.set_pref(
             "language",
             if self.language == Language::Chinese {
@@ -872,12 +880,11 @@ impl PaperApp {
                 match result {
                     Ok(info) => {
                         if crate::updater::is_newer_version(current, &info.tag_name) {
-                            let should_popup = manual || info.tag_name != self.dismissed_update_tag;
                             self.available_update = Some(info.clone());
-                            if should_popup {
-                                self.show_update_modal = true;
-                            }
+                            // Do not pop up the update modal automatically on background checks;
+                            // show a quiet badge beside "Settings" unless the user checked manually.
                             if manual {
+                                self.show_update_modal = true;
                                 self.set_notice(
                                     NoticeKind::Success,
                                     format!("发现新版本 {}！", info.tag_name),

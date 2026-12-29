@@ -38,7 +38,7 @@ impl PaperApp {
                     } else {
                         p
                     };
-                    // Bottom pinned flat `⚙ 设置` footer — no top separator line, exact 32px height aligned with center status bar
+                    // Bottom pinned flat `⚙ 设置` footer with quiet update pill on the right when a new release is available
                     egui::TopBottomPanel::bottom("sidebar_footer")
                         .show_separator_line(false)
                         .exact_height(32.0)
@@ -48,7 +48,84 @@ impl PaperApp {
                                 .inner_margin(egui::Margin::ZERO),
                         )
                         .show_inside(ui, |ui| {
-                            if sidebar_footer_item(
+                            let update_tag = self
+                                .available_update
+                                .as_ref()
+                                .map(|info| info.tag_name.clone());
+                            if let Some(tag) = update_tag {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let badge_text = if is_zh { "有新版本" } else { "Update" };
+                                    let badge_galley = ui.painter().layout_no_wrap(
+                                        badge_text.to_owned(),
+                                        egui::FontId::proportional(TEXT_XS),
+                                        p.primary,
+                                    );
+                                    let badge_w = (badge_galley.size().x + 22.0).max(58.0);
+                                    let settings_w = (ui.available_width() - badge_w - 6.0).max(68.0);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(settings_w, 32.0),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            if sidebar_footer_item(
+                                                ui,
+                                                &p,
+                                                Icon::Settings,
+                                                if is_zh { "设置" } else { "Settings" },
+                                            )
+                                            .on_hover_text(if is_zh {
+                                                "主题、语言、Word、AI 模型与备份设置"
+                                            } else {
+                                                "Theme, language, Word, AI & backups"
+                                            })
+                                            .clicked()
+                                            {
+                                                self.show_settings_modal = true;
+                                            }
+                                        },
+                                    );
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(badge_w, 22.0),
+                                        egui::Sense::click(),
+                                    );
+                                    if ui.is_rect_visible(rect) {
+                                        let bg = if resp.hovered() {
+                                            p.primary_tint.gamma_multiply(1.15)
+                                        } else {
+                                            p.primary_tint
+                                        };
+                                        ui.painter().rect(
+                                            rect,
+                                            egui::CornerRadius::same(RADIUS_PILL),
+                                            bg,
+                                            egui::Stroke::new(1.0_f32, p.primary),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().circle_filled(
+                                            egui::pos2(rect.left() + 8.5, rect.center().y),
+                                            3.0,
+                                            p.primary,
+                                        );
+                                        ui.painter().text(
+                                            egui::pos2(rect.left() + 15.0, rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            badge_text,
+                                            egui::FontId::proportional(TEXT_XS),
+                                            p.primary,
+                                        );
+                                    }
+                                    if resp
+                                        .on_hover_text(if is_zh {
+                                            format!("发现新版本 {tag}，点击查看更新详情")
+                                        } else {
+                                            format!("New version {tag} available — click to view")
+                                        })
+                                        .clicked()
+                                    {
+                                        self.show_update_modal = true;
+                                    }
+                                });
+                            } else if sidebar_footer_item(
                                 ui,
                                 &p,
                                 Icon::Settings,
@@ -265,7 +342,7 @@ impl PaperApp {
                                 {
                                     ui.painter().rect_stroke(
                                         col_hdr_rect,
-                                        egui::CornerRadius::same(5),
+                                        egui::CornerRadius::same(RADIUS_SM),
                                         egui::Stroke::new(1.5_f32, p.primary),
                                         egui::StrokeKind::Inside,
                                     );
@@ -382,13 +459,13 @@ impl PaperApp {
                                         };
                                         ui.painter().rect_filled(
                                             rect,
-                                            egui::CornerRadius::same(7),
+                                            egui::CornerRadius::same(RADIUS_MD),
                                             bg,
                                         );
                                         if is_drop_target {
                                             ui.painter().rect_stroke(
                                                 rect,
-                                                egui::CornerRadius::same(7),
+                                                egui::CornerRadius::same(RADIUS_MD),
                                                 egui::Stroke::new(1.5_f32, p.primary),
                                                 egui::StrokeKind::Inside,
                                             );
@@ -660,7 +737,7 @@ impl PaperApp {
                             ui.add_space(10.0);
                             collapsible_header(
                                 ui,
-                                if is_zh { "标签" } else { "TAGS" },
+                                if is_zh { "标签" } else { "Tags" },
                                 &mut self.sidebar_tags_open,
                             );
                             if self.sidebar_tags_open {
@@ -680,7 +757,7 @@ impl PaperApp {
                                         );
                                         ui.selectable_label(
                                             active,
-                                            egui::RichText::new(&tag.name).color(p.body).size(13.0),
+                                            egui::RichText::new(&tag.name).color(p.body).size(TEXT_BASE),
                                         )
                                     });
                                     let resp = response.inner;
@@ -692,7 +769,7 @@ impl PaperApp {
                                             } else {
                                                 "Tag color"
                                             })
-                                            .size(11.5)
+                                            .size(TEXT_XS)
                                             .color(p.muted),
                                         );
                                         ui.add_space(4.0);

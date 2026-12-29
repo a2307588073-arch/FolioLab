@@ -1,6 +1,78 @@
 use crate::icons::{paint_icon, Icon};
 use eframe::egui;
 
+// ── Unified Design Tokens (4-tier radii · 5-tier type scale) ──────────────
+pub(crate) const RADIUS_SM: u8 = 6;
+pub(crate) const RADIUS_MD: u8 = 8;
+pub(crate) const RADIUS_LG: u8 = 12;
+pub(crate) const RADIUS_PILL: u8 = 16;
+
+pub(crate) const TEXT_XS: f32 = 11.0;
+pub(crate) const TEXT_SM: f32 = 12.0;
+pub(crate) const TEXT_BASE: f32 = 13.0;
+pub(crate) const TEXT_MD: f32 = 15.0;
+pub(crate) const TEXT_LG: f32 = 22.0;
+
+const DEFAULT_SWATCH_COLOR: egui::Color32 = egui::Color32::from_rgb(43, 91, 132);
+
+pub(crate) fn parse_hex_color(value: &str) -> egui::Color32 {
+    let hex = value.trim_start_matches('#');
+    if hex.len() != 6 || !hex.is_ascii() {
+        return DEFAULT_SWATCH_COLOR;
+    }
+    let channel = |index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap_or(79);
+    egui::Color32::from_rgb(channel(0), channel(2), channel(4))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccentPreset {
+    InkTeal,
+    AcademicIndigo,
+    Terracotta,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 3] = [Self::InkTeal, Self::AcademicIndigo, Self::Terracotta];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InkTeal => "ink_teal",
+            Self::AcademicIndigo => "indigo",
+            Self::Terracotta => "terracotta",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s.trim() {
+            "indigo" => Self::AcademicIndigo,
+            "terracotta" => Self::Terracotta,
+            _ => Self::InkTeal,
+        }
+    }
+
+    pub fn label(self, is_zh: bool) -> &'static str {
+        match (self, is_zh) {
+            (Self::InkTeal, true) => "墨青",
+            (Self::InkTeal, false) => "Ink Teal",
+            (Self::AcademicIndigo, true) => "学术靛蓝",
+            (Self::AcademicIndigo, false) => "Indigo",
+            (Self::Terracotta, true) => "陶土橙",
+            (Self::Terracotta, false) => "Terracotta",
+        }
+    }
+
+    pub fn swatch(self, dark: bool) -> egui::Color32 {
+        match (self, dark) {
+            (Self::InkTeal, false) => egui::Color32::from_rgb(31, 110, 92), // #1F6E5C
+            (Self::InkTeal, true) => egui::Color32::from_rgb(77, 182, 157), // #4DB69D
+            (Self::AcademicIndigo, false) => egui::Color32::from_rgb(43, 91, 132), // #2B5B84
+            (Self::AcademicIndigo, true) => egui::Color32::from_rgb(110, 164, 214), // #6EA4D6
+            (Self::Terracotta, false) => egui::Color32::from_rgb(204, 120, 92), // #CC785C
+            (Self::Terracotta, true) => egui::Color32::from_rgb(224, 138, 108), // #E08A6C
+        }
+    }
+}
+
 #[derive(PartialEq, Eq, Clone, Copy)]
 pub(crate) enum Workspace {
     Library,
@@ -75,24 +147,66 @@ pub(crate) struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// Claude warm-paper light mode & warm-charcoal dark mode (eye-care editorial palette).
+    /// FolioLab editorial paper light mode & warm-charcoal dark mode with selectable brand accent.
     pub fn for_mode(dark: bool) -> Self {
+        Self::for_mode_with_accent(dark, AccentPreset::InkTeal)
+    }
+
+    pub fn for_mode_with_accent(dark: bool, accent: AccentPreset) -> Self {
+        let (primary, primary_hover, primary_active, primary_tint) = match (accent, dark) {
+            (AccentPreset::InkTeal, false) => (
+                egui::Color32::from_rgb(31, 110, 92),  // #1F6E5C scholarly ink-teal
+                egui::Color32::from_rgb(24, 92, 76),   // #185C4C
+                egui::Color32::from_rgb(19, 76, 62),   // #134C3E
+                egui::Color32::from_rgb(225, 240, 235), // #E1F0EB crisp sage-paper tint
+            ),
+            (AccentPreset::InkTeal, true) => (
+                egui::Color32::from_rgb(77, 182, 157), // #4DB69D luminous teal
+                egui::Color32::from_rgb(98, 198, 174),
+                egui::Color32::from_rgb(62, 164, 140),
+                egui::Color32::from_rgb(30, 56, 50),   // #1E3832 deep teal tint
+            ),
+            (AccentPreset::AcademicIndigo, false) => (
+                egui::Color32::from_rgb(43, 91, 132),  // #2B5B84 academic indigo
+                egui::Color32::from_rgb(35, 76, 112),
+                egui::Color32::from_rgb(28, 63, 94),
+                egui::Color32::from_rgb(226, 236, 246),
+            ),
+            (AccentPreset::AcademicIndigo, true) => (
+                egui::Color32::from_rgb(110, 164, 214), // #6EA4D6
+                egui::Color32::from_rgb(132, 180, 224),
+                egui::Color32::from_rgb(92, 148, 198),
+                egui::Color32::from_rgb(32, 48, 66),
+            ),
+            (AccentPreset::Terracotta, false) => (
+                egui::Color32::from_rgb(204, 120, 92), // #CC785C
+                egui::Color32::from_rgb(186, 104, 76),
+                egui::Color32::from_rgb(169, 88, 62),
+                egui::Color32::from_rgb(245, 230, 222),
+            ),
+            (AccentPreset::Terracotta, true) => (
+                egui::Color32::from_rgb(224, 138, 108), // #E08A6C
+                egui::Color32::from_rgb(236, 154, 126),
+                egui::Color32::from_rgb(212, 126, 96),
+                egui::Color32::from_rgb(64, 46, 38),
+            ),
+        };
         if dark {
             Self {
                 canvas: egui::Color32::from_rgb(22, 21, 19),        // #161513 deep warm charcoal
-                sidebar: egui::Color32::from_rgb(31, 30, 27),       // #1F1E1B elevated rail
-                surface_card: egui::Color32::from_rgb(42, 40, 36),  // #2A2824 clear card elevation
+                sidebar: egui::Color32::from_rgb(30, 29, 26),       // #1E1D1A elevated rail
+                surface_card: egui::Color32::from_rgb(41, 39, 35),  // #292723 clear card elevation
                 surface_input: egui::Color32::from_rgb(48, 46, 41), // #302E29 crisp input surface
-                hairline: egui::Color32::from_rgb(72, 68, 61),      // #48443D crisp divider
-                hairline_soft: egui::Color32::from_rgb(52, 49, 44), // #34312C subtle row hairline
+                hairline: egui::Color32::from_rgb(70, 66, 60),      // #46423C crisp divider
+                hairline_soft: egui::Color32::from_rgb(50, 47, 42), // #322F2A subtle row hairline
                 ink: egui::Color32::from_rgb(248, 246, 241),        // #F8F6F1 high-contrast ink
                 body: egui::Color32::from_rgb(228, 224, 216),       // #E4E0D8 crisp body text
                 muted: egui::Color32::from_rgb(180, 176, 168),      // #B4B0A8 clearly legible muted
                 muted_soft: egui::Color32::from_rgb(138, 134, 126), // #8A867E legible hint/icon
-                primary: egui::Color32::from_rgb(224, 138, 108),    // #E08A6C vibrant warm coral
-                primary_hover: egui::Color32::from_rgb(236, 154, 126),
-                primary_active: egui::Color32::from_rgb(212, 126, 96),
-                primary_tint: egui::Color32::from_rgb(64, 46, 38),  // #402E26 clear active tint
+                primary,
+                primary_hover,
+                primary_active,
+                primary_tint,
                 on_primary: egui::Color32::WHITE,
                 disabled_bg: egui::Color32::from_rgb(46, 44, 40),
                 disabled_fg: egui::Color32::from_rgb(122, 118, 112),
@@ -108,22 +222,22 @@ impl ThemePalette {
         } else {
             Self {
                 canvas: egui::Color32::from_rgb(250, 249, 245), // #FAF9F5 warm ivory paper
-                sidebar: egui::Color32::from_rgb(245, 240, 232), // #F5F0E8 warm oatmeal
-                surface_card: egui::Color32::from_rgb(239, 233, 222), // #EFE9DE warm cream card
-                surface_input: egui::Color32::from_rgb(246, 242, 235), // #F6F2EB soft warm paper input (never stark white)
-                hairline: egui::Color32::from_rgb(224, 217, 207), // #E0D9CF warm hairline
-                hairline_soft: egui::Color32::from_rgb(233, 228, 220), // #E9E4DC
+                sidebar: egui::Color32::from_rgb(244, 241, 234), // #F4F1EA calm editorial rail
+                surface_card: egui::Color32::from_rgb(238, 234, 225), // #EEEAE1 warm paper card
+                surface_input: egui::Color32::from_rgb(246, 243, 237), // #F6F3ED soft paper input
+                hairline: egui::Color32::from_rgb(220, 215, 206), // #DCD7CE crisp hairline
+                hairline_soft: egui::Color32::from_rgb(232, 228, 220), // #E8E4DC
                 ink: egui::Color32::from_rgb(20, 20, 19),       // #141413
-                body: egui::Color32::from_rgb(61, 61, 58),      // #3D3D3A
-                muted: egui::Color32::from_rgb(108, 106, 100),  // #6C6A64
-                muted_soft: egui::Color32::from_rgb(142, 139, 130), // #8E8B82
-                primary: egui::Color32::from_rgb(204, 120, 92), // #CC785C terracotta
-                primary_hover: egui::Color32::from_rgb(186, 104, 76),
-                primary_active: egui::Color32::from_rgb(169, 88, 62), // #A9583E
-                primary_tint: egui::Color32::from_rgb(245, 230, 222), // #F5E6DE
+                body: egui::Color32::from_rgb(56, 56, 53),      // #383835
+                muted: egui::Color32::from_rgb(104, 102, 96),   // #686660
+                muted_soft: egui::Color32::from_rgb(138, 135, 127), // #8A877F
+                primary,
+                primary_hover,
+                primary_active,
+                primary_tint,
                 on_primary: egui::Color32::WHITE,
-                disabled_bg: egui::Color32::from_rgb(232, 226, 218),
-                disabled_fg: egui::Color32::from_rgb(156, 151, 142),
+                disabled_bg: egui::Color32::from_rgb(232, 227, 219),
+                disabled_fg: egui::Color32::from_rgb(154, 149, 140),
                 accent_teal: egui::Color32::from_rgb(47, 133, 118),
                 accent_teal_tint: egui::Color32::from_rgb(226, 242, 238),
                 success: egui::Color32::from_rgb(47, 125, 69),
@@ -137,7 +251,7 @@ impl ThemePalette {
     }
 
     /// Return a true translucent glass variant of this palette when a wallpaper is painted behind a panel.
-    /// Uses linear premultiplied alpha so light surfaces never clamp to opaque white over bright wallpapers.
+    /// Uses linear premultiplied alpha so light surfaces preserve strong text contrast over bright wallpapers.
     pub fn for_wallpaper(mut self, dark: bool) -> Self {
         let glass = |c: egui::Color32, alpha: u8| {
             let a = alpha as u16;
@@ -149,27 +263,31 @@ impl ThemePalette {
             )
         };
         if dark {
-            self.canvas = glass(self.canvas, 96);
-            self.sidebar = glass(self.sidebar, 92);
-            self.surface_card = glass(self.surface_card, 108);
-            self.surface_input = glass(self.surface_input, 92);
-            self.hairline = glass(self.hairline, 100);
-            self.hairline_soft = glass(self.hairline_soft, 44);
-            self.primary_tint = glass(self.primary_tint, 142);
-            // Boost text/icon contrast so labels and badges stay crisp even over bright wallpapers
+            self.canvas = glass(self.canvas, 112);
+            self.sidebar = glass(self.sidebar, 108);
+            self.surface_card = glass(self.surface_card, 132);
+            self.surface_input = glass(self.surface_input, 118);
+            self.hairline = glass(self.hairline, 116);
+            self.hairline_soft = glass(self.hairline_soft, 56);
+            self.primary_tint = glass(self.primary_tint, 156);
             self.ink = egui::Color32::from_rgb(248, 246, 242);
             self.body = egui::Color32::from_rgb(235, 232, 226);
-            self.muted = egui::Color32::from_rgb(206, 202, 194);
-            self.muted_soft = egui::Color32::from_rgb(180, 176, 168);
+            self.muted = egui::Color32::from_rgb(208, 204, 196);
+            self.muted_soft = egui::Color32::from_rgb(184, 180, 172);
         } else {
-            let warm_tint = egui::Color32::from_rgb(244, 239, 231);
-            self.canvas = glass(warm_tint, 68);
-            self.sidebar = glass(warm_tint, 62);
-            self.surface_card = glass(self.surface_card, 74);
-            self.surface_input = glass(warm_tint, 56);
-            self.hairline = glass(egui::Color32::from_rgb(130, 124, 114), 56);
-            self.hairline_soft = glass(egui::Color32::from_rgb(120, 114, 106), 30);
-            self.primary_tint = glass(self.primary_tint, 118);
+            // Higher frosted paper scrim + deeper ink/muted luminance for crisp legibility over bright photos
+            let warm_tint = egui::Color32::from_rgb(248, 245, 239);
+            self.canvas = glass(warm_tint, 152);
+            self.sidebar = glass(warm_tint, 148);
+            self.surface_card = glass(self.surface_card, 168);
+            self.surface_input = glass(warm_tint, 164);
+            self.hairline = glass(egui::Color32::from_rgb(112, 106, 98), 86);
+            self.hairline_soft = glass(egui::Color32::from_rgb(112, 106, 98), 46);
+            self.primary_tint = glass(self.primary_tint, 178);
+            self.ink = egui::Color32::from_rgb(16, 16, 15);
+            self.body = egui::Color32::from_rgb(36, 35, 32);
+            self.muted = egui::Color32::from_rgb(70, 68, 62);
+            self.muted_soft = egui::Color32::from_rgb(98, 95, 88);
         }
         self
     }
@@ -210,7 +328,15 @@ pub(crate) fn apply_wallpaper_panel_visuals(
 }
 
 pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
-    let p = ThemePalette::for_mode(dark);
+    apply_theme_with_accent(ctx, dark, AccentPreset::InkTeal)
+}
+
+pub(crate) fn apply_theme_with_accent(
+    ctx: &egui::Context,
+    dark: bool,
+    accent: AccentPreset,
+) -> ThemePalette {
+    let p = ThemePalette::for_mode_with_accent(dark, accent);
     let mut visuals = if dark {
         egui::Visuals::dark()
     } else {
@@ -232,36 +358,36 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
     visuals.widgets.noninteractive.weak_bg_fill = p.sidebar;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.hairline);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.body);
-    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(RADIUS_MD);
 
     visuals.widgets.inactive.bg_fill = p.surface_input;
     visuals.widgets.inactive.weak_bg_fill = p.surface_card;
     visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, p.hairline);
     visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(RADIUS_MD);
 
     visuals.widgets.hovered.bg_fill = p.surface_card;
     visuals.widgets.hovered.weak_bg_fill = p.surface_card;
     visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
     visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(RADIUS_MD);
 
     // Keep active fg_stroke = p.ink so egui's RichText::strong() stays crisp on light & dark surfaces.
     visuals.widgets.active.bg_fill = p.primary_tint;
     visuals.widgets.active.weak_bg_fill = p.primary_tint;
     visuals.widgets.active.bg_stroke = egui::Stroke::new(1.2_f32, p.primary);
     visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.active.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.active.corner_radius = egui::CornerRadius::same(RADIUS_MD);
 
     visuals.widgets.open.bg_fill = p.surface_card;
     visuals.widgets.open.weak_bg_fill = p.surface_card;
     visuals.widgets.open.bg_stroke = egui::Stroke::new(1.0_f32, p.primary);
     visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, p.ink);
-    visuals.widgets.open.corner_radius = egui::CornerRadius::same(8);
+    visuals.widgets.open.corner_radius = egui::CornerRadius::same(RADIUS_MD);
 
-    visuals.window_corner_radius = egui::CornerRadius::same(14);
+    visuals.window_corner_radius = egui::CornerRadius::same(RADIUS_LG);
     visuals.window_stroke = egui::Stroke::new(1.0_f32, p.hairline);
-    visuals.menu_corner_radius = egui::CornerRadius::same(10);
+    visuals.menu_corner_radius = egui::CornerRadius::same(RADIUS_MD);
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 4],
         blur: 14,
@@ -284,6 +410,18 @@ pub(crate) fn apply_theme(ctx: &egui::Context, dark: bool) -> ThemePalette {
         style.interaction.resize_grab_radius_side = 5.0;
     });
     p
+}
+
+/// Restore a clear, draggable scrollbar specifically for PDF reading panes while keeping library/settings scrollbar-free.
+pub(crate) fn apply_reader_scroll_style(ui: &mut egui::Ui) {
+    let scroll = &mut ui.style_mut().spacing.scroll;
+    scroll.floating = false;
+    scroll.bar_width = 9.0;
+    scroll.floating_width = 9.0;
+    scroll.floating_allocated_width = 9.0;
+    scroll.bar_inner_margin = 3.0;
+    scroll.bar_outer_margin = 3.0;
+    scroll.handle_min_length = 32.0;
 }
 
 /// Render lightweight GitHub-style Markdown (headings, bullets, **bold**, `code`, blockquotes)
@@ -504,8 +642,9 @@ pub(crate) fn secondary_button_state(
     let btn = egui::Button::new(
         egui::RichText::new(label)
             .color(if enabled { p.ink } else { p.disabled_fg })
-            .size(13.0),
+            .size(TEXT_BASE),
     )
+    .min_size(egui::vec2(0.0, 28.0))
     .fill(if enabled {
         p.surface_input
     } else {
@@ -515,7 +654,7 @@ pub(crate) fn secondary_button_state(
         1.0_f32,
         if enabled { p.hairline } else { p.hairline_soft },
     ))
-    .corner_radius(egui::CornerRadius::same(7));
+    .corner_radius(egui::CornerRadius::same(RADIUS_MD));
     let resp = ui.add_enabled(enabled, btn);
     if !enabled {
         if let Some(reason) = disabled_reason {
@@ -523,6 +662,36 @@ pub(crate) fn secondary_button_state(
         }
     }
     resp
+}
+
+/// Compact inline action button replacing unstyled `ui.small_button` with unified height, radius, and typography.
+pub(crate) fn compact_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
+    compact_button_state(ui, p, label, true)
+}
+
+pub(crate) fn compact_button_state(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .color(if enabled { p.body } else { p.disabled_fg })
+            .size(TEXT_SM),
+    )
+    .min_size(egui::vec2(0.0, 24.0))
+    .fill(if enabled {
+        p.surface_input
+    } else {
+        p.disabled_bg
+    })
+    .stroke(egui::Stroke::new(
+        1.0_f32,
+        if enabled { p.hairline } else { p.hairline_soft },
+    ))
+    .corner_radius(egui::CornerRadius::same(RADIUS_SM));
+    ui.add_enabled(enabled, btn)
 }
 
 /// Top-bar mode switcher tab button (clearly distinguishes active mode vs inactive).
@@ -548,7 +717,7 @@ pub(crate) fn mode_tab_button(
     } else {
         egui::Stroke::NONE
     })
-    .corner_radius(egui::CornerRadius::same(7));
+    .corner_radius(egui::CornerRadius::same(RADIUS_MD));
     ui.add(btn)
 }
 
@@ -557,18 +726,19 @@ pub(crate) fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) ->
         egui::RichText::new(label)
             .color(p.error)
             .strong()
-            .size(13.0),
+            .size(TEXT_BASE),
     )
+    .min_size(egui::vec2(0.0, 28.0))
     .fill(p.error_tint)
     .stroke(egui::Stroke::new(1.0_f32, p.error))
-    .corner_radius(egui::CornerRadius::same(7));
+    .corner_radius(egui::CornerRadius::same(RADIUS_MD));
     ui.add(button)
 }
 
 pub(crate) fn section_header(ui: &mut egui::Ui, p: &ThemePalette, label: &str) {
     ui.label(
         egui::RichText::new(label)
-            .size(11.0)
+            .size(TEXT_SM)
             .strong()
             .color(p.muted),
     );
@@ -585,7 +755,7 @@ pub(crate) fn citation_preview_box(
     egui::Frame::NONE
         .fill(p.surface_input)
         .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-        .corner_radius(egui::CornerRadius::same(7))
+        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
         .inner_margin(egui::Margin::symmetric(10, 8))
         .show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(
@@ -657,7 +827,7 @@ pub(crate) fn sidebar_nav_item(
             egui::Color32::TRANSPARENT
         };
         ui.painter()
-            .rect_filled(rect, egui::CornerRadius::same(7), bg);
+            .rect_filled(rect, egui::CornerRadius::same(RADIUS_MD), bg);
         if selected {
             let accent = egui::Rect::from_min_size(
                 egui::pos2(rect.left() + 2.0, rect.top() + 6.0),
@@ -705,7 +875,7 @@ pub(crate) fn sidebar_footer_item(
     if ui.is_rect_visible(rect) {
         if response.hovered() {
             ui.painter()
-                .rect_filled(rect, egui::CornerRadius::same(7), p.surface_card);
+                .rect_filled(rect, egui::CornerRadius::same(RADIUS_MD), p.surface_card);
         }
         let icon_color = if response.hovered() { p.ink } else { p.muted };
         let icon_rect = egui::Rect::from_center_size(
@@ -802,11 +972,11 @@ pub(crate) fn status_badge(
     };
     let resp = egui::Frame::NONE
         .fill(bg)
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(RADIUS_PILL))
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.add(
-                egui::Label::new(egui::RichText::new(label).size(11.5).color(fg).strong())
+                egui::Label::new(egui::RichText::new(label).size(TEXT_XS).color(fg).strong())
                     .selectable(false),
             );
         })
@@ -814,7 +984,7 @@ pub(crate) fn status_badge(
     if ui.rect_contains_pointer(resp.rect) {
         ui.painter().rect_stroke(
             resp.rect,
-            egui::CornerRadius::same(10),
+            egui::CornerRadius::same(RADIUS_PILL),
             egui::Stroke::new(1.0_f32, fg),
             egui::StrokeKind::Inside,
         );
@@ -1093,7 +1263,7 @@ pub(crate) fn model_pill_button(
         };
         ui.painter().rect(
             rect,
-            egui::CornerRadius::same(14),
+            egui::CornerRadius::same(RADIUS_PILL),
             fill,
             egui::Stroke::new(1.0_f32, if resp.hovered() { p.primary } else { p.hairline }),
             egui::StrokeKind::Inside,
@@ -1152,7 +1322,7 @@ pub(crate) fn model_trigger_button(
         };
         ui.painter().rect(
             rect,
-            egui::CornerRadius::same(7),
+            egui::CornerRadius::same(RADIUS_MD),
             fill,
             egui::Stroke::new(1.0_f32, if resp.hovered() { p.primary } else { p.hairline }),
             egui::StrokeKind::Inside,
@@ -1251,7 +1421,7 @@ pub(crate) fn searchable_model_popup(
             egui::Frame::NONE
                 .fill(p.surface_input)
                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(14))
+                .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                 .shadow(shadow)
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
@@ -1381,7 +1551,7 @@ pub(crate) fn searchable_model_popup(
                                         };
                                         ui.painter().rect(
                                             row_rect,
-                                            egui::CornerRadius::same(9),
+                                            egui::CornerRadius::same(RADIUS_MD),
                                             bg,
                                             stroke,
                                             egui::StrokeKind::Inside,
@@ -1488,7 +1658,7 @@ pub(crate) fn searchable_model_popup(
                             }
                         }
                         if ui.is_rect_visible(track_rect) {
-                            let r = egui::CornerRadius::same(14);
+                            let r = egui::CornerRadius::same(RADIUS_PILL);
                             ui.painter().rect(
                                 track_rect,
                                 r,

@@ -16,7 +16,7 @@ impl PaperApp {
                     }
                 },
             );
-            ui.label(egui::RichText::new(message).size(12.).color(p.ink));
+            ui.label(egui::RichText::new(message).size(TEXT_SM).color(p.ink));
             if ui
                 .small_button(if zh { "取消" } else { "Cancel" })
                 .clicked()
@@ -52,7 +52,7 @@ impl PaperApp {
                 } else {
                     "API Base URL"
                 })
-                .size(12.5)
+                .size(TEXT_SM)
                 .strong()
                 .color(p.ink),
             );
@@ -75,7 +75,7 @@ impl PaperApp {
                 } else {
                     "Model ID"
                 })
-                .size(12.5)
+                .size(TEXT_SM)
                 .strong()
                 .color(p.ink),
             );
@@ -158,7 +158,7 @@ impl PaperApp {
             ui.add_space(6.);
             ui.label(
                 egui::RichText::new("API Key")
-                    .size(12.5)
+                    .size(TEXT_SM)
                     .strong()
                     .color(p.ink),
             );
@@ -192,7 +192,7 @@ impl PaperApp {
                 } else {
                     "Enter your Base URL, model ID, and API key to enable AI chat, summaries, and organization."
                 })
-                .size(11.5)
+                .size(TEXT_XS)
                 .color(p.muted),
             );
 
@@ -207,19 +207,19 @@ impl PaperApp {
                         p,
                         &if zh {
                             if self.ai.visible_models.is_empty() {
-                                format!("快捷切换显示模型 · 当前显示全部 ({})", self.ai.models.len())
+                                format!("快捷切换显示模型（当前全部 {} 个）", self.ai.models.len())
                             } else {
                                 format!(
-                                    "快捷切换显示模型 · 已选 {} / {}",
+                                    "快捷切换显示模型（已选 {} / {}）",
                                     self.ai.visible_models.len(),
                                     self.ai.models.len()
                                 )
                             }
                         } else if self.ai.visible_models.is_empty() {
-                            format!("VISIBLE MODELS · ALL ({})", self.ai.models.len())
+                            format!("Visible models (all {})", self.ai.models.len())
                         } else {
                             format!(
-                                "VISIBLE MODELS · {} / {}",
+                                "Visible models ({} / {})",
                                 self.ai.visible_models.len(),
                                 self.ai.models.len()
                             )
@@ -227,8 +227,7 @@ impl PaperApp {
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.ai.visible_models.is_empty()
-                            && ui
-                                .small_button(if zh { "显示全部" } else { "Show all" })
+                            && compact_button(ui, p, if zh { "显示全部" } else { "Show all" })
                                 .clicked()
                         {
                             self.ai.visible_models.clear();
@@ -248,8 +247,7 @@ impl PaperApp {
                 ui.add_space(4.);
                 egui::Frame::NONE
                     .fill(p.canvas)
-                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                    .corner_radius(egui::CornerRadius::same(8))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_MD))
                     .inner_margin(egui::Margin::same(8))
                     .show(ui, |ui| {
                         ui.set_width((field_w - 16.0).max(200.0));
@@ -278,16 +276,14 @@ impl PaperApp {
                             });
                     });
             }
-            ui.add_space(10.);
-            ui.separator();
-            ui.add_space(8.);
+            ui.add_space(14.);
             section_header(
                 ui,
                 p,
                 if zh {
                     "自定义提示词（Prompt）"
                 } else {
-                    "CUSTOM PROMPTS"
+                    "Custom prompts"
                 },
             );
             ui.add_space(4.);
@@ -298,7 +294,7 @@ impl PaperApp {
                     } else {
                         "Full-Paper Summary Prompt"
                     })
-                    .size(12.5)
+                    .size(TEXT_SM)
                     .strong()
                     .color(p.ink),
                 );
@@ -336,7 +332,7 @@ impl PaperApp {
                     } else {
                         "AI System Prompt"
                     })
-                    .size(12.5)
+                    .size(TEXT_SM)
                     .strong()
                     .color(p.ink),
                 );
@@ -414,7 +410,7 @@ impl PaperApp {
             ui.add_space(6.);
             ui.label(
                 egui::RichText::new(&self.ai.feedback)
-                    .size(12.)
+                    .size(TEXT_SM)
                     .color(p.muted),
             );
         }
@@ -461,7 +457,7 @@ impl PaperApp {
                         };
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(title_text).size(12.0).color(p.muted),
+                                egui::RichText::new(title_text).size(TEXT_SM).color(p.muted),
                             )
                             .truncate(),
                         );
@@ -475,7 +471,7 @@ impl PaperApp {
             egui::Frame::NONE
                 .fill(p.primary_tint)
                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                 .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
                     ui.label(
@@ -484,7 +480,7 @@ impl PaperApp {
                         } else {
                             "Configure your AI API in Settings first."
                         })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.ink),
                     );
                     ui.add_space(6.);
@@ -543,7 +539,7 @@ impl PaperApp {
                             ui.spacing_mut().item_spacing.x = 6.0;
                             ui.menu_button(
                                 egui::RichText::new("+")
-                                    .size(15.0)
+                                    .size(TEXT_MD)
                                     .strong()
                                     .color(p.muted),
                                 |ui| {
@@ -726,7 +722,7 @@ impl PaperApp {
                             } else {
                                 "Ask AI with full paper context"
                             })
-                            .size(13.5)
+                            .size(TEXT_BASE)
                             .strong()
                             .color(p.ink),
                         );
@@ -737,7 +733,7 @@ impl PaperApp {
                             } else {
                                 "Click + below for quick prompts"
                             })
-                            .size(11.5)
+                            .size(TEXT_XS)
                             .color(p.muted),
                         );
                     });
@@ -763,7 +759,7 @@ impl PaperApp {
                                 p.hairline
                             },
                         ))
-                        .corner_radius(egui::CornerRadius::same(10))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                         .inner_margin(egui::Margin::same(9))
                         .show(ui, |ui| {
                             ui.set_width((ui.available_width() - 4.0).max(140.0));
@@ -783,7 +779,7 @@ impl PaperApp {
                                 } else {
                                     "AI"
                                 })
-                                .size(11.0)
+                                .size(TEXT_XS)
                                 .strong()
                                 .color(if is_err {
                                     p.error
@@ -797,7 +793,7 @@ impl PaperApp {
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(&msg.content)
-                                        .size(12.5)
+                                        .size(TEXT_SM)
                                         .color(if is_err { p.error } else { p.ink }),
                                 )
                                 .wrap()
@@ -843,12 +839,12 @@ impl PaperApp {
                     ui.label(
                         egui::RichText::new(format!("{} · {}", cfg.model, cfg.base_url))
                             .color(p.muted)
-                            .size(12.),
+                            .size(TEXT_SM),
                     );
                     ui.add_space(6.);
                     ui.label(
                         egui::RichText::new(if zh { "整理策略（支持树状合集）" } else { "Organization mode" })
-                            .size(12.5)
+                            .size(TEXT_SM)
                             .strong()
                             .color(p.ink),
                     );
@@ -879,7 +875,7 @@ impl PaperApp {
                                 } else {
                                     "One path per line (Parent / Child):"
                                 })
-                                .size(11.5)
+                                .size(TEXT_XS)
                                 .color(p.muted),
                             );
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -914,7 +910,7 @@ impl PaperApp {
                                     "自动按「大合集 / 小合集」树状分类并优先复用已有合集；进入合集后可逐篇 ✓ 接受或 × 退回。"
                                 }
                             })
-                            .size(11.5)
+                            .size(TEXT_XS)
                             .color(p.muted),
                         );
                     }
@@ -1040,7 +1036,7 @@ impl PaperApp {
                                         if !g.reason.is_empty() {
                                             ui.label(
                                                 egui::RichText::new(&g.reason)
-                                                    .size(12.)
+                                                    .size(TEXT_SM)
                                                     .color(p.muted),
                                             );
                                         }

@@ -51,6 +51,7 @@ struct CloudInner {
     hubs: HashMap<String, HubState>,
     join_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
     auth_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
+    create_attempts: HashMap<std::net::IpAddr, (Instant, u16)>,
 }
 
 fn hash_password(password: &str, salt: &str) -> String {
@@ -150,6 +151,7 @@ impl CloudState {
                 hubs,
                 join_attempts: HashMap::new(),
                 auth_attempts: HashMap::new(),
+                create_attempts: HashMap::new(),
             })),
         })
     }
@@ -285,17 +287,24 @@ async fn handle_health(State(cloud): State<CloudState>) -> impl IntoResponse {
     }))
 }
 
-fn check_auth_rate_limit(inner: &mut CloudInner, ip: std::net::IpAddr) -> bool {
-    let start = Instant::now();
-    inner
-        .auth_attempts
-        .retain(|_, (at, _)| start.duration_since(*at) < Duration::from_secs(60));
-    let entry = inner.auth_attempts.entry(ip).or_insert((start, 0));
-    if entry.1 >= 20 {
-        return false;
-    }
-    entry.1 += 1;
-    true
+fn is_rate_limited(
+    map: &mut HashMap<std::net::IpAddr, (Instant, u16)>,
+    ip: std::net::IpAddr,
+    limit: u16,
+) -> bool {
+    let now_at = Instant::now();
+    map.retain(|_, (at, _)| now_at.duration_since(*at) < Duration::from_secs(60));
+    map.get(&ip).is_some_and(|(_, count)| *count >= limit)
+}
+
+fn record_rate_attempt(
+    map: &mut HashMap<std::net::IpAddr, (Instant, u16)>,
+    ip: std::net::IpAddr,
+) {
+    let now_at = Instant::now();
+    map.retain(|_, (at, _)| now_at.duration_since(*at) < Duration::from_secs(60));
+    let entry = map.entry(ip).or_insert((now_at, 0));
+    entry.1 = entry.1.saturating_add(1);
 }
 
 fn account_by_token(db: &Connection, headers: &HeaderMap) -> Option<(String, AccountRow)> {
@@ -354,9 +363,27 @@ async fn handle_auth_register(
         "#CC785C".to_owned()
     };
 
+    // Check rate limit before expensive hashing, and compute the password hash off the mutex lock.
+    {
+        let mut inner = cloud.inner.lock().unwrap();
+        if is_rate_limited(&mut inner.auth_attempts, addr.ip(), 20) {
+            return StatusCode::TOO_MANY_REQUESTS.into_response();
+        }
+    }
+    let salt = Uuid::new_v4().simple().to_string();
+    let password_for_hash = req.password.clone();
+    let salt_for_hash = salt.clone();
+    let Ok(pw_hash) = tokio::task::spawn_blocking(move || {
+        hash_password(&password_for_hash, &salt_for_hash)
+    })
+    .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
     let (auth_token, user_id) = {
         let mut inner = cloud.inner.lock().unwrap();
-        if !check_auth_rate_limit(&mut inner, addr.ip()) {
+        if is_rate_limited(&mut inner.auth_attempts, addr.ip(), 20) {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
         let exists: Option<String> = inner
@@ -369,10 +396,12 @@ async fn handle_auth_register(
             .optional()
             .unwrap_or(None);
         if exists.is_some() {
+            record_rate_attempt(&mut inner.auth_attempts, addr.ip());
             return (StatusCode::CONFLICT, "该用户名已被注册，请换一个或直接登录。").into_response();
         }
 
-        // Adopt the device's existing user_id if unclaimed so previously created cloud groups stay owned by this account.
+        // Only adopt an existing unclaimed user_id if either no room references it yet OR the caller
+        // presents a valid (group_id, access_token) proof belonging to that user_id on this server.
         let mut chosen_user_id = Uuid::new_v4().to_string();
         if let Some(candidate) = req.existing_user_id.as_deref().map(str::trim) {
             if Uuid::parse_str(candidate).is_ok() {
@@ -386,13 +415,20 @@ async fn handle_auth_register(
                     .optional()
                     .unwrap_or(None);
                 if claimed.is_none() {
-                    chosen_user_id = candidate.to_owned();
+                    let referenced_by_room = inner.hubs.values().any(|h| h.has_user(candidate));
+                    let has_valid_proof = req.claim_proofs.iter().any(|proof| {
+                        inner
+                            .hubs
+                            .get(proof.group_id.trim())
+                            .is_some_and(|h| h.verify_member_token(candidate, proof.access_token.trim()))
+                    });
+                    if !referenced_by_room || has_valid_proof {
+                        chosen_user_id = candidate.to_owned();
+                    }
                 }
             }
         }
 
-        let salt = Uuid::new_v4().simple().to_string();
-        let pw_hash = hash_password(&req.password, &salt);
         let created = now();
         if let Err(err) = inner.accounts_db.execute(
             "INSERT INTO accounts(user_id, username, display_name, user_color, password_salt, password_hash, created_at)
@@ -409,7 +445,6 @@ async fn handle_auth_register(
         ) {
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("创建登录会话失败：{err}")).into_response();
         }
-        inner.auth_attempts.remove(&addr.ip());
         (token, chosen_user_id)
     };
 
@@ -435,12 +470,13 @@ async fn handle_auth_login(
         return (StatusCode::BAD_REQUEST, "请输入用户名和密码。").into_response();
     }
 
-    let (auth_token, acc) = {
+    // Fetch account under short lock, then run password KDF off-lock (with dummy hash on miss).
+    let maybe_acc: Option<AccountRow> = {
         let mut inner = cloud.inner.lock().unwrap();
-        if !check_auth_rate_limit(&mut inner, addr.ip()) {
+        if is_rate_limited(&mut inner.auth_attempts, addr.ip(), 20) {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
-        let row: Option<AccountRow> = inner
+        inner
             .accounts_db
             .query_row(
                 "SELECT user_id, username, display_name, user_color, password_salt, password_hash
@@ -458,12 +494,30 @@ async fn handle_auth_login(
                 },
             )
             .optional()
-            .unwrap_or(None);
-        let Some(acc) = row else {
+            .unwrap_or(None)
+    };
+
+    let salt_for_check = maybe_acc
+        .as_ref()
+        .map(|a| a.password_salt.clone())
+        .unwrap_or_else(|| "00000000000000000000000000000000".to_owned());
+    let password_for_check = req.password.clone();
+    let Ok(computed) = tokio::task::spawn_blocking(move || {
+        hash_password(&password_for_check, &salt_for_check)
+    })
+    .await
+    else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+
+    let (auth_token, acc) = {
+        let mut inner = cloud.inner.lock().unwrap();
+        let Some(acc) = maybe_acc else {
+            record_rate_attempt(&mut inner.auth_attempts, addr.ip());
             return (StatusCode::UNAUTHORIZED, "用户名或密码不正确。").into_response();
         };
-        let computed = hash_password(&req.password, &acc.password_salt);
         if !constant_time_eq(&computed, &acc.password_hash) {
+            record_rate_attempt(&mut inner.auth_attempts, addr.ip());
             return (StatusCode::UNAUTHORIZED, "用户名或密码不正确。").into_response();
         }
         let token = Uuid::new_v4().to_string();
@@ -473,7 +527,6 @@ async fn handle_auth_login(
         ) {
             return (StatusCode::INTERNAL_SERVER_ERROR, format!("创建登录会话失败：{err}")).into_response();
         }
-        inner.auth_attempts.remove(&addr.ip());
         (token, acc)
     };
 
@@ -546,6 +599,8 @@ async fn handle_auth_logout(State(cloud): State<CloudState>, headers: HeaderMap)
 
 async fn handle_create_group(
     State(cloud): State<CloudState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(req): Json<CreateGroupRequest>,
 ) -> Response {
     let group_name = req.group_name.trim().to_owned();
@@ -560,12 +615,42 @@ async fn handle_create_group(
     }
 
     let mut inner = cloud.inner.lock().unwrap();
-    if let Some(expected_key) = &inner.server_key {
+    if is_rate_limited(&mut inner.create_attempts, addr.ip(), 10) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    if let Some(expected_key) = inner.server_key.clone() {
         let provided = req.server_key.as_deref().unwrap_or("").trim();
-        if provided != expected_key {
+        if !constant_time_eq(provided, &expected_key) {
+            record_rate_attempt(&mut inner.create_attempts, addr.ip());
             return (StatusCode::FORBIDDEN, "服务器创建口令不正确。").into_response();
         }
     }
+
+    // Bind room ownership to the authenticated account if X-Auth-Token is provided;
+    // block unauthenticated callers from impersonating an already-registered account's user_id.
+    let owner_id = if headers.get("x-auth-token").is_some() {
+        let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
+            record_rate_attempt(&mut inner.create_attempts, addr.ip());
+            return (StatusCode::UNAUTHORIZED, "登录会话已失效，请重新登录。").into_response();
+        };
+        acc.user_id
+    } else {
+        let claimed: Option<String> = inner
+            .accounts_db
+            .query_row(
+                "SELECT user_id FROM accounts WHERE user_id = ?1",
+                [&req.user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if claimed.is_some() {
+            record_rate_attempt(&mut inner.create_attempts, addr.ip());
+            return (StatusCode::UNAUTHORIZED, "该用户已绑定云端账号，请先登录后再创建群组。").into_response();
+        }
+        req.user_id.clone()
+    };
+    record_rate_attempt(&mut inner.create_attempts, addr.ip());
 
     let existing_pins: Vec<String> = inner.hubs.values().map(HubState::group_pin).collect();
     let mut pin = String::new();
@@ -597,7 +682,7 @@ async fn handle_create_group(
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
     let meta = RoomMeta {
-        owner_id: req.user_id.clone(),
+        owner_id: owner_id.clone(),
         group: group.clone(),
     };
     let Ok(meta_json) = serde_json::to_string_pretty(&meta) else {
@@ -606,7 +691,7 @@ async fn handle_create_group(
     if let Err(err) = std::fs::write(room_dir.join("meta.json"), meta_json) {
         return (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()).into_response();
     }
-    let hub = match HubState::open(group, req.user_id, room_dir) {
+    let hub = match HubState::open(group, owner_id, room_dir) {
         Ok(h) => h,
         Err(err) => return (StatusCode::INTERNAL_SERVER_ERROR, err).into_response(),
     };
@@ -633,23 +718,16 @@ async fn handle_root_join(
     let pin = req.pin.trim().to_owned();
     let matched: Option<(String, HubState)> = {
         let mut inner = cloud.inner.lock().unwrap();
-        let start = Instant::now();
-        inner
-            .join_attempts
-            .retain(|_, (at, _)| start.duration_since(*at) < Duration::from_secs(60));
-        let attempts = inner.join_attempts.entry(addr.ip()).or_insert((start, 0));
-        if attempts.1 >= 15 {
+        if is_rate_limited(&mut inner.join_attempts, addr.ip(), 15) {
             return StatusCode::TOO_MANY_REQUESTS.into_response();
         }
-        attempts.1 += 1;
-
         let found = inner
             .hubs
             .iter()
             .find(|(_, hub)| hub.group_pin() == pin)
             .map(|(gid, hub)| (gid.clone(), hub.clone()));
-        if found.is_some() {
-            inner.join_attempts.remove(&addr.ip());
+        if found.is_none() {
+            record_rate_attempt(&mut inner.join_attempts, addr.ip());
         }
         found
     };
@@ -697,6 +775,9 @@ async fn handle_group_dissolve(
     let Some(hub) = cloud.get_hub(&group_id) else {
         return (StatusCode::NOT_FOUND, "群组不存在或已被解散。").into_response();
     };
+    if Uuid::parse_str(&group_id).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     if !hub.is_owner_token(&token) {
         return (StatusCode::FORBIDDEN, "只有群主可以解散群组。").into_response();
     }

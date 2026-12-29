@@ -233,7 +233,7 @@ impl PaperApp {
                 }
                 ui.menu_button(
                     egui::RichText::new(if is_zh { "设状态" } else { "Status" })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.ink),
                     |ui| {
                         for (status, key) in [
@@ -252,7 +252,7 @@ impl PaperApp {
                 );
                 ui.menu_button(
                     egui::RichText::new(if is_zh { "引用" } else { "Cite" })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.ink),
                     |ui| {
                         if ui
@@ -283,7 +283,7 @@ impl PaperApp {
                 );
                 ui.menu_button(
                     egui::RichText::new(if is_zh { "导出" } else { "Export" })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.ink),
                     |ui| {
                         if ui
@@ -353,7 +353,8 @@ impl PaperApp {
                 };
                 ui.style_mut().spacing.scroll.floating = true;
                 let compact=ui.available_width()<560.;
-                ui.vertical(|ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
                         let collection_title;
                         let view_title = if self.show_trash {
                             tr(self.language, "trash")
@@ -377,7 +378,7 @@ impl PaperApp {
                         };
                         ui.add(egui::Label::new(
                             egui::RichText::new(view_title)
-                                .size(25.0)
+                                .size(TEXT_LG)
                                 .strong()
                                 .color(p.ink),
                         ).truncate());
@@ -396,22 +397,26 @@ impl PaperApp {
                                     self.papers.len(),
                                     tr(self.language, "count")
                                 ))
-                                .size(12.5)
+                                .size(TEXT_SM)
                                 .color(p.muted),
                             );
                             if let Some(cid) = active_cid.filter(|_| pending_in_col > 0) {
+                                ui.add_space(6.0);
                                 ui.label(
                                     egui::RichText::new(if is_zh {
-                                        format!("·  {pending_in_col} 篇待确认 AI 归类")
+                                        format!("{pending_in_col} 篇待确认 AI 归类")
                                     } else {
-                                        format!("·  {pending_in_col} pending AI review")
+                                        format!("{pending_in_col} pending AI review")
                                     })
-                                    .size(12.0)
+                                    .size(TEXT_SM)
                                     .color(p.primary_active),
                                 );
-                                if ui
-                                    .small_button(if is_zh { "全部接受" } else { "Accept all" })
-                                    .clicked()
+                                if compact_button(
+                                    ui,
+                                    &p,
+                                    if is_zh { "全部接受" } else { "Accept all" },
+                                )
+                                .clicked()
                                 {
                                     if let Err(err) = self.accept_all_ai_in_collection(cid) {
                                         self.set_notice(NoticeKind::Error, err);
@@ -420,6 +425,7 @@ impl PaperApp {
                             }
                         });
                     });
+                });
                 ui.add_space(10.0);
 
                 let avail_w = ui.available_width();
@@ -542,7 +548,7 @@ impl PaperApp {
                                             ui.add(
                                                 egui::Label::new(
                                                 egui::RichText::new(format!("{}{arrow}",tr(self.language,key)))
-                                                        .size(12.)
+                                                        .size(TEXT_SM)
                                                         .strong()
                                                         .color(p.muted),
                                                 )
@@ -565,7 +571,7 @@ impl PaperApp {
                                     if mresp.hovered() {
                                         ui.painter().rect_filled(
                                             mrect,
-                                            egui::CornerRadius::same(5),
+                                            egui::CornerRadius::same(RADIUS_SM),
                                             p.surface_card,
                                         );
                                     }
@@ -706,7 +712,7 @@ impl PaperApp {
                                         } else {
                                             "Visible columns"
                                         })
-                                        .size(11.5)
+                                        .size(TEXT_XS)
                                         .strong()
                                         .color(p.muted),
                                     );
@@ -723,7 +729,7 @@ impl PaperApp {
                                             let lbl = ui.add(
                                                 egui::Label::new(
                                                     egui::RichText::new(tr(self.language, key))
-                                                        .size(12.5)
+                                                        .size(TEXT_SM)
                                                         .color(p.ink),
                                                 )
                                                 .sense(egui::Sense::click()),
@@ -773,7 +779,7 @@ impl PaperApp {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             egui::RichText::new(tr(self.language, "empty"))
-                                .size(20.0)
+                                .size(TEXT_LG)
                                 .strong()
                                 .color(p.ink),
                         );
@@ -881,15 +887,27 @@ impl PaperApp {
                             let mut md_badge_rect = egui::Rect::NOTHING;
                             let is_pending_md = pending_summary_id == Some(paper.id);
                             let has_saved_md = self.ai.summary_paper_ids.contains(&paper.id);
-                            let row_inner = egui::Frame::NONE
-                                .fill(row_bg)
-                                .stroke(row_stroke)
-                                .corner_radius(egui::CornerRadius::same(8))
-                                .inner_margin(egui::Margin::symmetric(8, 7))
-                                .show(ui, |ui| {
-                                    let body_height=if compact {44.}else{24.};
-                                    ui.allocate_ui_with_layout(egui::vec2((avail_w-18.).max(0.),body_height),egui::Layout::left_to_right(egui::Align::Center),|ui| {
-                                        ui.set_min_width((avail_w - 18.).max(0.));
+                            let (row_rect, _) = ui.allocate_exact_size(
+                                egui::vec2(avail_w, row_height),
+                                egui::Sense::hover(),
+                            );
+                            if ui.is_rect_visible(row_rect) {
+                                ui.painter().rect(
+                                    row_rect,
+                                    egui::CornerRadius::same(RADIUS_MD),
+                                    row_bg,
+                                    row_stroke,
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            let inner_rect = row_rect.shrink2(egui::vec2(8.0, 4.0));
+                            let row_resp = ui
+                                .allocate_new_ui(
+                                    egui::UiBuilder::new()
+                                        .max_rect(inner_rect)
+                                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
+                                    |ui| {
+                                        ui.set_min_size(inner_rect.size());
                                         // Keep checkbox OUTSIDE the row click-interact area so it always toggles cleanly!
                                         let checkbox=clean_checkbox(ui, &p, checked, false);
                                         selection_area.exclude(checkbox.rect);
@@ -917,7 +935,7 @@ impl PaperApp {
                                                             egui::Label::new(
                                                                 egui::RichText::new(&paper.title)
                                                                     .strong()
-                                                                    .size(13.5)
+                                                                    .size(TEXT_BASE)
                                                                     .color(p.ink),
                                                             )
                                                             .truncate()
@@ -935,7 +953,7 @@ impl PaperApp {
                                                         ui.add(
                                                             egui::Label::new(
                                                                 egui::RichText::new(metadata)
-                                                                    .size(11.5)
+                                                                    .size(TEXT_XS)
                                                                     .color(p.muted),
                                                             )
                                                             .truncate()
@@ -977,7 +995,7 @@ impl PaperApp {
                                                             egui::Label::new(
                                                                 egui::RichText::new(&paper.title)
                                                                     .strong()
-                                                                    .size(13.5)
+                                                                    .size(TEXT_BASE)
                                                                     .color(p.ink),
                                                             )
                                                             .truncate()
@@ -1012,7 +1030,7 @@ impl PaperApp {
                                                             ui.add(
                                                                 egui::Label::new(
                                                                     egui::RichText::new(text)
-                                                                        .size(12.5)
+                                                                        .size(TEXT_SM)
                                                                         .color(p.muted),
                                                                 )
                                                                 .truncate()
@@ -1058,7 +1076,7 @@ impl PaperApp {
                                                                 egui::Label::new(
                                                                     egui::RichText::new(stars)
                                                                         .color(p.warning)
-                                                                        .size(12.5),
+                                                                        .size(TEXT_SM),
                                                                 )
                                                                 .truncate()
                                                                 .selectable(false),
@@ -1088,7 +1106,7 @@ impl PaperApp {
                                                                     0.9_f32, fg,
                                                                 ))
                                                                 .corner_radius(
-                                                                    egui::CornerRadius::same(5),
+                                                                    egui::CornerRadius::same(RADIUS_SM),
                                                                 )
                                                                 .inner_margin(
                                                                     egui::Margin::symmetric(4, 1),
@@ -1121,7 +1139,7 @@ impl PaperApp {
                                                                     .rect_contains_pointer(slot_r);
                                                                 ui.painter().rect(
                                                                     slot_r,
-                                                                    egui::CornerRadius::same(5),
+                                                                    egui::CornerRadius::same(RADIUS_SM),
                                                                     if hovered {
                                                                         p.surface_card
                                                                     } else {
@@ -1336,27 +1354,26 @@ impl PaperApp {
                                             }
                                         }
                                         row_resp
-                                    })
-                                    .inner
-                                });
+                                    },
+                                )
+                                .inner;
                             // Subtle hover highlight & clean editorial hairline divider
                             if !is_selected {
-                                if row_inner.inner.hovered() {
+                                if row_resp.hovered() {
                                     ui.painter().rect_filled(
-                                        row_inner.response.rect,
-                                        egui::CornerRadius::same(8),
+                                        row_rect,
+                                        egui::CornerRadius::same(RADIUS_MD),
                                         p.surface_card.gamma_multiply_u8(120),
                                     );
                                 }
                                 ui.painter().hline(
-                                    (row_inner.response.rect.left() + 8.0)
-                                        ..=(row_inner.response.rect.right() - 8.0),
-                                    row_inner.response.rect.bottom(),
+                                    (row_rect.left() + 8.0)..=(row_rect.right() - 8.0),
+                                    row_rect.bottom(),
                                     egui::Stroke::new(0.75_f32, p.hairline_soft),
                                 );
                             }
 
-                            let response = row_inner.inner.on_hover_text(format!(
+                            let response = row_resp.on_hover_text(format!(
                                 "{}\n{} · {} · {}",
                                 paper.title, paper.authors, paper.journal, paper.year
                             ));
@@ -1364,7 +1381,7 @@ impl PaperApp {
                                 response.scroll_to_me(Some(egui::Align::Center));
                                 self.scroll_to_paper_id = None;
                             }
-                            selection_area.row(row_inner.response.rect,paper.id,source);
+                            selection_area.row(row_rect,paper.id,source);
                             selection_area.exclude(title_rect);
                             let from_title=ui.input(|i|i.pointer.press_origin()).is_some_and(|pos|title_rect.contains(pos));
                             let chosen=|app:&Self|if checked {app.selected_ids.iter().copied().collect::<Vec<_>>()}else{vec![paper.id]};
@@ -1617,7 +1634,6 @@ impl PaperApp {
                                     self.set_notice(NoticeKind::Error, error);
                                 }
                             }
-                            ui.add_space(2.0);
                         };
                         for row in visible {
                             match row {

@@ -242,7 +242,7 @@ impl PaperApp {
                                 p.primary
                             };
                             ui.painter()
-                                .rect_filled(imp_rect, egui::CornerRadius::same(7), fill);
+                                .rect_filled(imp_rect, egui::CornerRadius::same(RADIUS_MD), fill);
                             paint_icon(
                                 ui.painter(),
                                 egui::Rect::from_center_size(
@@ -313,7 +313,7 @@ impl PaperApp {
                                 },
                                 tr(self.language, "count")
                             ))
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .strong()
                             .color(p.ink),
                         );
@@ -355,7 +355,7 @@ impl PaperApp {
                         .add(
                             egui::Label::new(
                                 egui::RichText::new(engine_label)
-                                    .size(12.0)
+                                    .size(TEXT_SM)
                                     .color(engine_color),
                             )
                             .sense(egui::Sense::click()),
@@ -407,7 +407,7 @@ impl PaperApp {
                                 ui.set_max_width(label_w);
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(status_text).size(12.0).color(p.ink),
+                                        egui::RichText::new(status_text).size(TEXT_SM).color(p.ink),
                                     )
                                     .truncate(),
                                 );
@@ -423,10 +423,7 @@ impl PaperApp {
                         );
                         ui.painter()
                             .rect_filled(fill_rect, egui::CornerRadius::same(3), p.primary);
-                        if ui
-                            .small_button(if is_zh { "停止" } else { "Stop" })
-                            .clicked()
-                        {
+                        if compact_button(ui, &p, if is_zh { "停止" } else { "Stop" }).clicked() {
                             batch
                                 .cancel
                                 .store(true, std::sync::atomic::Ordering::Release);
@@ -448,11 +445,11 @@ impl PaperApp {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(if progress > 0 {
-                                    format!("{} · {progress}%", job.label)
+                                    format!("{} {progress}%", job.label)
                                 } else {
                                     job.label.clone()
                                 })
-                                .size(12.)
+                                .size(TEXT_SM)
                                 .color(p.muted),
                             )
                             .truncate(),
@@ -479,7 +476,7 @@ impl PaperApp {
                                     ui.add(
                                         egui::Label::new(
                                             egui::RichText::new(&self.notice)
-                                                .size(12.0)
+                                                .size(TEXT_SM)
                                                 .color(msg_fg),
                                         )
                                         .truncate(),
@@ -502,13 +499,13 @@ impl PaperApp {
                             };
                             let btn = egui::Button::new(
                                 egui::RichText::new(label)
-                                    .size(11.5)
+                                    .size(TEXT_XS)
                                     .strong()
                                     .color(p.primary_active),
                             )
                             .fill(p.primary_tint)
                             .stroke(egui::Stroke::new(1.0_f32, p.primary))
-                            .corner_radius(egui::CornerRadius::same(10));
+                            .corner_radius(egui::CornerRadius::same(RADIUS_PILL));
                             if ui
                                 .add(btn)
                                 .on_hover_text(if is_zh {

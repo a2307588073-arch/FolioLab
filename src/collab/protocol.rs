@@ -12,6 +12,12 @@ pub(crate) struct CreateGroupRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ClaimProof {
+    pub group_id: String,
+    pub access_token: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AuthRegisterRequest {
     pub username: String,
     pub password: String,
@@ -19,6 +25,8 @@ pub(crate) struct AuthRegisterRequest {
     pub user_color: String,
     #[serde(default)]
     pub existing_user_id: Option<String>,
+    #[serde(default)]
+    pub claim_proofs: Vec<ClaimProof>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

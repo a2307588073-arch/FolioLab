@@ -12,14 +12,7 @@ mod paper_list;
 mod sidebar;
 mod toolbar;
 
-fn parse_hex_color(value: &str) -> egui::Color32 {
-    let hex = value.trim_start_matches('#');
-    if hex.len() != 6 || !hex.is_ascii() {
-        return egui::Color32::from_rgb(79, 134, 198);
-    }
-    let channel = |index| u8::from_str_radix(&hex[index..index + 2], 16).unwrap_or(79);
-    egui::Color32::from_rgb(channel(0), channel(2), channel(4))
-}
+use crate::theme::parse_hex_color;
 
 fn percent_encode_path(input: &str) -> String {
     let mut encoded = String::new();
@@ -35,7 +28,7 @@ fn percent_encode_path(input: &str) -> String {
 
 impl eframe::App for PaperApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        ThemePalette::for_mode(self.dark_mode)
+        ThemePalette::for_mode_with_accent(self.dark_mode, self.accent_preset)
             .canvas
             .to_normalized_gamma_f32()
     }
@@ -103,11 +96,11 @@ impl PaperApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));
             self.applied_window_title = title.to_owned();
         }
-        let p = if self.applied_theme_mode != Some(self.dark_mode) {
-            self.applied_theme_mode = Some(self.dark_mode);
-            apply_theme(ctx, self.dark_mode)
+        let p = if self.applied_theme_mode != Some((self.dark_mode, self.accent_preset)) {
+            self.applied_theme_mode = Some((self.dark_mode, self.accent_preset));
+            apply_theme_with_accent(ctx, self.dark_mode, self.accent_preset)
         } else {
-            ThemePalette::for_mode(self.dark_mode)
+            ThemePalette::for_mode_with_accent(self.dark_mode, self.accent_preset)
         };
         let is_zh = self.language == Language::Chinese;
 

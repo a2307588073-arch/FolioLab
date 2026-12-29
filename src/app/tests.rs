@@ -1234,22 +1234,25 @@ fn filtered_editor_only_saves_real_changes_and_can_locate_paper() {
                 _ => None,
             })
             .expect("locate icon");
-        let batch = out
+        let batch_pos = out
             .shapes
             .iter()
             .find_map(|s| match &s.shape {
                 egui::Shape::Text(t)
-                    if t.galley.text().starts_with("批量补全")
-                        || t.galley.text().starts_with("Batch") =>
+                    if t.galley.text() == "批量补全…" || t.galley.text() == "Batch Enrich…" =>
                 {
                     Some(t.visual_bounding_rect().center())
                 }
                 _ => None,
             })
-            .expect("batch");
+            .expect("Batch Enrich button in details panel");
+        let has_open_pdf = out.shapes.iter().any(|s| match &s.shape {
+            egui::Shape::Text(t) => t.galley.text() == "打开 PDF" || t.galley.text() == "Open PDF",
+            _ => false,
+        });
         assert!(
-            (pos.y - batch.y).abs() < 5.,
-            "width {width} {pos:?} {batch:?}"
+            !has_open_pdf && pos.y < 120. && batch_pos.y < 180. && batch_pos.x > 800.,
+            "width {width} locate={pos:?} batch={batch_pos:?} has_open_pdf={has_open_pdf}"
         );
     }
     app.locate_selected().unwrap();
@@ -1406,4 +1409,149 @@ fn split_reader_renders_two_pdfs_and_swaps_without_closing_tabs() {
     click_named(&mut app, &ctx, "End split");
     assert!(app.split_reader.is_none());
     assert_eq!(app.reader_tab_count(), 2);
+}
+
+#[test]
+fn library_bottom_overscroll_does_not_jitter() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.language = Language::English;
+    app.show_settings_modal = false;
+    for i in 1..=20 {
+        app.db
+            .execute(
+                "INSERT INTO papers(id,title,authors,year,journal) VALUES(?1,?2,'Author','2025','Journal')",
+                params![i, format!("Paper {i:02}")],
+            )
+            .unwrap();
+    }
+    app.reload().unwrap();
+    let bottom_title = app.papers.last().unwrap().title.clone();
+
+    // Sweep realistic window heights (680..=740, covering > 1 full 48px row pitch) at 1px step.
+    for viewport_h in 680..=740 {
+        let ctx = egui::Context::default();
+        let mut time = 0.0_f64;
+        let mut run_step = |app: &mut PaperApp, events: Vec<egui::Event>| -> Option<f32> {
+            time += 1.0 / 60.0;
+            let out = ctx.run(
+                egui::RawInput {
+                    time: Some(time),
+                    predicted_dt: 1.0 / 60.0,
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280., viewport_h as f32),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.draw_frame(ctx),
+            );
+            out.shapes.iter().find_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.galley.text() == bottom_title => {
+                    Some(t.visual_bounding_rect().min.y)
+                }
+                _ => None,
+            })
+        };
+
+        let center = egui::pos2(540., 360.);
+        run_step(&mut app, vec![egui::Event::PointerMoved(center)]);
+        for _ in 0..25 {
+            run_step(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(center),
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -3.0),
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        let mut ys = Vec::new();
+        for i in 0..16 {
+            let mut events = vec![egui::Event::PointerMoved(center)];
+            if i % 3 == 0 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, -3.0),
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            ys.push(run_step(&mut app, events));
+        }
+        let baseline = ys[0].expect("Bottom paper should be visible");
+        let max_delta = ys
+            .iter()
+            .map(|y| (y.expect("Bottom paper disappeared") - baseline).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_delta < 0.5,
+            "Bottom overscroll jitter at viewport_h={viewport_h}! {bottom_title} y={ys:?} (max_delta={max_delta})"
+        );
+    }
+}
+
+#[test]
+fn background_update_shows_sidebar_badge_instead_of_popup() {
+    let profile = TestProfile::create();
+    let mut app = profile.open();
+    app.language = Language::Chinese;
+    app.show_settings_modal = false;
+    app.sidebar_collapsed = false;
+    let (tx, rx) = mpsc::channel();
+    tx.send((
+        false,
+        Ok(crate::updater::ReleaseInfo {
+            tag_name: "v9.9.9".into(),
+            version: "9.9.9".into(),
+            title: "Test".into(),
+            notes: "Notes".into(),
+            html_url: "https://github.com/shiscool/FolioLab/releases/tag/v9.9.9".into(),
+            asset: None,
+        }),
+    ))
+    .unwrap();
+    app.update_rx = Some(rx);
+    let ctx = egui::Context::default();
+    let out = frame(&mut app, &ctx, vec![]);
+    assert!(app.available_update.is_some());
+    assert!(
+        !app.show_update_modal,
+        "Background update check must not pop up modal automatically"
+    );
+    let badge_pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "有新版本" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Sidebar should show quiet '有新版本' badge beside Settings");
+    let settings_pos = out
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == "设置" => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+        .expect("Sidebar should show Settings button");
+    assert!(
+        badge_pos.x > settings_pos.x && (badge_pos.y - settings_pos.y).abs() < 8.0,
+        "Update badge {badge_pos:?} should sit to the right of Settings {settings_pos:?}"
+    );
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(badge_pos)]);
+    for pressed in [true, false] {
+        frame(&mut app, &ctx, pointer(badge_pos, pressed));
+    }
+    assert!(
+        app.show_update_modal,
+        "Clicking the sidebar update badge should open the update modal"
+    );
 }

@@ -124,18 +124,13 @@ impl PaperApp {
         is_zh: bool,
         input_w: f32,
     ) {
-        let mut open_pdf = false;
         let mut open_url: Option<String> = None;
         let mut saved_id = None;
         let mut add_annotation = false;
         let mut delete_annotation_id = None;
-        ui.horizontal(|ui| {
-            section_header(ui, &p, tr(self.language, "details"));
-        });
-        ui.add_space(6.0);
         let mut trigger_online_search = false;
+        let mut open_batch_enrich = false;
         let mut locate = false;
-        let mut open_batch_modal = false;
         let mut open_summary_id: Option<i64> = None;
         let mut confirm_summary = false;
         let mut discard_summary = false;
@@ -150,6 +145,21 @@ impl PaperApp {
             .into_iter()
             .map(|(depth, col)| (depth, col.id, self.collection_display_name(col)))
             .collect();
+        ui.horizontal(|ui| {
+            section_header(ui, &p, tr(self.language, "details"));
+            if self.selected.is_some() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    locate = icon_button(ui, Icon::Locate, p.ink, p.surface_card, None, 28.0)
+                        .on_hover_text(if is_zh {
+                            "在文库中定位此文献"
+                        } else {
+                            "Locate in library"
+                        })
+                        .clicked();
+                });
+            }
+        });
+        ui.add_space(6.0);
         if let Some(paper) = &mut self.selected {
             let can_search_online = !self.searching_online
                 && !has_batch_running
@@ -157,39 +167,42 @@ impl PaperApp {
                     || !paper.pdf_path.trim().is_empty()
                     || (!paper.title.trim().is_empty()
                         && !paper.title.trim().eq_ignore_ascii_case("untitled paper")));
+            let has_pdf = !paper.pdf_path.trim().is_empty();
             let online_label = if self.searching_online {
-                if is_zh {
-                    "正在联网检索…"
-                } else {
-                    "Searching online…"
-                }
+                if is_zh { "检索中…" } else { "Searching…" }
             } else if is_zh {
-                "联网补全信息"
+                "联网补全"
             } else {
-                "Fetch Metadata"
+                "Fetch"
             };
-            let compact = input_w < 268.;
-            let online_label = if compact && !self.searching_online { if is_zh {"联网补全"} else {"Fetch"} } else {online_label};
+            let mut save_details = false;
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x=5.;
-                ui.spacing_mut().button_padding.x=if input_w<275.{6.}else{10.};
+                ui.spacing_mut().item_spacing.x = 6.0;
+                if primary_button_state(
+                    ui,
+                    &p,
+                    if is_zh { "保存" } else { "Save" },
+                    is_dirty,
+                    Some(if is_zh {
+                        "当前没有未保存的修改"
+                    } else {
+                        "No unsaved changes"
+                    }),
+                    None,
+                )
+                .clicked()
+                {
+                    save_details = true;
+                }
                 if secondary_button_state(
                     ui,
                     &p,
                     online_label,
                     can_search_online,
                     Some(if self.searching_online {
-                        if is_zh {
-                            "正在联网检索中，请稍候"
-                        } else {
-                            "Search in progress"
-                        }
+                        if is_zh { "正在联网检索中，请稍候" } else { "Search in progress" }
                     } else if has_batch_running {
-                        if is_zh {
-                            "批量补全正在进行中"
-                        } else {
-                            "Batch enrichment in progress"
-                        }
+                        if is_zh { "批量补全正在进行中" } else { "Batch enrichment in progress" }
                     } else if is_zh {
                         "请先填写标题、DOI 或关联 PDF"
                     } else {
@@ -197,9 +210,9 @@ impl PaperApp {
                     }),
                 )
                 .on_hover_text(if is_zh {
-                    "按 DOI、arXiv ID 或标题联网检索，自动补全并更新标题、作者、期刊、年份与摘要"
+                    "按 DOI、arXiv ID 或标题联网补全此文献元数据"
                 } else {
-                    "Search online by DOI, arXiv ID, or title to update title, authors, venue, year & abstract"
+                    "Fetch metadata online by DOI, arXiv ID, or title"
                 })
                 .clicked()
                 {
@@ -208,36 +221,58 @@ impl PaperApp {
                 if secondary_button_state(
                     ui,
                     &p,
-                if is_zh { "批量补全…" } else if compact { "Batch" } else { "Batch Enrich…" },
+                    if is_zh { "批量补全…" } else { "Batch Enrich…" },
                     !has_batch_running && !self.searching_online,
-                    Some(if is_zh {
-                        "联网补全任务正在运行中"
+                    Some(if has_batch_running {
+                        if is_zh { "批量补全正在进行中" } else { "Batch enrichment in progress" }
+                    } else if is_zh {
+                        "正在联网检索中，请稍候"
                     } else {
-                        "Enrichment already running"
+                        "Search in progress"
                     }),
                 )
                 .on_hover_text(if is_zh {
-                    "对全部文献、当前勾选项或指定合集批量联网补全元数据（状态栏实时显示进度）"
+                    "对全部文献、当前勾选项或指定合集批量联网补全元数据"
                 } else {
-                    "Batch fetch metadata for all papers, selected papers, or a specific collection"
+                    "Batch fetch metadata for all papers, checked items, or a collection"
                 })
                 .clicked()
                 {
-                    open_batch_modal = true;
+                    open_batch_enrich = true;
                 }
-                ui.add_space((ui.available_size_before_wrap().x - 28.).max(0.));
-                locate=icon_button(ui,Icon::Locate,p.ink,p.surface_card,None,28.).on_hover_text(if is_zh{"在文库中定位此文献"}else{"Locate in library"}).clicked();
+                if has_pdf {
+                    let display_loc = if !paper.source_path.trim().is_empty()
+                        && Path::new(paper.source_path.trim()).exists()
+                    {
+                        format!("原文件：{}", paper.source_path)
+                    } else {
+                        paper.pdf_path.clone()
+                    };
+                    if icon_button(ui, Icon::Folder, p.muted, p.surface_card, None, 28.0)
+                        .on_hover_text(if paper.file_hash.is_empty() {
+                            format!("打开文件所在位置\n{display_loc}")
+                        } else {
+                            format!("打开文件所在位置\n{display_loc}\nSHA-256: {}", paper.file_hash)
+                        })
+                        .clicked()
+                    {
+                        Self::reveal_paper_location(paper);
+                    }
+                }
             });
-            ui.add_space(6.0);
+            if save_details {
+                saved_id = Some(paper.id);
+            }
+            ui.add_space(10.0);
             ui.label(
                 egui::RichText::new(tr(self.language, "title"))
-                    .size(12.0)
+                    .size(TEXT_SM)
                     .color(p.muted),
             );
             ui.add(egui::TextEdit::singleline(&mut paper.title).desired_width(input_w));
             ui.label(
                 egui::RichText::new(tr(self.language, "authors"))
-                    .size(12.0)
+                    .size(TEXT_SM)
                     .color(p.muted),
             );
             ui.add(egui::TextEdit::singleline(&mut paper.authors).desired_width(input_w));
@@ -245,7 +280,7 @@ impl PaperApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     egui::RichText::new(tr(self.language, "year"))
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted),
                 );
                 ui.add(egui::TextEdit::singleline(&mut paper.year).desired_width(48.0));
@@ -254,7 +289,7 @@ impl PaperApp {
                 }
                 ui.label(
                     egui::RichText::new(tr(self.language, "journal"))
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted),
                 );
                 let rem = (ui.available_width() - 6.0).max(60.0);
@@ -263,7 +298,7 @@ impl PaperApp {
             ui.horizontal(|ui| {
                 ui.label(
                     egui::RichText::new(tr(self.language, "doi"))
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted),
                 );
                 let rem = (ui.available_width() - 6.0).max(100.0);
@@ -275,7 +310,7 @@ impl PaperApp {
                 } else {
                     "Publication details"
                 })
-                .size(12.0)
+                .size(TEXT_SM)
                 .color(p.muted),
             )
             .id_salt("more_pub_fields")
@@ -284,19 +319,19 @@ impl PaperApp {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         egui::RichText::new(tr(self.language, "volume"))
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     ui.add(egui::TextEdit::singleline(&mut paper.volume).desired_width(44.0));
                     ui.label(
                         egui::RichText::new(tr(self.language, "issue"))
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     ui.add(egui::TextEdit::singleline(&mut paper.issue).desired_width(44.0));
                     ui.label(
                         egui::RichText::new(tr(self.language, "pages"))
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     let rem = (ui.available_width() - 10.0).max(48.0);
@@ -324,7 +359,7 @@ impl PaperApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(if is_zh { "网址" } else { "URL" })
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     let rem = (ui.available_width() - 72.0).max(80.0);
@@ -358,7 +393,7 @@ impl PaperApp {
             });
             ui.label(
                 egui::RichText::new(tr(self.language, "tags"))
-                    .size(12.0)
+                    .size(TEXT_SM)
                     .color(p.muted),
             );
             ui.add(
@@ -374,7 +409,7 @@ impl PaperApp {
             ui.scope(|ui|{
                 ui.spacing_mut().interact_size.y=28.;
                 ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new(tr(self.language,"notes")).size(12.).color(p.muted));
+                ui.label(egui::RichText::new(tr(self.language,"notes")).size(TEXT_SM).color(p.muted));
                 let ready = self.ai.job.is_none()
                     && !self.show_trash
                     && !(paper.title.trim().is_empty()
@@ -415,23 +450,25 @@ impl PaperApp {
                 if last_summary_undo_id == Some(paper.id)
                     && pending_summary_clone.as_ref().map(|(pid, _)| *pid) != Some(paper.id)
                 {
-                    if ui
-                        .small_button(if is_zh { "撤销总结" } else { "Undo MD" })
+                    if compact_button(ui, &p, if is_zh { "撤销总结" } else { "Undo MD" })
                         .clicked()
                     {
                         undo_summary = true;
                     }
                 }
                 if !paper.notes.trim().is_empty() {
-                    if ui
-                        .small_button(if self.notes_preview_mode {
+                    if compact_button(
+                        ui,
+                        &p,
+                        if self.notes_preview_mode {
                             if is_zh { "编辑" } else { "Edit" }
                         } else if is_zh {
                             "预览"
                         } else {
                             "Preview"
-                        })
-                        .clicked()
+                        },
+                    )
+                    .clicked()
                     {
                         self.notes_preview_mode = !self.notes_preview_mode;
                     }
@@ -455,20 +492,19 @@ impl PaperApp {
                                     } else {
                                         "AI Summary Preview (Pending)"
                                     })
-                                    .size(12.0)
+                                    .size(TEXT_SM)
                                     .strong()
                                     .color(p.primary),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .small_button(if is_zh {
-                                                "放大查看"
-                                            } else {
-                                                "Expand"
-                                            })
-                                            .clicked()
+                                        if compact_button(
+                                            ui,
+                                            &p,
+                                            if is_zh { "放大查看" } else { "Expand" },
+                                        )
+                                        .clicked()
                                         {
                                             open_summary_id = Some(pid);
                                         }
@@ -542,7 +578,7 @@ impl PaperApp {
                 });
             ui.label(
                 egui::RichText::new(tr(self.language, "abstract"))
-                    .size(12.0)
+                    .size(TEXT_SM)
                     .color(p.muted),
             );
             egui::Frame::NONE
@@ -587,14 +623,14 @@ impl PaperApp {
                 |ui| {
                     ui.label(
                         egui::RichText::new(tr(self.language, "page"))
-                            .size(12.)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     ui.add(egui::DragValue::new(&mut paper.current_page).range(1..=99999));
                     if let Some(last_read) = &paper.last_read_at {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(last_read).size(11.).color(p.muted_soft),
+                                egui::RichText::new(last_read).size(TEXT_XS).color(p.muted_soft),
                             )
                             .truncate(),
                         );
@@ -654,7 +690,7 @@ impl PaperApp {
                         if !annotation.note.is_empty() {
                             ui.label(
                                 egui::RichText::new(annotation.note)
-                                    .size(11.5)
+                                    .size(TEXT_SM)
                                     .color(p.muted),
                             );
                         }
@@ -662,80 +698,36 @@ impl PaperApp {
                 },
             );
             ui.add_space(6.0);
-            ui.separator();
-            let mut save_details = false;
-            let has_pdf = !paper.pdf_path.trim().is_empty();
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                if primary_button_state(
-                    ui,
-                    &p,
-                    tr(self.language, "save"),
-                    is_dirty,
-                    Some(if is_zh {
-                        "当前没有未保存的修改"
-                    } else {
-                        "No unsaved changes"
-                    }),
-                    None,
-                )
-                .clicked()
-                {
-                    save_details = true;
-                }
-                if secondary_button_state(
-                    ui,
-                    &p,
-                    tr(self.language, "open_pdf"),
-                    has_pdf,
-                    Some(if is_zh {
-                        "该文献尚未关联 PDF 附件"
-                    } else {
-                        "No PDF attached"
-                    }),
-                )
-                .clicked()
-                {
-                    open_pdf = true;
-                }
-                if has_pdf {
-                    let display_loc = if !paper.source_path.trim().is_empty()
-                        && Path::new(paper.source_path.trim()).exists()
-                    {
-                        format!("原文件：{}", paper.source_path)
-                    } else {
-                        paper.pdf_path.clone()
-                    };
-                    let folder_btn =
-                        secondary_button(ui, &p, if is_zh { "文件位置" } else { "Folder" })
-                            .on_hover_text(if paper.file_hash.is_empty() {
-                                display_loc
-                            } else {
-                                format!("{display_loc}\nSHA-256 · {}", paper.file_hash)
-                            });
-                    if folder_btn.clicked() {
-                        Self::reveal_paper_location(paper);
-                    }
-                }
-            });
-            if save_details {
-                saved_id = Some(paper.id);
-            }
         } else {
             egui::Frame::NONE
                 .fill(p.canvas)
                 .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                 .inner_margin(egui::Margin::same(14))
                 .show(ui, |ui| {
                     ui.label(
                         egui::RichText::new(if is_zh {
-                            "从左侧文献列表中点击或勾选文献，即可编辑元数据或一键插入 Word / WordCraft。"
+                            "从左侧文献列表中点击或勾选文献，即可编辑元数据、打开 PDF 或插入引文。"
                         } else {
-                            "Select or check a paper to edit metadata or cite in Word / WordCraft."
+                            "Select a paper to open its PDF, edit metadata, or insert citations."
                         })
+                        .size(TEXT_SM)
                         .color(p.muted),
                     );
+                    if !self.show_trash && !self.papers.is_empty() {
+                        ui.add_space(10.0);
+                        if secondary_button_state(
+                            ui,
+                            &p,
+                            if is_zh { "批量补全…" } else { "Batch Enrich…" },
+                            !has_batch_running && !self.searching_online,
+                            None,
+                        )
+                        .clicked()
+                        {
+                            open_batch_enrich = true;
+                        }
+                    }
                 });
         }
         if let Some(paper) = summary {
@@ -765,7 +757,7 @@ impl PaperApp {
         if trigger_online_search {
             self.start_online_metadata_search();
         }
-        if open_batch_modal {
+        if open_batch_enrich {
             self.batch_enrich_scope = if !self.selected_ids.is_empty() {
                 BatchEnrichScope::Selected
             } else if let Some(cid) = self.selected_collection {
@@ -812,22 +804,6 @@ impl PaperApp {
         if let Some(id) = delete_annotation_id {
             if let Err(error) = self.delete_annotation(id) {
                 self.set_notice(NoticeKind::Error, error);
-            }
-        }
-        if open_pdf {
-            if let Some(paper) = self.selected.clone() {
-                if paper.pdf_path.trim().is_empty() {
-                    self.set_notice(
-                        NoticeKind::Error,
-                        if is_zh {
-                            "该文献尚未关联 PDF 附件。"
-                        } else {
-                            "No PDF file attached to this paper."
-                        },
-                    );
-                } else if let Err(error) = self.open_paper(&paper) {
-                    self.set_notice(NoticeKind::Error, format!("无法打开 PDF：{error}"));
-                }
             }
         }
     }

@@ -338,6 +338,19 @@ impl PaperApp {
             return Err("两次输入的密码不一致。".into());
         }
         let saved_server = ep.host_port;
+        let claim_proofs: Vec<crate::collab::protocol::ClaimProof> = self
+            .groups
+            .iter()
+            .filter(|g| {
+                !g.access_token.trim().is_empty()
+                    && client::parse_endpoint(&g.host_addr)
+                        .is_ok_and(|gep| gep.host_port == saved_server)
+            })
+            .map(|g| crate::collab::protocol::ClaimProof {
+                group_id: g.id.clone(),
+                access_token: g.access_token.clone(),
+            })
+            .collect();
         let req = AuthRegisterRequest {
             username: username.to_owned(),
             password: password.to_owned(),
@@ -348,6 +361,7 @@ impl PaperApp {
             },
             user_color: self.identity.user_color.clone(),
             existing_user_id: Some(self.identity.user_id.clone()),
+            claim_proofs,
         };
         self.lan.auth_feedback = None;
         self.lan.spawn(
@@ -661,11 +675,15 @@ impl PaperApp {
             user_color: self.identity.user_color.clone(),
             server_key: (!server_key.trim().is_empty()).then(|| server_key.trim().to_owned()),
         };
+        let auth_token = (!self.cloud_auth_token.is_empty()
+            && self.cloud_server_addr == saved_server)
+            .then(|| self.cloud_auth_token.clone());
         self.lan.spawn(
             "cloud_create".into(),
             format!("正在云端创建「{name}」…"),
             move |_| {
-                let (full_addr, resp) = client::create_cloud_group(&saved_server, &req)?;
+                let (full_addr, resp) =
+                    client::create_cloud_group_with_auth(&saved_server, auth_token.as_deref(), &req)?;
                 Ok(Outcome::CloudCreated(
                     GroupInfo {
                         id: resp.group_id,

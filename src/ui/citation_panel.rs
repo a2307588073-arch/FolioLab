@@ -22,7 +22,7 @@ impl PaperApp {
         egui::Frame::NONE
             .fill(p.canvas)
             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-            .corner_radius(egui::CornerRadius::same(10))
+            .corner_radius(egui::CornerRadius::same(RADIUS_LG))
             .inner_margin(egui::Margin::same(12))
             .show(ui, |ui| {
                 // Header
@@ -36,22 +36,17 @@ impl PaperApp {
                         if is_zh {
                             "插入引用配置"
                         } else {
-                            "INSERT CITATION"
+                            "Insert citation"
                         },
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .small_button(if is_zh { "收起" } else { "Hide" })
-                            .clicked()
-                        {
+                        if compact_button(ui, &p, if is_zh { "收起" } else { "Hide" }).clicked() {
                             self.show_details_panel = false;
                         }
                     });
                 });
 
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(6.0);
+                ui.add_space(12.0);
 
                 // Section A: Target Document
                 section_header(
@@ -60,7 +55,7 @@ impl PaperApp {
                     if is_zh {
                         "目标文档"
                     } else {
-                        "TARGET DOCUMENT"
+                        "Target document"
                     },
                 );
                 ui.add_space(4.0);
@@ -155,7 +150,7 @@ impl PaperApp {
                 egui::Frame::NONE
                     .fill(p.surface_card)
                     .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                    .corner_radius(egui::CornerRadius::same(7))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_MD))
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -163,7 +158,7 @@ impl PaperApp {
                                 egui::Label::new(
                                     egui::RichText::new(target_name)
                                         .strong()
-                                        .size(12.5)
+                                        .size(TEXT_SM)
                                         .color(p.ink),
                                 )
                                 .truncate(),
@@ -173,7 +168,7 @@ impl PaperApp {
                                 |ui| {
                                     ui.label(
                                         egui::RichText::new(status_label)
-                                            .size(11.0)
+                                            .size(TEXT_XS)
                                             .color(status_color),
                                     );
                                 },
@@ -256,12 +251,12 @@ impl PaperApp {
                     section_header(
                         ui,
                         &p,
-                        if is_zh { "已选文献" } else { "SELECTED" },
+                        if is_zh { "已选文献" } else { "Selected" },
                     );
                     if !active_targets.is_empty() {
                         ui.label(
                             egui::RichText::new(active_targets.len().to_string())
-                                .size(11.5)
+                                .size(TEXT_XS)
                                 .color(p.primary),
                         );
                     }
@@ -292,14 +287,14 @@ impl PaperApp {
                         } else {
                             "Check or click papers in the list to cite."
                         })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted_soft),
                     );
                 } else {
                     egui::Frame::NONE
                         .fill(p.surface_card)
                         .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                        .corner_radius(egui::CornerRadius::same(7))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
                         .inner_margin(egui::Margin::symmetric(8, 5))
                         .show(ui, |ui| {
                             for (idx, paper) in active_targets.iter().take(4).enumerate() {
@@ -310,7 +305,7 @@ impl PaperApp {
                                             idx + 1,
                                             paper.title
                                         ))
-                                        .size(12.0)
+                                        .size(TEXT_SM)
                                         .color(p.body),
                                     )
                                     .truncate(),
@@ -323,7 +318,7 @@ impl PaperApp {
                                     } else {
                                         format!("… and {} more", active_targets.len() - 4)
                                     })
-                                    .size(11.0)
+                                    .size(TEXT_XS)
                                     .color(p.muted),
                                 );
                             }
@@ -341,14 +336,14 @@ impl PaperApp {
                     if is_zh {
                         "引用格式与预览"
                     } else {
-                        "FORMAT & PREVIEW"
+                        "Format & preview"
                     },
                 );
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(if is_zh { "格式" } else { "Style" })
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     let prev_style = self.citation_style;
@@ -372,7 +367,7 @@ impl PaperApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         egui::RichText::new(if is_zh { "样式" } else { "Script" })
-                            .size(12.0)
+                            .size(TEXT_SM)
                             .color(p.muted),
                     );
                     if ui
@@ -401,7 +396,7 @@ impl PaperApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(if is_zh { "位置" } else { "Place" })
-                                .size(12.0)
+                                .size(TEXT_SM)
                                 .color(p.muted),
                         );
                         egui::ComboBox::from_id_salt("wc_placement_combo")
@@ -447,7 +442,7 @@ impl PaperApp {
                         ui.horizontal(|ui| {
                             ui.label(
                                 egui::RichText::new(if is_zh { "占位符" } else { "Marker" })
-                                    .size(12.0)
+                                    .size(TEXT_SM)
                                     .color(p.muted),
                             );
                             ui.add(
@@ -489,7 +484,7 @@ impl PaperApp {
                     } else {
                         "Live Preview"
                     })
-                    .size(11.5)
+                    .size(TEXT_XS)
                     .color(p.muted),
                 );
                 citation_preview_box(
@@ -653,7 +648,7 @@ impl PaperApp {
             egui::Frame::NONE
                 .fill(p.canvas)
                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(RADIUS_LG))
                 .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     ui.collapsing(
@@ -662,7 +657,7 @@ impl PaperApp {
                         } else {
                             format!("Insertion History ({})", self.citation_history.len())
                         })
-                        .size(12.0)
+                        .size(TEXT_SM)
                         .color(p.muted),
                         |ui| {
                             for item in &self.citation_history {
@@ -670,7 +665,7 @@ impl PaperApp {
                                     ui.label(
                                         egui::RichText::new(&item.citation_text)
                                             .strong()
-                                            .size(12.0)
+                                            .size(TEXT_SM)
                                             .color(p.primary),
                                     );
                                     ui.add(
@@ -691,7 +686,7 @@ impl PaperApp {
                                                     "norm"
                                                 }
                                             ))
-                                            .size(11.5)
+                                            .size(TEXT_XS)
                                             .color(p.muted),
                                         )
                                         .truncate(),
@@ -699,7 +694,7 @@ impl PaperApp {
                                 });
                                 ui.label(
                                     egui::RichText::new(&item.created_at)
-                                        .size(10.5)
+                                        .size(TEXT_XS)
                                         .color(p.muted_soft),
                                 );
                             }

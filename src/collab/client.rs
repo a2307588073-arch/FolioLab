@@ -205,10 +205,22 @@ pub(crate) fn create_cloud_group(
     server_addr: &str,
     req: &CreateGroupRequest,
 ) -> Result<(String, CreateGroupResponse), String> {
+    create_cloud_group_with_auth(server_addr, None, req)
+}
+
+pub(crate) fn create_cloud_group_with_auth(
+    server_addr: &str,
+    auth_token: Option<&str>,
+    req: &CreateGroupRequest,
+) -> Result<(String, CreateGroupResponse), String> {
     let ep = parse_endpoint(server_addr)?;
-    let request = Request::post("/api/groups/create")
+    let mut builder = Request::post("/api/groups/create")
         .header(header::HOST, &ep.host_port)
-        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = auth_token.map(str::trim).filter(|s| !s.is_empty()) {
+        builder = builder.header("X-Auth-Token", token);
+    }
+    let request = builder
         .body(Body::from(
             serde_json::to_vec(req).map_err(|e| e.to_string())?,
         ))

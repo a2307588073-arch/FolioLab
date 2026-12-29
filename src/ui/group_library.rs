@@ -144,7 +144,7 @@ impl PaperApp {
                     ui.painter().text(
                         egui::pos2(rect.left() + 14.0, rect.center().y),
                         egui::Align2::LEFT_CENTER,
-                        if zh { "群组" } else { "GROUPS" },
+                        if zh { "群组" } else { "Groups" },
                         egui::FontId::proportional(11.5),
                         if resp.hovered() { p.ink } else { p.muted },
                     );
@@ -165,7 +165,7 @@ impl PaperApp {
                 } else {
                     "Click + to create or join"
                 })
-                .size(11.5)
+                .size(TEXT_XS)
                 .color(p.muted_soft),
             );
             return;
@@ -767,7 +767,7 @@ impl PaperApp {
                                     member.active_page.unwrap_or(0) + 1
                                 ));
                             }
-                            ui.label(egui::RichText::new(text).color(p.muted).size(12.));
+                            ui.label(egui::RichText::new(text).color(p.muted).size(TEXT_SM));
                         }
                     }
                 });
@@ -884,7 +884,7 @@ impl PaperApp {
                                     egui::Label::new(
                                         egui::RichText::new(&paper.title)
                                             .strong()
-                                            .size(15.)
+                                            .size(TEXT_MD)
                                             .color(p.ink),
                                     )
                                     .truncate()
@@ -905,7 +905,7 @@ impl PaperApp {
                                 .join("  ·  ");
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(caption).size(12.).color(p.muted),
+                                        egui::RichText::new(caption).size(TEXT_SM).color(p.muted),
                                     )
                                     .truncate()
                                     .selectable(false),
