@@ -8,7 +8,15 @@ use crate::{
 use uuid::Uuid;
 
 fn await_state(apps: &mut [&mut PaperApp], condition: impl Fn(&[&mut PaperApp]) -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(15);
+    await_state_with_timeout(apps, Duration::from_secs(15), condition);
+}
+
+fn await_state_with_timeout(
+    apps: &mut [&mut PaperApp],
+    timeout: Duration,
+    condition: impl Fn(&[&mut PaperApp]) -> bool,
+) {
+    let deadline = Instant::now() + timeout;
     let ctx = egui::Context::default();
     while !condition(apps) {
         for app in apps.iter_mut() {
@@ -550,7 +558,10 @@ fn batch_history_catches_up_across_the_http_page_boundary() {
     for i in 0..137 {
         folder(&mut a, None, &format!("Scope {i}"));
     }
-    await_state(&mut [&mut a], |apps| apps[0].groups[0].last_seq == 137);
+    // Persisting 137 individual updates can exceed 15s on hosted Windows runners.
+    await_state_with_timeout(&mut [&mut a], Duration::from_secs(90), |apps| {
+        apps[0].groups[0].last_seq == 137
+    });
     let b = join(&member, &a, "New researcher");
     assert_eq!(b.groups[0].last_seq, 137);
     assert_eq!(b.lan.folders.len(), 137);

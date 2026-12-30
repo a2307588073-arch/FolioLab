@@ -14,7 +14,7 @@ jobs:
     name: Clippy
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
@@ -29,13 +29,30 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Install PDFium for Windows x64
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'pdfium-win-x64.tgz'
+          Invoke-WebRequest 'https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8244/pdfium-win-x64.tgz' -OutFile $archive
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash -ne '10b05c6add7e0cdc5d675321b794215356c3ec48bff410c673d62a83538b798b') {
+            throw 'PDFium archive checksum mismatch'
+          }
+          New-Item -ItemType Directory -Force runtime/windows-x64 | Out-Null
+          tar -xzf $archive -C runtime/windows-x64 --strip-components 1 bin/pdfium.dll
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path runtime/windows-x64/pdfium.dll)) {
+            throw 'PDFium extraction failed'
+          }
 
       - name: Run application tests
         run: cargo test --locked -- --test-threads=4
 
       - name: Run server tests
+        if: ${{ !cancelled() }}
         run: cargo test --manifest-path server/Cargo.toml --locked
