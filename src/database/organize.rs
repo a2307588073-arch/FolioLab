@@ -411,11 +411,22 @@ pub(crate) fn append_notes(notes: &str, summary: &str) -> String {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn save_summary(
     db: &mut Connection,
     id: i64,
     created: &str,
     summary: &str,
+) -> Result<String, String> {
+    save_summary_with_sources(db, id, created, summary, None)
+}
+
+pub(crate) fn save_summary_with_sources(
+    db: &mut Connection,
+    id: i64,
+    created: &str,
+    summary: &str,
+    trace: Option<&crate::evidence::Trace>,
 ) -> Result<String, String> {
     let tx = db.transaction().map_err(sql)?;
     let notes: String = tx
@@ -433,6 +444,32 @@ pub(crate) fn save_summary(
         params![updated, id],
     )
     .map_err(sql)?;
+    super::drafts::append_summary(&tx, id, summary)?;
+    if let Some(trace) = trace.filter(|t| t.validate(summary)) {
+        let hash: String = tx
+            .query_row(
+                "SELECT COALESCE(file_hash,'') FROM papers WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .map_err(sql)?;
+        if crate::models::valid_hash(&hash) && !hash.eq_ignore_ascii_case(&trace.file_hash) {
+            return Err("附件已发生变化，未写入旧论文的总结。".into());
+        }
+        let json = serde_json::to_string(trace).map_err(|e| e.to_string())?;
+        tx.execute(
+            "INSERT INTO ai_note_sources(paper_id,answer_hash,answer_bytes,sources_json)
+            VALUES(?1,?2,?3,?4) ON CONFLICT(paper_id,answer_hash) DO UPDATE
+            SET answer_bytes=excluded.answer_bytes,sources_json=excluded.sources_json",
+            params![
+                id,
+                crate::evidence::fingerprint(summary),
+                summary.len(),
+                json
+            ],
+        )
+        .map_err(sql)?;
+    }
     tx.commit().map_err(sql)?;
     Ok(updated)
 }

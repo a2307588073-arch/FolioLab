@@ -245,8 +245,9 @@ impl PaperApp {
                                     if danger_button(ui, &p, tr(self.language, "delete_forever"))
                                         .clicked()
                                     {
-                                        self.delete_target = None;
-                                        self.delete_confirmation = true;
+                                        if let Err(error) = self.request_delete(None) {
+                                            self.set_notice(NoticeKind::Error, error);
+                                        }
                                     }
                                 } else if secondary_button(ui, &p, tr(self.language, "move_trash"))
                                     .clicked()
@@ -829,8 +830,9 @@ impl PaperApp {
                                         ui.close_menu();
                                     }
                                     if ui.button(tr(self.language, "delete_forever")).clicked() {
-                                        self.delete_target = Some(paper.id);
-                                        self.delete_confirmation = true;
+                                        if let Err(error) = self.request_delete(Some(paper.id)) {
+                                            self.set_notice(NoticeKind::Error, error);
+                                        }
                                         ui.close_menu();
                                     }
                                 } else if ui.button(tr(self.language, "move_trash")).clicked() {
@@ -847,12 +849,11 @@ impl PaperApp {
                                 row_double_clicked = true;
                             }
                             if row_clicked {
-                                self.selected = Some(paper.clone());
-                                self.annotation_page = paper.current_page.max(1);
-                                self.show_details_panel = true;
-                                if let Err(error) = self.load_annotations(paper.id) {
+                                if let Err(error) = self.select_for_edit(Some(paper.clone())) {
                                     self.set_notice(NoticeKind::Error, error);
+                                    continue;
                                 }
+                                self.show_details_panel = true;
                             }
                             if row_double_clicked {
                                 if paper.pdf_path.trim().is_empty() {

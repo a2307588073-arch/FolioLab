@@ -154,6 +154,7 @@ impl PaperApp {
                                         .clicked()
                                         {
                                             self.reader_hidden = false;
+                                            self.update_tab_presence(None);
                                         }
                                     }
                                 },

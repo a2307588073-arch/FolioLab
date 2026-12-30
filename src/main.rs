@@ -11,6 +11,7 @@ mod backup;
 mod citations;
 mod collab;
 mod database;
+mod evidence;
 mod i18n;
 mod icons;
 mod models;

@@ -165,13 +165,32 @@ impl PaperApp {
                 );
             }
             Download::Read | Download::JoinRoom => {
-                self.leave_reader();
-                let group = p.group_id.clone();
-                let messages = shared::messages(&self.db, &group, &p.id)?;
+                let existing = self
+                    .reader_tabs_left
+                    .iter()
+                    .chain(self.reader.iter())
+                    .chain(&self.reader_tabs_right)
+                    .position(|r| {
+                        r.view.group_id.as_ref() == Some(&p.group_id)
+                            && r.view.room_id.as_ref() == Some(&p.id)
+                            && r.view.paper_sha256 == p.sha256
+                    });
+                if let Some(index) = existing {
+                    self.switch_reader_tab(index);
+                    if mode == Download::JoinRoom {
+                        if let Some(reader) = self.reader.as_mut() {
+                            reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
+                        }
+                    }
+                    self.notice.clear();
+                    return Ok(());
+                }
+                let previous_group = self.current_group_tab();
+                let messages = shared::messages(&self.db, &p.group_id, &p.id)?;
                 let annotations = database::annotations(&self.db, &p.sha256, Some(&p.group_id))?;
                 self.open_rx = None;
                 self.select_group(&p.group_id, p.folder_id, false);
-                self.reader = Some(Reading {
+                let mut reader = Reading {
                     view: ReaderState::open(
                         p.title,
                         p.sha256,
@@ -185,15 +204,17 @@ impl PaperApp {
                     messages,
                     undo_stack: Vec::new(),
                     redo_stack: Vec::new(),
-                });
-                self.reader_hidden = false;
-                if let Some(reader) = self.reader.as_mut() {
-                    reader.view.active_color = self.identity.user_color.clone();
-                    if mode == Download::JoinRoom {
-                        reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
-                    }
+                };
+                reader.bookmarks(&self.db, &self.identity.user_id, None)?;
+                reader.view.active_color = self.identity.user_color.clone();
+                if mode == Download::JoinRoom {
+                    reader.view.right_tab = crate::reader::ReaderRightTab::Chat;
                 }
-                self.report_reading(&group);
+                if let Some(previous) = self.reader.replace(reader) {
+                    self.reader_tabs_left.push(previous);
+                }
+                self.reader_hidden = false;
+                self.update_tab_presence(previous_group);
                 self.notice.clear();
             }
         }

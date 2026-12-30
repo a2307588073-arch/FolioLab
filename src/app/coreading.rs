@@ -20,7 +20,7 @@ impl PaperApp {
             .reader
             .as_ref()
             .map(|r| &r.view)
-            .filter(|r| r.group_id.as_deref() == Some(group));
+            .filter(|r| !self.reader_hidden && r.group_id.as_deref() == Some(group));
         if self.lan.online.contains(group) {
             let _ = self.lan.send(
                 group,
@@ -33,8 +33,10 @@ impl PaperApp {
     }
 
     pub(super) fn leave_reader(&mut self) {
-        if let Some(group) = self.reader.take().and_then(|r| r.view.group_id) {
-            self.report_reading(&group);
+        if self.reader.is_some() {
+            // Leaving a room returns to the library without orphaning other tabs.
+            self.reader_hidden = true;
+            self.close_reader_tab(self.reader_tabs_left.len());
         }
     }
 
@@ -44,6 +46,8 @@ impl PaperApp {
                 && r.view.room_id.as_ref() == Some(&invite.room)
         }) {
             r.view.right_tab = ReaderRightTab::Chat;
+            self.reader_hidden = false;
+            self.report_reading(&invite.group);
             return Ok(());
         }
         let paper = shared::paper(&self.db, &invite.group, &invite.room)?
@@ -119,9 +123,12 @@ impl PaperApp {
             self.lan
                 .invitations
                 .retain(|i| i.group != group || &i.room != id);
-            if self.reader.as_ref().is_some_and(|r| {
-                r.view.group_id.as_deref() == Some(group) && r.view.room_id.as_ref() == Some(id)
-            }) {
+            let keep = |r: &reading::Reading| {
+                r.view.group_id.as_deref() != Some(group) || r.view.room_id.as_ref() != Some(id)
+            };
+            self.reader_tabs_left.retain(keep);
+            self.reader_tabs_right.retain(keep);
+            if self.reader.as_ref().is_some_and(|r| !keep(r)) {
                 self.leave_reader();
                 self.set_notice(NoticeKind::Info, "这篇群组论文已移入回收站。");
             }
@@ -131,49 +138,52 @@ impl PaperApp {
                 self.set_notice(NoticeKind::Success, "群组文库已更新。");
             }
         }
-        let Some(reader) = self
-            .reader
-            .as_mut()
+        for reader in self
+            .reader_tabs_left
+            .iter_mut()
+            .chain(self.reader.iter_mut())
+            .chain(self.reader_tabs_right.iter_mut())
             .filter(|r| r.view.group_id.as_deref() == Some(group))
-        else {
-            return Ok(());
-        };
-        let hash = &reader.view.paper_sha256;
-        match event {
-            SyncPayload::AnnotationUpsert { annotation } if &annotation.paper_sha256 == hash => {
-                if let Some(existing) = reader
-                    .annotations
-                    .iter_mut()
-                    .find(|a| a.id == annotation.id)
+        {
+            let hash = &reader.view.paper_sha256;
+            match event {
+                SyncPayload::AnnotationUpsert { annotation }
+                    if &annotation.paper_sha256 == hash =>
                 {
-                    // Geometry is immutable for an existing UUID, just as it is in SQLite.
-                    existing.comment = annotation.comment.clone();
-                    existing.color = annotation.color.clone();
-                    existing.author_name = annotation.author_name.clone();
-                    existing.author_color = annotation.author_color.clone();
-                    existing.updated_at = annotation.updated_at.clone();
-                    existing.version = annotation.version;
-                } else {
-                    let i = reader
+                    if let Some(existing) = reader
                         .annotations
-                        .partition_point(|a| a.page_index <= annotation.page_index);
-                    reader.annotations.insert(i, annotation.clone());
+                        .iter_mut()
+                        .find(|a| a.id == annotation.id)
+                    {
+                        // Geometry is immutable for an existing UUID, just as it is in SQLite.
+                        existing.comment = annotation.comment.clone();
+                        existing.color = annotation.color.clone();
+                        existing.author_name = annotation.author_name.clone();
+                        existing.author_color = annotation.author_color.clone();
+                        existing.updated_at = annotation.updated_at.clone();
+                        existing.version = annotation.version;
+                    } else {
+                        let i = reader
+                            .annotations
+                            .partition_point(|a| a.page_index <= annotation.page_index);
+                        reader.annotations.insert(i, annotation.clone());
+                    }
                 }
+                SyncPayload::AnnotationDelete {
+                    annotation_id,
+                    paper_sha256,
+                    ..
+                } if paper_sha256 == hash => {
+                    reader.annotations.retain(|a| &a.id != annotation_id);
+                    reader.view.forget_annotation(annotation_id);
+                }
+                SyncPayload::ChatMessage { message }
+                    if reader.view.room_id.as_ref() == Some(&message.room_id) =>
+                {
+                    reader.messages.push(message.clone());
+                }
+                _ => {}
             }
-            SyncPayload::AnnotationDelete {
-                annotation_id,
-                paper_sha256,
-                ..
-            } if paper_sha256 == hash => {
-                reader.annotations.retain(|a| &a.id != annotation_id);
-                reader.view.forget_annotation(annotation_id);
-            }
-            SyncPayload::ChatMessage { message }
-                if reader.view.room_id.as_ref() == Some(&message.room_id) =>
-            {
-                reader.messages.push(message.clone());
-            }
-            _ => {}
         }
         Ok(())
     }

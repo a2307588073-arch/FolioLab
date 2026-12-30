@@ -7,6 +7,7 @@ mod details_panel;
 mod group_dialogs;
 mod group_library;
 mod invitations;
+mod history;
 mod modals;
 mod paper_list;
 mod sidebar;
@@ -36,6 +37,19 @@ fn percent_encode_path(input: &str) -> String {
 impl eframe::App for PaperApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.draw_frame(ctx);
+        self.checkpoint_frame(ctx);
+        self.workspace_frame(ctx);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !matches!(self.maintenance, Some(maintenance::Task::Installing(_))) {
+            if let Err(e) = self.checkpoint_workspace() {
+                eprintln!("Could not save reading workspace: {e}");
+            }
+            if let Err(e) = self.checkpoint_form() {
+                eprintln!("Could not checkpoint editor on exit: {e}");
+            }
+        }
     }
 }
 
@@ -89,15 +103,23 @@ impl PaperApp {
 
         // Poll async online metadata lookup worker
         if let Some(rx) = &self.online_rx {
-            if let Ok((paper_id, result)) = rx.try_recv() {
-                self.searching_online = false;
-                self.online_rx = None;
-                match result {
-                    Ok(meta) => self.apply_online_metadata(paper_id, meta),
-                    Err(err) => self.set_notice(NoticeKind::Error, err),
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => ctx.request_repaint_after(Duration::from_millis(80)),
+                result => {
+                    self.searching_online = false;
+                    self.online_rx = None;
+                    match result {
+                        Ok((paper_id, Ok(meta))) => self.apply_online_metadata(paper_id, meta),
+                        other => {
+                            self.lookup_start=None;
+                            let msg = match other {
+                                Ok((_,Err(e))) => e,
+                                _ => tr(self.language,"lookup_failed").to_owned(),
+                            };
+                            self.set_notice(NoticeKind::Error,msg);
+                        }
+                    }
                 }
-            } else {
-                ctx.request_repaint_after(Duration::from_millis(80));
             }
         }
 
@@ -117,6 +139,8 @@ impl PaperApp {
         self.poll_update(ctx);
         self.invitation_bar(ctx, &p, is_zh);
         self.poll_reader_open(ctx);
+        self.poll_workspace(ctx);
+        self.poll_source(ctx);
         if self.reader.is_some() && !self.reader_hidden {
             if self.ai.job.is_some() {
                 egui::TopBottomPanel::bottom("reading_ai_status").show(ctx, |ui| {
@@ -181,6 +205,7 @@ impl PaperApp {
             self.toolbar(ctx, p, is_zh);
         }
         self.sidebar(ctx, p, is_zh);
+        self.clear_stale_selection();
         if self.lan.active.is_none() {
             self.details_panel(ctx, p, is_zh);
         }

@@ -23,6 +23,27 @@ pub(super) struct Reading {
     pub redo_stack: Vec<AnnHistoryOp>,
 }
 
+impl Reading {
+    pub(super) fn bookmarks(
+        &mut self,
+        db: &Connection,
+        owner: &str,
+        change: Option<database::bookmarks::Change>,
+    ) -> Result<(), String> {
+        let scope = database::bookmarks::Scope {
+            owner,
+            hash: &self.view.paper_sha256,
+            paper: self.personal_id,
+            room: self.view.room_id.as_deref(),
+        };
+        if let Some(operation) = change {
+            scope.change(db, self.view.page_count, operation)?;
+        }
+        self.view.bookmarks = scope.load(db)?;
+        Ok(())
+    }
+}
+
 impl PaperApp {
     pub(super) fn open_paper(&mut self, paper: &Paper) -> Result<(), String> {
         if paper.pdf_path.trim().is_empty() {
@@ -99,7 +120,25 @@ impl PaperApp {
             + self.reader_tabs_right.len()
     }
 
+    pub(super) fn current_group_tab(&self) -> Option<String> {
+        self.reader.as_ref().and_then(|r| r.view.group_id.clone())
+    }
+
+    pub(super) fn update_tab_presence(&self, previous: Option<String>) {
+        let active = self.current_group_tab();
+        if let Some(old) = previous.filter(|g| Some(g) != active.as_ref()) {
+            self.report_reading(&old);
+        }
+        if let Some(group) = active {
+            self.report_reading(&group);
+        }
+    }
+
     pub(super) fn switch_reader_tab(&mut self, target_idx: usize) {
+        if target_idx >= self.reader_tab_count() {
+            return;
+        }
+        let previous_group = self.current_group_tab();
         let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
         let keep_left_tab = self
             .reader
@@ -115,13 +154,6 @@ impl PaperApp {
             all.push(cur);
         }
         all.extend(std::mem::take(&mut self.reader_tabs_right));
-        if target_idx >= all.len() {
-            if let Some(last) = all.pop() {
-                self.reader_tabs_left = all;
-                self.reader = Some(last);
-            }
-            return;
-        }
         let mut right = all.split_off(target_idx + 1);
         let mut active = all.pop();
         if let Some(r) = active.as_mut() {
@@ -133,9 +165,14 @@ impl PaperApp {
         self.reader = active;
         self.reader_tabs_right.append(&mut right);
         self.reader_hidden = false;
+        self.update_tab_presence(previous_group);
     }
 
     pub(super) fn close_reader_tab(&mut self, idx: usize) {
+        if idx >= self.reader_tab_count() {
+            return;
+        }
+        let previous_group = self.current_group_tab();
         let keep_outline = self.reader.as_ref().is_some_and(|r| r.view.show_outline);
         let keep_left_tab = self
             .reader
@@ -157,6 +194,7 @@ impl PaperApp {
         }
         if all.is_empty() {
             self.reader_hidden = false;
+            self.update_tab_presence(previous_group);
             return;
         }
         let next_idx = if idx < active_idx {
@@ -174,12 +212,15 @@ impl PaperApp {
         self.reader_tabs_left = all;
         self.reader = active;
         self.reader_tabs_right.append(&mut right);
+        if idx == active_idx {
+            self.update_tab_presence(previous_group);
+        }
     }
 
     fn find_open_tab_by_paper(&self, paper_id: i64, sha256: &str) -> Option<usize> {
         let matches = |r: &Reading| {
             r.personal_id == Some(paper_id)
-                || (!sha256.is_empty() && r.view.paper_sha256 == sha256)
+                || (r.personal_id.is_some() && !sha256.is_empty() && r.view.paper_sha256 == sha256)
         };
         if let Some(i) = self.reader_tabs_left.iter().position(matches) {
             return Some(i);
@@ -211,9 +252,6 @@ impl PaperApp {
             .unwrap_or_default();
         let annotations = database::annotations(&self.db, &paper.file_hash, None)?;
         self.mark_read(paper)?;
-        if let Some(prev) = self.reader.take() {
-            self.reader_tabs_left.push(prev);
-        }
         let mut view = ReaderState::open(
             paper.title.clone(),
             paper.file_hash.clone(),
@@ -225,15 +263,22 @@ impl PaperApp {
         view.show_outline = keep_outline;
         view.left_tab = keep_left_tab;
         view.library_search = keep_lib_search;
-        self.reader = Some(Reading {
+        let mut reader = Reading {
             view,
             personal_id: Some(paper.id),
             annotations,
             messages: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-        });
+        };
+        reader.bookmarks(&self.db, &self.identity.user_id, None)?;
+        let previous_group = self.current_group_tab();
+        if let Some(prev) = self.reader.take() {
+            self.reader_tabs_left.push(prev);
+        }
+        self.reader = Some(reader);
         self.reader_hidden = false;
+        self.update_tab_presence(previous_group);
         self.notice.clear();
         Ok(())
     }
@@ -284,6 +329,20 @@ impl PaperApp {
         let ai_ready = !self.ai.client.config.model.trim().is_empty()
             && self.ai.client.config.endpoint().is_ok();
         let ai_busy = self.ai.job.is_some();
+        let reader_paper_key = {
+            let Some(reader) = &self.reader else { return; };
+            let reader_sha = &reader.view.paper_sha256;
+            let reader_paper_key = match reader.personal_id {
+                Some(id) => format!("reader:personal:{id}:{reader_sha}"),
+                None => format!(
+                    "reader:group:{}:{}:{reader_sha}",
+                    reader.view.group_id.as_deref().unwrap_or_default(),
+                    reader.view.room_id.as_deref().unwrap_or_default(),
+                ),
+            };
+            self.activate_saved_chat(&reader_paper_key);
+            reader_paper_key
+        };
         let ai_model = self.ai.client.config.model.as_str();
         let translate_busy = self.ai.translate_job.is_some();
         let translate_status = self.ai.translate_job.as_ref().map(|j| {
@@ -342,14 +401,8 @@ impl PaperApp {
                 return;
             };
             let reader_sha = reader.view.paper_sha256.clone();
-            let reader_paper_key = format!("reader:{reader_sha}");
             let page_translations = self.ai.page_translations.get(&reader_sha);
-            let ai_messages: &[crate::ai::AiChatMessage] =
-                if self.ai.chat_paper_key == reader_paper_key {
-                    &self.ai.chat_history
-                } else {
-                    &[]
-                };
+            let ai_messages = &self.ai.chat_history;
             let display_models = self.ai.display_models();
             let data = ReaderContent {
                 identity: &self.identity,
@@ -366,6 +419,7 @@ impl PaperApp {
                     .iter()
                     .any(|g| Some(&g.id) == reader.view.group_id.as_ref() && g.role == "host"),
                 ai_messages,
+                block_reader_keys: self.show_settings_modal || self.ai.history.open,
                 ai_ready,
                 ai_busy,
                 ai_model,
@@ -385,8 +439,11 @@ impl PaperApp {
             let action = reader.view.show(ctx, p, is_zh, data);
             (action, reader_sha, reader_paper_key)
         };
-        if action.clear_ai_chat {
-            self.ai.chat_history.clear();
+        if let Some(link) = action.source_link.take() {
+            self.follow_source(&reader_paper_key, link);
+        }
+        if action.show_ai_history || action.clear_ai_chat {
+            self.show_history(&reader_paper_key, action.clear_ai_chat);
         }
         if let Some(model) = action.select_ai_model.take() {
             self.ai.client.config.model = model.clone();
@@ -405,8 +462,10 @@ impl PaperApp {
             }
         }
         if action.clear_translation {
-            self.ai.selection_source.clear();
-            self.ai.selection_result.clear();
+            if let Some(r) = self.reader.as_mut() {
+                r.view.explained = None;
+            }
+            self.ai.clear_selection();
         }
         if action.cancel_ai_job {
             self.ai.cancel();
@@ -509,8 +568,7 @@ impl PaperApp {
                     String::new()
                 };
                 let pdf_path = self.reader.as_ref().map(|r| r.view.pdf_path.clone());
-                self.ai
-                    .ask_question(reader_paper_key, ctx_text, pdf_path, question);
+                self.ask_with_history(reader_paper_key, ctx_text, pdf_path, question);
             } else {
                 self.set_notice(NoticeKind::Error, "已有 AI 任务正在进行。");
             }
@@ -518,6 +576,7 @@ impl PaperApp {
         if let Some((text, translate)) = action.ai_text.take() {
             if self.ai.job.is_none() {
                 if let Some(reader) = self.reader.as_mut() {
+                    reader.view.explained = action.explained.take();
                     reader.view.right_tab = crate::reader::ReaderRightTab::Translate;
                 }
                 let prefer_google =
@@ -532,7 +591,7 @@ impl PaperApp {
         }
     }
 
-    pub(super) fn reader_actions(&mut self, action: ReaderAction) -> Result<(), String> {
+    pub(super) fn reader_actions(&mut self, mut action: ReaderAction) -> Result<(), String> {
         if let Some(paper_id) = action.open_library_paper_id {
             if let Some(paper) = self.papers.iter().find(|p| p.id == paper_id).cloned() {
                 self.open_paper(&paper)?;
@@ -550,6 +609,10 @@ impl PaperApp {
         let Some(reader) = self.reader.as_mut() else {
             return Ok(());
         };
+        if let Some(change) = action.bookmark.take() {
+            // Consume private changes before processing any group commands.
+            reader.bookmarks(&self.db, &self.identity.user_id, Some(change))?;
+        }
         if action.open_external {
             open::that(&reader.view.pdf_path).map_err(|e| e.to_string())?;
         }
@@ -566,6 +629,9 @@ impl PaperApp {
                     .map_err(|e| e.to_string())?;
                 if let Some(row) = self.papers.iter_mut().find(|p| p.id == id) {
                     row.current_page = page as i64 + 1;
+                }
+                if let Some(base) = self.editor.base.as_mut().filter(|p|p.id==id) {
+                    base.current_page=page as i64+1;
                 }
                 if let Some(selected) = self.selected.as_mut().filter(|p| p.id == id) {
                     selected.current_page = page as i64 + 1;

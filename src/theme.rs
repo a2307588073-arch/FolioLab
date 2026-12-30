@@ -351,33 +351,6 @@ pub(crate) fn secondary_button_state(
     resp
 }
 
-/// Top-bar mode switcher tab button (clearly distinguishes active mode vs inactive).
-pub(crate) fn mode_tab_button(
-    ui: &mut egui::Ui,
-    p: &ThemePalette,
-    label: &str,
-    active: bool,
-) -> egui::Response {
-    let btn = egui::Button::new(
-        egui::RichText::new(label)
-            .color(if active { p.primary } else { p.body })
-            .strong()
-            .size(13.0),
-    )
-    .fill(if active {
-        p.primary_tint
-    } else {
-        egui::Color32::TRANSPARENT
-    })
-    .stroke(if active {
-        egui::Stroke::new(1.0_f32, p.primary)
-    } else {
-        egui::Stroke::NONE
-    })
-    .corner_radius(egui::CornerRadius::same(7));
-    ui.add(btn)
-}
-
 pub(crate) fn danger_button(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> egui::Response {
     let button = egui::Button::new(
         egui::RichText::new(label)
@@ -726,63 +699,6 @@ pub(crate) fn paint_model_sparkle(painter: &egui::Painter, center: egui::Pos2, r
         egui::pos2(center.x - inner, center.y - inner),
     ];
     painter.add(egui::Shape::convex_polygon(pts, col, egui::Stroke::NONE));
-}
-
-/// Subtle animated starlight gradient accent strip + floating sparkle particles for AI composer.
-pub(crate) fn paint_ai_composer_glow(
-    ctx: &egui::Context,
-    painter: &egui::Painter,
-    rect: egui::Rect,
-    dark: bool,
-    busy: bool,
-) {
-    let t = ctx.input(|i| i.time) as f32;
-    let clip = painter.with_clip_rect(rect);
-    let top_band = egui::Rect::from_min_max(
-        rect.min,
-        egui::pos2(rect.max.x, (rect.min.y + 3.0).min(rect.max.y)),
-    );
-    let segs = 24usize;
-    let seg_w = top_band.width() / segs as f32;
-    for i in 0..segs {
-        let u = i as f32 / segs as f32;
-        let wave = 0.5 + 0.5 * (u * 5.0 - t * if busy { 3.2 } else { 1.0 }).sin();
-        let r = (110.0 + 115.0 * wave) as u8;
-        let g = (115.0 + 45.0 * (1.0 - wave)) as u8;
-        let b = (238.0 - 90.0 * wave) as u8;
-        let alpha = if dark {
-            if busy { 185 } else { 115 }
-        } else if busy {
-            165
-        } else {
-            95
-        };
-        let sr = egui::Rect::from_min_size(
-            egui::pos2(top_band.left() + i as f32 * seg_w, top_band.top()),
-            egui::vec2(seg_w + 0.8, 2.2),
-        );
-        clip.rect_filled(
-            sr,
-            egui::CornerRadius::ZERO,
-            egui::Color32::from_rgba_unmultiplied(r, g, b, alpha),
-        );
-    }
-    // Floating starlight micro-particles across the top margin of the input card
-    let particles = if busy { 14 } else { 8 };
-    for i in 0..particles {
-        let fi = i as f32;
-        let px = rect.left() + ((fi * 0.137 + t * (0.04 + (i % 3) as f32 * 0.015)).fract()) * rect.width();
-        let py = rect.top() + 5.0 + ((fi * 3.1 + t * 0.9).sin() * 0.5 + 0.5) * 14.0;
-        let twinkle = 0.35 + 0.65 * (t * (1.8 + (i % 4) as f32 * 0.6) + fi).sin().abs();
-        let alpha = (twinkle * if busy { 190.0 } else { 110.0 }) as u8;
-        let col = if i % 2 == 0 {
-            egui::Color32::from_rgba_unmultiplied(128, 138, 250, alpha)
-        } else {
-            egui::Color32::from_rgba_unmultiplied(228, 140, 108, alpha)
-        };
-        clip.circle_filled(egui::pos2(px, py), if i % 3 == 0 { 1.6 } else { 1.1 }, col);
-    }
-    ctx.request_repaint_after(std::time::Duration::from_millis(if busy { 36 } else { 70 }));
 }
 
 /// Reasoning effort short badge label (`低` / `中` / `高`).

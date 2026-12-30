@@ -16,6 +16,7 @@ impl PaperApp {
             || self.inserting
             || self.searching_online
             || self.open_rx.is_some()
+            || self.sources.pending.is_some()
         {
             Err("请等后台导入、传输或编辑任务完成后再操作备份。".into())
         } else {
@@ -36,6 +37,10 @@ impl PaperApp {
     }
 
     pub(super) fn start_snapshot(&mut self, parent: PathBuf) {
+        if let Err(error) = self.checkpoint_form().and_then(|_| self.checkpoint_workspace()) {
+            self.set_notice(NoticeKind::Error,error);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let dir = self.data_dir.clone();
         self.maintenance = Some(Task::Backup(rx));
@@ -58,6 +63,10 @@ impl PaperApp {
     }
 
     pub(super) fn start_restore(&mut self, source: PathBuf) {
+        if let Err(error) = self.checkpoint_form().and_then(|_| self.checkpoint_workspace()) {
+            self.set_notice(NoticeKind::Error,error);
+            return;
+        }
         let (tx, rx) = mpsc::channel();
         let dir = self.data_dir.clone();
         self.maintenance = Some(Task::Staging(rx));

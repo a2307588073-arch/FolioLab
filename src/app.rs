@@ -3,7 +3,7 @@ use crate::i18n::{text as tr, Language};
 use crate::icons::{icon_button, paint_icon, Icon};
 use crate::models::{Annotation, Collection, Paper, SortOrder, Tag};
 use crate::theme::{
-    apply_theme, citation_preview_box, danger_button, mode_tab_button, primary_button,
+    apply_theme, citation_preview_box, danger_button, primary_button,
     primary_button_state, secondary_button, secondary_button_state, section_header,
     sidebar_footer_item, sidebar_nav_item, status_badge,
 };
@@ -28,8 +28,11 @@ use crate::theme::ThemePalette;
 use crate::{database, pdf_tools};
 
 mod citation;
+mod editor;
+mod metadata;
 mod coreading;
 mod files;
+mod history;
 mod intelligence;
 mod lan;
 mod library;
@@ -37,9 +40,12 @@ mod maintenance;
 #[cfg(test)]
 mod metadata_tests;
 mod reading;
+mod sources;
 #[cfg(test)]
 mod tests;
 mod transfers;
+mod trash;
+mod workspace;
 #[path = "ui/mod.rs"]
 mod ui;
 
@@ -105,6 +111,8 @@ pub(crate) struct PaperApp {
     reader_tabs_left: Vec<reading::Reading>,
     reader_tabs_right: Vec<reading::Reading>,
     reader_hidden: bool,
+    workspace: workspace::Workspace,
+    sources: sources::Sources,
     open_rx: Option<Receiver<Result<Paper, String>>>,
     ai: intelligence::Intelligence,
     lan: lan::Lan,
@@ -113,6 +121,8 @@ pub(crate) struct PaperApp {
     collections: Vec<Collection>,
     selected_collection: Option<i64>,
     selected: Option<Paper>,
+    editor: editor::Editor,
+    lookup_start: Option<Paper>,
     search: String,
     loaded_search: String,
     loaded_collection: Option<i64>,
@@ -150,8 +160,7 @@ pub(crate) struct PaperApp {
     annotation_page: i64,
     annotation_quote: String,
     annotation_note: String,
-    delete_confirmation: bool,
-    delete_target: Option<i64>,
+    pending_delete: Option<trash::DeleteRequest>,
     tags: Vec<Tag>,
     tag_filter: Option<String>,
     loaded_tag_filter: Option<String>,
@@ -223,6 +232,8 @@ impl PaperApp {
             reader_tabs_left: Vec::new(),
             reader_tabs_right: Vec::new(),
             reader_hidden: false,
+            workspace: workspace::Workspace::default(),
+            sources: sources::Sources::default(),
             open_rx: None,
             ai: intelligence::Intelligence::load(&db),
             lan: lan::Lan::default(),
@@ -234,6 +245,8 @@ impl PaperApp {
             collections: Vec::new(),
             selected_collection: None,
             selected: None,
+            editor: editor::Editor::default(),
+            lookup_start: None,
             search: String::new(),
             loaded_search: String::new(),
             loaded_collection: None,
@@ -271,8 +284,7 @@ impl PaperApp {
             annotation_page: 1,
             annotation_quote: String::new(),
             annotation_note: String::new(),
-            delete_confirmation: false,
-            delete_target: None,
+            pending_delete: None,
             tags: Vec::new(),
             tag_filter: None,
             loaded_tag_filter: None,
@@ -317,13 +329,9 @@ impl PaperApp {
         app.load_prefs();
         app.load_citation_history();
         app.reload()?;
-        if app.selected.is_none() {
-            if let Some(first) = app.papers.first().cloned() {
-                let first_id = first.id;
-                app.annotation_page = first.current_page.max(1);
-                app.selected = Some(first);
-                let _ = app.load_annotations(first_id);
-            }
+        app.select_for_edit(app.papers.first().cloned())?;
+        if let Err(err) = app.start_workspace_restore() {
+            app.set_notice(NoticeKind::Error, err);
         }
         app.resume_groups();
         #[cfg(not(test))]
@@ -611,6 +619,7 @@ impl PaperApp {
             return;
         };
         let (tx, rx) = mpsc::channel();
+        self.lookup_start = Some(paper.clone());
         self.searching_online = true;
         self.online_rx = Some(rx);
         self.set_notice(
@@ -635,53 +644,5 @@ impl PaperApp {
             );
             let _ = tx.send((paper_id, res));
         });
-    }
-
-    fn apply_online_metadata(&mut self, paper_id: i64, meta: pdf_tools::ScannedMetadata) {
-        if let Some(paper) = self.selected.as_mut().filter(|p| p.id == paper_id) {
-            if let Some(t) = meta.title {
-                if paper.title.trim().is_empty()
-                    || paper.title.eq_ignore_ascii_case("untitled paper")
-                {
-                    paper.title = t;
-                }
-            }
-            if let Some(v) = meta.authors {
-                paper.authors = v;
-            }
-            if let Some(v) = meta.year {
-                paper.year = v;
-            }
-            if let Some(v) = meta.journal {
-                paper.journal = v;
-            }
-            if let Some(v) = meta.volume {
-                paper.volume = v;
-            }
-            if let Some(v) = meta.issue {
-                paper.issue = v;
-            }
-            if let Some(v) = meta.pages {
-                paper.pages = v;
-            }
-            if let Some(v) = meta.doi {
-                paper.doi = v;
-            }
-            if let Some(v) = meta.abstract_text {
-                paper.abstract_text = v;
-            }
-            if let Err(err) = self.save_selected() {
-                self.set_notice(NoticeKind::Error, err);
-            } else {
-                self.set_notice(
-                    NoticeKind::Success,
-                    if self.language == Language::Chinese {
-                        "已联网补全元数据与摘要并自动保存。"
-                    } else {
-                        "Online metadata & abstract fetched and saved."
-                    },
-                );
-            }
-        }
     }
 }

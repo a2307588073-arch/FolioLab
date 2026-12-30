@@ -65,6 +65,9 @@ impl PaperApp {
                                 {
                                     self.show_details_panel = false;
                                 }
+                                if ui.small_button(if is_zh { "历史" } else { "History" }).clicked() {
+                                    self.show_history(&paper_key, false);
+                                }
                             });
                         });
                         ui.add_space(6.0);
@@ -124,6 +127,8 @@ impl PaperApp {
         ui.add_space(6.0);
         let mut trigger_online_search = false;
         let mut summary = None;
+        let mut jump = None;
+        let mut note_error = None;
         let is_dirty = self.selected_is_dirty();
         if let Some(paper) = &mut self.selected {
             let can_search_online = !self.searching_online
@@ -159,9 +164,9 @@ impl PaperApp {
                 }),
             )
             .on_hover_text(if is_zh {
-                "按 DOI 或标题联网检索 OpenAlex + Crossref，自动补全作者、期刊、年份、DOI 与摘要"
+                "按 DOI 或标题联网检索 OpenAlex + Crossref，只补全空字段，保留手填内容"
             } else {
-                "Search OpenAlex & Crossref by DOI or title to fill authors, journal, year, DOI & abstract"
+                "Search OpenAlex & Crossref by DOI or title. Fill empty fields only and preserve your edits."
             })
             .clicked()
             {
@@ -393,16 +398,27 @@ impl PaperApp {
                     }
                 },
             );
-            ui.add(
-                egui::TextEdit::multiline(&mut paper.notes)
-                    .desired_width(input_w)
-                    .desired_rows(4)
-                    .hint_text(if is_zh {
-                        "记录想法、摘录和后续问题…"
-                    } else {
-                        "Ideas, quotes, and follow-up questions…"
-                    }),
-            );
+            let note_edit = egui::TextEdit::multiline(&mut paper.notes)
+                .desired_width(input_w)
+                .desired_rows(4)
+                .hint_text(if is_zh {
+                    "记录想法、摘录和后续问题…"
+                } else {
+                    "Ideas, quotes, and follow-up questions…"
+                })
+                .show(ui);
+            match self.sources.notes.refresh(&self.db, paper) {
+                Ok(()) => {
+                    let notes = &self.sources.notes;
+                    let inline =
+                        crate::evidence::ui::inline_notes(ui, &p, is_zh, &note_edit, &notes.inline);
+                    let below = crate::evidence::ui::notes(ui, &p, is_zh, &notes.visible);
+                    if let Some(link) = inline.or(below) {
+                        jump = Some((format!("paper:{}", paper.id), link));
+                    }
+                }
+                Err(e) => note_error = Some(e),
+            }
             ui.label(
                 egui::RichText::new(tr(self.language, "abstract"))
                     .size(12.0)
@@ -613,6 +629,12 @@ impl PaperApp {
                         .color(p.muted),
                     );
                 });
+        }
+        if let Some((key, link)) = jump {
+            self.follow_source(&key, link);
+        }
+        if let Some(e) = note_error {
+            self.set_notice(NoticeKind::Error, e);
         }
         if let Some(paper) = summary {
             self.summarize(paper);

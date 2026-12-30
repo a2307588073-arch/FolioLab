@@ -1,4 +1,8 @@
+pub(crate) mod ai_history;
 mod annotations;
+pub(crate) mod bookmarks;
+mod library;
+pub(crate) mod drafts;
 pub(crate) mod organize;
 pub(crate) mod shared;
 pub(crate) use annotations::{
@@ -193,7 +197,9 @@ pub(crate) fn initialize(db: &Connection) -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         }
     }
-    Ok(())
+    ai_history::initialize(db).map_err(|e| e.to_string())?;
+    bookmarks::initialize(db).map_err(|e| e.to_string())?;
+    library::initialize(db).map_err(|e| e.to_string())
 }
 
 pub(crate) fn groups(db: &Connection) -> Result<Vec<crate::models::GroupInfo>, String> {

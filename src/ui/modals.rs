@@ -786,41 +786,32 @@ impl PaperApp {
                     });
                 });
         }
-        if self.delete_confirmation {
-            if esc {
-                self.delete_confirmation = false;
-                self.delete_target = None;
+        if let Some(request) = self.pending_delete.take() {
+            if esc || !self.show_trash || self.lan.active.is_some() {
+                return;
             }
+            let mut confirm = false;
+            let mut cancel = false;
             egui::Window::new(tr(self.language, "delete_title"))
                 .order(egui::Order::Foreground)
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label(tr(self.language, "delete_warning"));
+                    ui.label(tr(self.language, "delete_warning"))
+                        .on_hover_text(&request.summary);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
-                        if danger_button(ui, &p, tr(self.language, "delete_done")).clicked() {
-                            if let Some(id) = self.delete_target {
-                                if let Err(error) = self.delete_forever(id) {
-                                    self.notice = error;
-                                }
-                            } else {
-                                for id in self.selected_ids.clone() {
-                                    if let Err(error) = self.delete_forever(id) {
-                                        self.notice = error;
-                                    }
-                                }
-                                self.selected_ids.clear();
-                            }
-                            self.delete_confirmation = false;
-                            self.delete_target = None;
-                        }
-                        if secondary_button(ui, &p, tr(self.language, "cancel")).clicked() {
-                            self.delete_confirmation = false;
-                            self.delete_target = None;
-                        }
+                        confirm = danger_button(ui, &p, tr(self.language, "delete_done")).clicked();
+                        cancel = secondary_button(ui, &p, tr(self.language, "cancel")).clicked();
                     });
                 });
+            if confirm {
+                if let Err(error) = self.delete_forever(request) {
+                    self.set_notice(NoticeKind::Error, error);
+                }
+            } else if !cancel {
+                self.pending_delete = Some(request);
+            }
         }
     }
 
@@ -1116,6 +1107,17 @@ impl PaperApp {
         ui.add_space(14.0);
 
         let mut changed = false;
+        setting_card(
+            ui, p, w,
+            if is_zh { "恢复上次阅读工作区" } else { "Restore reading workspace" },
+            if is_zh { "启动时恢复标签、阅读位置和缩放。只打开本机已有的 PDF。" }
+            else { "Restore tabs, position and zoom using local PDFs only." },
+            |ui| {
+                changed |= ui.checkbox(&mut self.reader_prefs.restore_workspace,
+                    if is_zh { "自动恢复" } else { "Restore on start" }).changed();
+            },
+        );
+        ui.add_space(8.);
         // Card 0: Translation engine & split-screen bilingual layout
         setting_card(
             ui,
@@ -1352,6 +1354,12 @@ impl PaperApp {
                         changed = true;
                     }
                 };
+                ui.label(egui::RichText::new(if is_zh {
+                    "Ctrl+F 查找全文，Ctrl+B 添加书签。若与自定义快捷键冲突，优先使用自定义设置。"
+                } else {
+                    "Ctrl+F finds text and Ctrl+B bookmarks the page. Custom assignments take precedence."
+                }).size(12.).color(p.muted));
+                ui.add_space(6.);
                 egui::Grid::new("reader_shortcuts_grid")
                     .num_columns(4)
                     .min_col_width(82.0)
