@@ -32,7 +32,7 @@ try {
         $env:CARGO_BUILD_JOBS = '4'
     }
     if (-not $env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR = Join-Path $PSScriptRoot 'target' }
-    $env:LPV_DATA_DIR = Join-Path $env:CARGO_TARGET_DIR 'v071-test-profile'
+    $env:LPV_DATA_DIR = Join-Path $env:CARGO_TARGET_DIR 'v072-test-profile'
     $env:LPV_TEST_PDFIUM = Join-Path $PSScriptRoot 'runtime\windows-x64\pdfium.dll'
     $dll = Get-FileHash -Algorithm SHA256 -LiteralPath $env:LPV_TEST_PDFIUM
     if ($dll.Hash -ne '8CE04D95762C702E1CA4AD22DC32CB3FBC196DB80D77DFC9B5682059CB127EAA') {
@@ -44,7 +44,7 @@ try {
     Invoke-FolioCargo @('build','--locked','--release')
     $exe = Join-Path $env:CARGO_TARGET_DIR 'release\local-paper-vault.exe'
     $item = Get-Item -LiteralPath $exe
-    if ($item.VersionInfo.ProductVersion -notmatch '^0\.7\.1(\.0)?$' -or
+    if ($item.VersionInfo.ProductVersion -notmatch '^0\.7\.2(\.0)?$' -or
         $item.VersionInfo.ProductName -ne 'FolioLab') {
         throw 'Unexpected executable version. Check the architecture and Cargo target directory.'
     }

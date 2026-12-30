@@ -351,14 +351,13 @@ pub(crate) fn download_update_exe(url: &str, tx: mpsc::Sender<UpdateDownloadEven
     }
 }
 
-/// Spawn a hidden detached helper that waits for this process to exit, atomically swaps the
+/// Spawn a hidden helper that waits for this process to exit, atomically swaps the
 /// downloaded `.exe` over the current executable, and relaunches FolioLab.
 pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
 
         let current_exe = std::env::current_exe()
             .map_err(|e| format!("无法获取当前程序路径：{e}"))?;
@@ -389,7 +388,7 @@ pub(crate) fn apply_update_and_relaunch(downloaded_exe: &Path) -> Result<(), Str
                 "-EncodedCommand",
                 &encoded,
             ])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("无法启动自动更新器：{e}"))?;
         Ok(())
