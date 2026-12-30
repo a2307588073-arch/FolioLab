@@ -2,9 +2,9 @@
 //! Supports: 我的消息 (1-on-1 DM chat with emoji/image/GIF), 回复我的, @我的, 收到的赞, 系统通知, 消息设置.
 
 use super::*;
-use crate::community::{
-    format_short_time, paint_emoji_picker, BlogSubTab, CommunityTab, MessageCategory,
-};
+use super::community_overlays::PreviewTarget;
+use crate::community::{attachment_input, attachment_previews};
+use crate::community::{format_short_time, paint_emoji_picker, MessageCategory};
 use std::collections::BTreeMap;
 
 impl PaperApp {
@@ -455,20 +455,9 @@ impl PaperApp {
                             let picked = self.community.pick_media_files();
                             self.community.dm_media_draft.extend(picked);
                         }
-                        if !self.community.dm_media_draft.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "已选 {} 张图",
-                                    self.community.dm_media_draft.len()
-                                ))
-                                .size(TEXT_XS)
-                                .color(p.primary),
-                            );
-                            if ui.small_button("清空").clicked() {
-                                self.community.dm_media_draft.clear();
-                            }
-                        }
                     });
+                    attachment_previews(ui, &mut self.community.media_cache,
+                        &mut self.community.dm_media_draft, ("dm_attachments", &peer));
                     if self.community.show_dm_emoji {
                         ui.add_space(4.0);
                         paint_emoji_picker(
@@ -484,12 +473,12 @@ impl PaperApp {
                     }
                     ui.add_space(4.0);
                     crate::theme::row_centered(ui, 30.0, |ui| {
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(&mut self.community.dm_input_draft)
-                                .desired_width((ui.available_width() - 78.0).max(120.0)),
-                        );
-                        let enter =
-                            resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let directory = self.community.media_dir();
+                        let width = (ui.available_width() - 78.0).max(120.0);
+                        let resp = attachment_input(ui,
+                            egui::TextEdit::singleline(&mut self.community.dm_input_draft).desired_width(width),
+                            ("dm_input", &peer), &directory, &mut self.community.dm_media_draft);
+                        let enter = crate::theme::form_enter(ui, &resp);
                         if primary_button(ui, p, "发送").clicked() || enter {
                             let uid = self.identity.user_id.clone();
                             let from = self.identity.user_name.clone();
@@ -582,41 +571,46 @@ impl PaperApp {
                                     }
                                     ui.add_space(6.0);
                                     crate::theme::row_centered(ui, 24.0, |ui| {
-                                        if let Some(post_id) = item.ref_post_id.clone() {
-                                            if compact_button(ui, p, "查看原文").clicked() {
-                                                let uid = self.identity.user_id.clone();
-                                                self.community.tab = CommunityTab::Blog;
-                                                self.community.blog_sub_tab = BlogSubTab::Plaza;
-                                                self.community.selected_post_id =
-                                                    Some(post_id.clone());
-                                                self.community.load_post_comments(&post_id, &uid);
-                                            }
-                                            if kind == "reply" || kind == "mention" {
-                                                if compact_button(ui, p, "快捷回复").clicked() {
-                                                    self.community.quick_reply_id =
-                                                        Some(item.id.clone());
-                                                    self.community.quick_reply_text.clear();
-                                                    self.community.quick_reply_media.clear();
-                                                    self.community.quick_reply_show_emoji = false;
-                                                }
-                                            }
-                                        } else if let Some(pool_id) = item.ref_pool_id.clone() {
-                                            if compact_button(ui, p, "前往文库池").clicked() {
-                                                let uid = self.identity.user_id.clone();
-                                                self.community.tab = CommunityTab::Pools;
-                                                self.community.selected_pool_id =
-                                                    Some(pool_id.clone());
-                                                self.community.load_pool_folders(&pool_id);
-                                                self.community.load_pool_papers(&pool_id);
-                                                self.community.load_pool_comments(&pool_id, &uid);
-                                                if item.title.contains("背景") && item.title.contains("投票") {
-                                                    if let Some(pl) = self.community.pools.iter().find(|x| x.id == pool_id) {
-                                                        if !pl.university.trim().is_empty() {
-                                                            self.community.theme_vote_uni = pl.university.clone();
-                                                            self.community.show_theme_vote_modal = true;
-                                                        }
+                                        let ctrl = ui.input(|i| i.modifiers.ctrl);
+                                        let vote_uni = if item.title.contains("背景") && item.title.contains("投票") {
+                                            item.title.strip_prefix('【').and_then(|title| title.split_once('】'))
+                                                .map(|(uni, _)| uni)
+                                        } else { None };
+                                        if let Some(uni) = vote_uni {
+                                            if compact_button(ui, p, "就地投票")
+                                                .on_hover_text("单击弹窗投票 · Ctrl+左键跳转文库池").clicked()
+                                            {
+                                                if ctrl {
+                                                    if let Some(pool_id) = &item.ref_pool_id {
+                                                        self.open_community_target(ctx, PreviewTarget::Pool(pool_id.clone()), true, "", None);
                                                     }
                                                 }
+                                                if self.community.theme_vote_uni != uni {
+                                                    self.community.theme_vote_uni = uni.to_owned();
+                                                    self.community.theme_vote_desc_draft.clear();
+                                                    self.community.theme_vote_image_draft.clear();
+                                                }
+                                                self.community.show_theme_vote_modal = true;
+                                            }
+                                        } else if let Some(post_id) = &item.ref_post_id {
+                                            if compact_button(ui, p, "查看原文")
+                                                .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
+                                            {
+                                                self.open_community_target(ctx, PreviewTarget::Post(post_id.clone()),
+                                                    ctrl, &item.content, None);
+                                            }
+                                            if matches!(kind, "reply" | "mention")
+                                                && compact_button(ui, p, "快捷回复").clicked()
+                                            {
+                                                self.open_community_target(ctx, PreviewTarget::Post(post_id.clone()),
+                                                    false, &item.content, Some(item.from_user_name.clone()));
+                                            }
+                                        } else if let Some(pool_id) = &item.ref_pool_id {
+                                            if compact_button(ui, p, "查看文库池")
+                                                .on_hover_text("单击弹窗速览 · Ctrl+左键跳转").clicked()
+                                            {
+                                                self.open_community_target(ctx, PreviewTarget::Pool(pool_id.clone()),
+                                                    ctrl, &item.content, None);
                                             }
                                         }
                                         if item.from_user_name != "系统"
@@ -629,106 +623,6 @@ impl PaperApp {
                                                 Some(item.from_user_name.clone());
                                         }
                                     });
-                                    if self.community.quick_reply_id.as_deref() == Some(&item.id) {
-                                        if let Some(post_id) = item.ref_post_id.clone() {
-                                            ui.add_space(6.0);
-                                            crate::theme::row_centered(ui, 28.0, |ui| {
-                                                if icon_button(
-                                                    ui,
-                                                    Icon::Smile,
-                                                    if self.community.quick_reply_show_emoji {
-                                                        p.primary
-                                                    } else {
-                                                        p.muted
-                                                    },
-                                                    p.surface_card,
-                                                    None,
-                                                    26.0,
-                                                )
-                                                .on_hover_text("添加表情 / 彩色贴纸")
-                                                .clicked()
-                                                {
-                                                    self.community.quick_reply_show_emoji =
-                                                        !self.community.quick_reply_show_emoji;
-                                                }
-                                                if icon_button(
-                                                    ui,
-                                                    Icon::Image,
-                                                    p.muted,
-                                                    p.surface_card,
-                                                    None,
-                                                    26.0,
-                                                )
-                                                .on_hover_text("添加图片 / GIF")
-                                                .clicked()
-                                                {
-                                                    let picked = self.community.pick_media_files();
-                                                    self.community.quick_reply_media.extend(picked);
-                                                }
-                                                ui.add(
-                                                    egui::TextEdit::singleline(
-                                                        &mut self.community.quick_reply_text,
-                                                    )
-                                                    .desired_width(
-                                                        (ui.available_width() - 78.0).max(120.0),
-                                                    ),
-                                                );
-                                                if primary_button(ui, p, "回复").clicked() {
-                                                    let uid = self.identity.user_id.clone();
-                                                    let uname = self.identity.user_name.clone();
-                                                    self.community.new_comment_draft =
-                                                        self.community.quick_reply_text.clone();
-                                                    self.community.new_comment_media =
-                                                        std::mem::take(
-                                                            &mut self.community.quick_reply_media,
-                                                        );
-                                                    self.community.reply_to_author =
-                                                        Some(item.from_user_name.clone());
-                                                    self.community
-                                                        .post_comment(&post_id, &uid, &uname);
-                                                    self.community.quick_reply_id = None;
-                                                    self.community.quick_reply_text.clear();
-                                                    self.community.quick_reply_show_emoji = false;
-                                                }
-                                            });
-                                            if !self.community.quick_reply_media.is_empty() {
-                                                ui.add_space(4.0);
-                                                crate::theme::row_centered(ui, 26.0, |ui| {
-                                                    let mut rm = None;
-                                                    for (i, mp) in self
-                                                        .community
-                                                        .quick_reply_media
-                                                        .clone()
-                                                        .iter()
-                                                        .enumerate()
-                                                    {
-                                                        self.community.media_cache.paint_media(
-                                                            ctx, ui, mp, 26.0, 24.0,
-                                                        );
-                                                        if ui.small_button("×").clicked() {
-                                                            rm = Some(i);
-                                                        }
-                                                    }
-                                                    if let Some(idx) = rm {
-                                                        self.community.quick_reply_media.remove(idx);
-                                                    }
-                                                });
-                                            }
-                                            if self.community.quick_reply_show_emoji {
-                                                ui.add_space(4.0);
-                                                paint_emoji_picker(
-                                                    ctx,
-                                                    ui,
-                                                    p,
-                                                    &mut self.community.media_cache,
-                                                    &mut self.community.quick_reply_text,
-                                                    &mut self.community.quick_reply_media,
-                                                    &mut self.community.quick_reply_show_emoji,
-                                                    ("qr_emoji", &item.id),
-                                                );
-                                            }
-                                        }
-                                    }
                                 });
                             });
                         ui.add_space(6.0);

@@ -212,7 +212,7 @@ impl ReaderState {
             self.focus_rect = focus;
             self.source = mark.filter(|s| s.page == self.current_page);
         }
-        if !data.block_reader_keys {
+        if !data.block_reader_keys && !crate::win_hooks::is_ime_composing() {
             if self.source.is_some()
                 && !self.find.open
                 && !ctx.wants_keyboard_input()

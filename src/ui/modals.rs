@@ -700,7 +700,8 @@ impl PaperApp {
             }
         }
 
-        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let esc = !crate::win_hooks::is_ime_composing()
+            && ctx.input(|i| i.key_pressed(egui::Key::Escape));
         if self.show_update_modal {
             if let Some(info) = self.available_update.clone() {
                 let screen = ctx.screen_rect();
@@ -942,12 +943,11 @@ impl PaperApp {
             if esc {
                 self.restore_confirmation = false;
             }
-            egui::Window::new(egui::RichText::new(tr(self.language, "restore_title")).size(15.0).strong().color(p.ink))
-                .order(egui::Order::Foreground)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .frame(crate::theme::styled_dialog_frame(&p))
-                .collapsible(false)
-                .resizable(false)
+            crate::theme::modal_window(
+                ctx,
+                &p,
+                egui::RichText::new(tr(self.language, "restore_title")).size(15.0).strong().color(p.ink),
+            )
                 .show(ctx, |ui| {
                     ui.set_min_width(380.0);
                     ui.add_space(4.0);
@@ -971,8 +971,11 @@ impl PaperApp {
                 });
         }
         if let Some(paper_id) = self.rename_paper_id {
-            let enter = ctx.input(|i| i.key_pressed(egui::Key::Enter));
-            let escape = esc || ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let enter = !crate::win_hooks::is_ime_composing()
+                && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let escape = esc
+                || (!crate::win_hooks::is_ime_composing()
+                    && ctx.input(|i| i.key_pressed(egui::Key::Escape)));
             if escape {
                 self.rename_paper_id = None;
                 self.rename_paper_title.clear();
@@ -981,18 +984,15 @@ impl PaperApp {
                 let mut open = true;
                 let mut submit = enter;
                 let mut cancel = false;
-                egui::Window::new(
+                crate::theme::modal_window(
+                    ctx,
+                    &p,
                     egui::RichText::new(if is_zh { "重命名文献" } else { "Rename Paper" })
                         .size(15.0)
                         .strong()
                         .color(p.ink),
                 )
-                    .order(egui::Order::Foreground)
-                    .frame(crate::theme::styled_dialog_frame(&p))
-                    .collapsible(false)
-                    .resizable(false)
                     .open(&mut open)
-                    .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                     .show(ctx, |ui| {
                         ui.set_min_width(440.0);
                         ui.add_space(4.0);
@@ -1060,16 +1060,16 @@ impl PaperApp {
                 let mut open = true;
                 let mut start_now = false;
                 let mut cancel = false;
-                egui::Window::new(if is_zh {
-                    "批量联网补全信息"
-                } else {
-                    "Batch Online Metadata Enrichment"
-                })
-                .order(egui::Order::Foreground)
-                .collapsible(false)
-                .resizable(false)
+                crate::theme::modal_window(
+                    ctx,
+                    &p,
+                    if is_zh {
+                        "批量联网补全信息"
+                    } else {
+                        "Batch Online Metadata Enrichment"
+                    },
+                )
                 .open(&mut open)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.set_min_width(380.0);
                     ui.label(
@@ -1256,24 +1256,25 @@ impl PaperApp {
                     .find(|item| item.id == paper_id)
                     .or_else(|| self.selected.as_ref().filter(|item| item.id == paper_id))
                     .cloned();
-                egui::Window::new(if is_zh {
-                    if is_pending {
-                        "AI Markdown 总结预览（待确认）"
+                crate::theme::modal_window(
+                    ctx,
+                    &p,
+                    if is_zh {
+                        if is_pending {
+                            "AI Markdown 总结预览（待确认）"
+                        } else {
+                            "AI Markdown 总结文档"
+                        }
+                    } else if is_pending {
+                        "AI Markdown Summary (Pending)"
                     } else {
-                        "AI Markdown 总结文档"
-                    }
-                } else if is_pending {
-                    "AI Markdown Summary (Pending)"
-                } else {
-                    "AI Markdown Summary"
-                })
-                .order(egui::Order::Foreground)
-                .collapsible(false)
+                        "AI Markdown Summary"
+                    },
+                )
                 .resizable(true)
                 .default_width(640.0)
                 .default_height(500.0)
                 .open(&mut open)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .show(ctx, |ui| {
                     ui.label(
                         egui::RichText::new(&paper_title)
@@ -1532,17 +1533,14 @@ impl PaperApp {
             }
             let mut confirm = false;
             let mut cancel = false;
-            egui::Window::new(
+            crate::theme::modal_window(
+                ctx,
+                &p,
                 egui::RichText::new(tr(self.language, "delete_title"))
                     .size(15.0)
                     .strong()
                     .color(p.ink),
             )
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .frame(crate::theme::styled_dialog_frame(&p))
-            .collapsible(false)
-            .resizable(false)
             .show(ctx, |ui| {
                 ui.set_min_width(380.0);
                 ui.add_space(4.0);

@@ -2,13 +2,13 @@
 use super::*;
 use crate::collab::community_proto::{PublicPool, PublicPoolPaper};
 use crate::community::{
-    clean_pool_journal, format_authors_first_and_corr, format_short_time, paint_emoji_picker,
-    paint_university_background, remaining_time_label, BlogSubTab, CommunitySettingsTab,
+    attachment_input, attachment_previews, clean_pool_journal, format_authors_first_and_corr, format_short_time, paint_emoji_picker,
+    paint_pool_emblem, paint_university_background, pool_card_wallpaper, remaining_time_label, BlogSubTab, CommunitySettingsTab,
     CommunityTab, PoolFilter, PoolSort,
 };
 use crate::theme::{
     aligned_dropdown, apply_context_menu_style, compact_button_state, ctx_menu_danger,
-    ctx_menu_item, ctx_submenu, row_centered, status_pill, styled_dialog_frame,
+    ctx_menu_item, ctx_submenu, dialog_escape, form_enter, modal_window, row_centered, status_pill,
 };
 
 fn shorten(text: &str, limit: usize) -> String {
@@ -70,12 +70,21 @@ fn remove_action(ui: &mut egui::Ui, p: &ThemePalette, label: &str) -> bool {
     clicked
 }
 
-fn field(ui: &mut egui::Ui, label: &str, value: &mut String) {
+fn field(ui: &mut egui::Ui, label: &str, value: &mut String) -> bool {
     row_centered(ui, 28., |ui| {
         left_text(ui, 68., label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+        let input = ui.add(egui::TextEdit::singleline(value).desired_width(ui.available_width()));
+        form_enter(ui, &input)
+    })
+}
+
+fn affiliation_switch(ui: &mut egui::Ui, p: &ThemePalette, university: &str, active: &mut bool) {
+    row_centered(ui, 28., |ui| {
+        crate::theme::toggle_switch(ui, p, active);
+        ui.label(format!("关联我的已认证高校（{university}）"));
     });
 }
+
 fn left_text(ui: &mut egui::Ui, w: f32, text: impl Into<egui::WidgetText>) -> egui::Response {
     ui.allocate_ui_with_layout(
         egui::vec2(w.max(1.), 22.),
@@ -158,35 +167,6 @@ impl PaperApp {
                 }
             });
         });
-        let mut created = false;
-        if self.community.show_create_pool {
-            card(p, false).show(ui, |ui| {
-                let c = &mut self.community;
-                ui.columns(2, |cols| {
-                    field(&mut cols[0], "名称", &mut c.new_pool_title);
-                    field(&mut cols[0], "高校", &mut c.new_pool_uni);
-                    field(&mut cols[1], "学科类别", &mut c.new_pool_discipline);
-                    field(&mut cols[1], "研究方向", &mut c.new_pool_tags);
-                    field(&mut cols[1], "简介", &mut c.new_pool_desc);
-                });
-                row_centered(ui, 30., |ui| {
-                    crate::theme::toggle_switch(ui, p, &mut c.new_pool_campus_only);
-                    ui.label("仅本校已认证成员可见");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, p, "创建").clicked() {
-                            c.create_pool(&self.identity.user_id, &self.identity.user_name);
-                            created = !c.show_create_pool;
-                        }
-                        if secondary_button(ui, p, "取消").clicked() {
-                            c.show_create_pool = false;
-                        }
-                    });
-                });
-            });
-        }
-        if created {
-            self.reset_pool_context();
-        }
         self.pool_filters(ui, p);
         ui.separator();
         let width = ui.available_width();
@@ -250,9 +230,6 @@ impl PaperApp {
             });
         });
         self.pool_dialogs(ctx, p);
-        if self.community.show_theme_vote_modal {
-            self.pool_theme_vote_dialog(ctx, p);
-        }
         let dragging = &mut self.community.dragging_pool_paper_ids;
         if !dragging.is_empty() {
             if ctx.input(|i| {
@@ -279,7 +256,7 @@ impl PaperApp {
         }
     }
 
-    fn reset_pool_context(&mut self) {
+    pub(super) fn reset_pool_context(&mut self) {
         let c = &mut self.community;
         c.selected_pool_folder_id = None;
         c.selected_pool_paper_id = None;
@@ -422,9 +399,11 @@ impl PaperApp {
                         .any(|f| f.pool_id == pool.id);
                 let expanded = self.community.expanded_pool_ids.contains(&pool.id);
                 let mut toggle = false;
+                let theme = self.community.theme_for_university(&pool.university).cloned();
                 let resp = clickable_card(ui, p, selected, egui::Sense::click(), |ui| {
                     ui.set_min_width(ui.available_width());
                     ui.spacing_mut().item_spacing.x = 4.;
+                    let wallpaper_slot = ui.painter().add(egui::Shape::Noop);
                     row_centered(ui, 22., |ui| {
                         if has_folders {
                             toggle = ui
@@ -436,8 +415,8 @@ impl PaperApp {
                                 .clicked();
                         }
                         let (rect, _) =
-                            ui.allocate_exact_size(egui::vec2(17., 17.), egui::Sense::hover());
-                        paint_icon(ui.painter(), rect, Icon::Folder, p.primary);
+                            ui.allocate_exact_size(egui::vec2(22., 22.), egui::Sense::hover());
+                        paint_pool_emblem(ui.ctx(), ui.painter(), rect, theme.as_ref(), &mut self.community.media_cache, p.primary);
                         let labels: Vec<_> = [pool.discipline.trim(), pool.tags.trim()]
                             .into_iter()
                             .filter(|t| !t.is_empty())
@@ -507,6 +486,13 @@ impl PaperApp {
                             .on_hover_text(&pool.university);
                         }
                     });
+                    let rect = ui.min_rect().expand(8.);
+                    if let Some(wallpaper) = pool_card_wallpaper(
+                        ui.ctx(), rect, theme.as_ref(), &mut self.community.media_cache, p,
+                        self.dark_mode, selected,
+                    ) {
+                        ui.painter().set(wallpaper_slot, wallpaper);
+                    }
                 });
                 if selected && allowed {
                     self.pool_drop_target(ui, p, &resp, None);
@@ -559,6 +545,7 @@ impl PaperApp {
                             c.edit_pool_desc = pool.description.clone();
                             c.edit_pool_discipline = pool.discipline.clone();
                             c.edit_pool_tags = pool.tags.clone();
+                            c.edit_pool_bind_uni = c.pool_affiliation() == Some(pool.university.as_str());
                         }
                         if remove_action(ui, p, "删除文库池") {
                             self.community.delete_pool(&pool.id, &uid);
@@ -713,20 +700,6 @@ impl PaperApp {
             }
             return;
         }
-        let theme = self
-            .community
-            .theme_for_university(&pool.university)
-            .cloned();
-        paint_university_background(
-            ctx,
-            ui.painter(),
-            ui.available_rect_before_wrap(),
-            &pool.university,
-            theme.as_ref(),
-            &mut self.community.media_cache,
-            p,
-            self.dark_mode,
-        );
         // A deep link from a blog may change pools without visiting the folder list.
         if self
             .community
@@ -894,6 +867,7 @@ impl PaperApp {
                     ui.add(egui::Label::new(path).truncate());
                     return;
                 }
+                let theme = self.community.theme_for_university(uni).cloned();
                 let status = theme_status(theme.as_ref());
                 left_text(
                     ui,
@@ -1535,27 +1509,8 @@ impl PaperApp {
                 let picked = c.pick_media_files();
                 c.pool_comment_media.extend(picked);
             }
-            if !c.pool_comment_media.is_empty() {
-                let mut remove = None;
-                egui::ScrollArea::horizontal()
-                    .id_salt("pool_attachments")
-                    .show(ui, |ui| {
-                        ui.vertical(|ui| {
-                            row_centered(ui, 24., |ui| {
-                                for (i, path) in c.pool_comment_media.iter().enumerate() {
-                                    c.media_cache.paint_media(ctx, ui, path, 36., 24.);
-                                    if ui.small_button("×").on_hover_text("移除").clicked() {
-                                        remove = Some(i);
-                                    }
-                                }
-                            })
-                        });
-                    });
-                if let Some(i) = remove {
-                    c.pool_comment_media.remove(i);
-                }
-            }
         });
+        attachment_previews(ui, &mut c.media_cache, &mut c.pool_comment_media, ("pool_attachments", &pool.id));
         paint_emoji_picker(
             ctx,
             ui,
@@ -1567,11 +1522,11 @@ impl PaperApp {
             ("pool_emoji", &pool.id),
         );
         row_centered(ui, 52., |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut c.pool_comment_draft)
-                    .desired_rows(2)
-                    .desired_width((ui.available_width() - 80.).max(60.)),
-            );
+            let directory = c.media_dir();
+            let width = (ui.available_width() - 80.).max(60.);
+            attachment_input(ui, egui::TextEdit::multiline(&mut c.pool_comment_draft)
+                .desired_rows(2).desired_width(width), ("pool_comment", &pool.id),
+                &directory, &mut c.pool_comment_media);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if primary_button(ui, p, "发送").clicked() {
                     c.add_pool_comment(&pool.id, &uid, &uname);
@@ -1581,23 +1536,20 @@ impl PaperApp {
         });
     }
 
-    fn pool_theme_vote_dialog(&mut self, ctx: &egui::Context, p: &ThemePalette) {
+    pub(super) fn pool_theme_vote_dialog(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         let c = &mut self.community;
         let uni = c.theme_vote_uni.clone();
         let uid = &self.identity.user_id;
         let uname = &self.identity.user_name;
         let dark = self.dark_mode;
         let eligible = c.can_vote_university_theme(&uni);
-        let mut open = true;
-        egui::Window::new("高校统一文库背景 · 限时投票")
-            .frame(styled_dialog_frame(p))
+        let mut open = !dialog_escape(ctx);
+        let width = (ctx.screen_rect().width() - 60.).clamp(240., 476.);
+        modal_window(ctx, p, "高校文库背景 · 校内投票")
             .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .default_width(476.)
+            .default_width(width)
             .show(ctx, |ui| {
-                ui.set_width(476.);
+                ui.set_width(width);
                 ui.strong(&uni);
                 egui::ScrollArea::vertical()
                     .id_salt(("theme_votes", &uni))
@@ -1607,7 +1559,7 @@ impl PaperApp {
                             let theme = c.theme_for_university(&uni).cloned();
                             let preview = |ui: &mut egui::Ui| {
                                 let (rect, _) = ui.allocate_exact_size(
-                                    egui::vec2(240., 120.),
+                                    egui::vec2(ui.available_width().min(320.), 60.),
                                     egui::Sense::hover(),
                                 );
                                 ui.painter().rect(
@@ -1764,19 +1716,12 @@ impl PaperApp {
                                 return;
                             }
                             ui.strong("发起新投票");
+                            let mut custom = c.theme_vote_target_mode == "custom_image";
                             row_centered(ui, 28., |ui| {
-                                ui.selectable_value(
-                                    &mut c.theme_vote_target_mode,
-                                    "custom_image".to_owned(),
-                                    "更换自定义校园背景图",
-                                );
-                                ui.selectable_value(
-                                    &mut c.theme_vote_target_mode,
-                                    "emblem".to_owned(),
-                                    "恢复默认校徽",
-                                );
+                                crate::theme::toggle_switch(ui, p, &mut custom);
+                                ui.label(if custom { "自定义校园背景图" } else { "仅保留校徽图标" });
                             });
-                            let custom = c.theme_vote_target_mode == "custom_image";
+                            c.theme_vote_target_mode = if custom { "custom_image" } else { "emblem" }.into();
                             if custom {
                                 if compact_button(ui, p, "选择图片…").clicked() {
                                     if let Some(path) = c.pick_theme_image() {
@@ -1843,41 +1788,69 @@ impl PaperApp {
     fn pool_dialogs(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         let uid = &self.identity.user_id;
         let c = &mut self.community;
-        let window = |title: &'static str| {
-            egui::Window::new(title)
-                .frame(styled_dialog_frame(p))
-                .collapsible(false)
-                .resizable(false)
-                .default_width(360.)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        };
-        if let Some(id) = c.editing_pool_id.clone() {
-            if c.pools
-                .iter()
-                .any(|pool| pool.id == id && pool.owner_id == *uid)
-            {
-                window("编辑文库池").show(ctx, |ui| {
-                    field(ui, "名称", &mut c.edit_pool_title);
-                    if let Some(pool) = c
-                        .pools
-                        .iter()
-                        .find(|pool| pool.id == id && !pool.university.is_empty())
-                    {
-                        row_centered(ui, 28., |ui| {
-                            left_text(ui, 68., "高校");
-                            ui.label(&pool.university);
-                        });
+        let window = |title: &'static str| modal_window(ctx, p, title).default_width(360.);
+        if c.show_create_pool {
+            let mut open = !dialog_escape(ctx);
+            window("新建文库池").open(&mut open).show(ctx, |ui| {
+                let mut enter = field(ui, "名称", &mut c.new_pool_title);
+                enter |= field(ui, "学科类别", &mut c.new_pool_discipline);
+                enter |= field(ui, "研究方向", &mut c.new_pool_tags);
+                enter |= field(ui, "简介", &mut c.new_pool_desc);
+                if c.profile.edu_verified {
+                    row_centered(ui, 28., |ui| {
+                        crate::theme::toggle_switch(ui, p, &mut c.new_pool_campus_only);
+                        ui.label("仅限本校师生可见");
+                    });
+                } else {
+                    c.new_pool_campus_only = false;
+                }
+                if let Some(uni) = c.pool_affiliation().map(str::to_owned) {
+                    if !c.new_pool_campus_only {
+                        affiliation_switch(ui, p, &uni, &mut c.new_pool_bind_uni);
                     }
-                    field(ui, "学科类别", &mut c.edit_pool_discipline);
-                    field(ui, "研究方向", &mut c.edit_pool_tags);
-                    field(ui, "简介", &mut c.edit_pool_desc);
+                }
+                row_centered(ui, 30., |ui| {
+                    if primary_button(ui, p, "创建").clicked() || enter {
+                        c.create_pool(uid, &self.identity.user_name);
+                        if !c.show_create_pool {
+                            c.selected_pool_paper_id = None;
+                            c.selected_pool_paper_ids.clear();
+                        }
+                    }
+                    if secondary_button(ui, p, "取消").clicked() {
+                        c.show_create_pool = false;
+                    }
+                });
+            });
+            c.show_create_pool &= open;
+        }
+        if let Some(id) = c.editing_pool_id.clone() {
+            let pool = c.pools.iter().find(|pool| pool.id == id && pool.owner_id == *uid).cloned();
+            let mut open = pool.is_some() && !dialog_escape(ctx);
+            if let Some(pool) = pool {
+                window("编辑文库池").open(&mut open).show(ctx, |ui| {
+                    let mut enter = field(ui, "名称", &mut c.edit_pool_title);
+                    enter |= field(ui, "学科类别", &mut c.edit_pool_discipline);
+                    enter |= field(ui, "研究方向", &mut c.edit_pool_tags);
+                    enter |= field(ui, "简介", &mut c.edit_pool_desc);
+                    let can_change_affiliation = pool.visibility != "campus_verified"
+                        && c.pool_affiliation().is_some_and(|uni| pool.university.is_empty() || pool.university == uni);
+                    let affiliation = if can_change_affiliation {
+                        let uni = c.pool_affiliation().unwrap_or_default().to_owned();
+                        affiliation_switch(ui, p, &uni, &mut c.edit_pool_bind_uni);
+                        Some(if c.edit_pool_bind_uni { uni } else { String::new() })
+                    } else {
+                        None
+                    };
                     row_centered(ui, 30., |ui| {
-                        if primary_button(ui, p, "保存").clicked() {
-                            c.update_pool(
+                        if primary_button(ui, p, "保存").clicked() || enter {
+                            c.update_pool_full(
                                 &id,
                                 &c.edit_pool_title.clone(),
                                 &c.edit_pool_desc.clone(),
+                                &c.edit_pool_discipline.clone(),
                                 &c.edit_pool_tags.clone(),
+                                affiliation.as_deref(),
                                 uid,
                             );
                         }
@@ -1886,7 +1859,8 @@ impl PaperApp {
                         }
                     });
                 });
-            } else {
+            }
+            if !open {
                 c.editing_pool_id = None;
             }
         }
@@ -1899,10 +1873,11 @@ impl PaperApp {
             return;
         };
         if c.new_pool_folder_open {
-            window("新建子目录").show(ctx, |ui| {
-                field(ui, "名称", &mut c.new_pool_folder_name);
+            let mut open = !dialog_escape(ctx);
+            window("新建子目录").open(&mut open).show(ctx, |ui| {
+                let enter = field(ui, "名称", &mut c.new_pool_folder_name);
                 row_centered(ui, 30., |ui| {
-                    if primary_button(ui, p, "创建").clicked() {
+                    if primary_button(ui, p, "创建").clicked() || enter {
                         c.create_pool_folder(&pool_id, None, &c.new_pool_folder_name.clone(), uid);
                     }
                     if secondary_button(ui, p, "取消").clicked() {
@@ -1911,24 +1886,25 @@ impl PaperApp {
                     }
                 });
             });
+            if !open {
+                c.new_pool_folder_open = false;
+                c.new_pool_folder_name.clear();
+            }
         }
         if let Some(id) = c.editing_paper_id.clone() {
-            if !c
-                .pool_papers
-                .iter()
-                .any(|x| x.id == id && x.pool_id == pool_id)
-            {
+            if !c.pool_papers.iter().any(|x| x.id == id && x.pool_id == pool_id) {
                 c.editing_paper_id = None;
                 return;
             }
-            window("编辑文献信息").show(ctx, |ui| {
-                field(ui, "标题", &mut c.edit_paper_title);
-                field(ui, "作者", &mut c.edit_paper_authors);
-                field(ui, "年份", &mut c.edit_paper_year);
-                field(ui, "期刊", &mut c.edit_paper_journal);
-                field(ui, "DOI", &mut c.edit_paper_doi);
+            let mut open = !dialog_escape(ctx);
+            window("编辑文献信息").open(&mut open).show(ctx, |ui| {
+                let mut enter = field(ui, "标题", &mut c.edit_paper_title);
+                enter |= field(ui, "作者", &mut c.edit_paper_authors);
+                enter |= field(ui, "年份", &mut c.edit_paper_year);
+                enter |= field(ui, "期刊", &mut c.edit_paper_journal);
+                enter |= field(ui, "DOI", &mut c.edit_paper_doi);
                 row_centered(ui, 30., |ui| {
-                    if primary_button(ui, p, "保存").clicked() {
+                    if primary_button(ui, p, "保存").clicked() || enter {
                         c.update_pool_paper(
                             &id,
                             &c.edit_paper_title.clone(),
@@ -1944,6 +1920,9 @@ impl PaperApp {
                     }
                 });
             });
+            if !open {
+                c.editing_paper_id = None;
+            }
         }
     }
 }

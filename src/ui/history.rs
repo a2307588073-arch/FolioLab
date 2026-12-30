@@ -112,18 +112,17 @@ impl PaperApp {
             h.confirm = false;
             h.refresh();
         }
-        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = !crate::theme::dialog_escape(ctx);
         let mut clear = None;
         let mut jump = None;
         let mut enabled = h.enabled;
         let mut copied_query = h.query.clone();
         let title = if zh { "AI 历史记录" } else { "AI history" };
-        egui::Window::new(title)
+        crate::theme::modal_window(ctx, p, title)
             .id(egui::Id::new("personal_ai_history"))
-            .collapsible(false).open(&mut open)
+            .resizable(true).open(&mut open)
             .default_width(630.).min_width(460.)
             .constrain_to(ctx.screen_rect().shrink(12.))
-            .default_pos(ctx.screen_rect().center()-egui::vec2(312.,242.))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     let previous = h.all;

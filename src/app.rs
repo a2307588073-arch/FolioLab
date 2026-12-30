@@ -331,6 +331,7 @@ pub(crate) struct PaperApp {
     cloud_auth_draft: CloudAuthDraft,
     group_nicknames: HashMap<String, String>,
     avatar_texture: Option<egui::TextureHandle>,
+    avatar_hd_texture: Option<egui::TextureHandle>,
     avatar_loaded: bool,
     sidebar_library_open: bool,
     sidebar_groups_open: bool,
@@ -497,6 +498,7 @@ impl PaperApp {
             cloud_auth_draft: CloudAuthDraft::default(),
             group_nicknames: HashMap::new(),
             avatar_texture: None,
+            avatar_hd_texture: None,
             avatar_loaded: false,
             sidebar_library_open: true,
             sidebar_groups_open: true,
@@ -837,6 +839,10 @@ impl PaperApp {
         self.data_dir.join("avatar.png")
     }
 
+    pub(super) fn avatar_hd_file_path(&self) -> PathBuf {
+        self.data_dir.join("avatar_hd.png")
+    }
+
     pub(super) fn ensure_avatar_texture(&mut self, ctx: &egui::Context) {
         if self.avatar_loaded {
             return;
@@ -845,10 +851,12 @@ impl PaperApp {
         let path = self.avatar_file_path();
         let Ok(bytes) = fs::read(&path) else {
             self.avatar_texture = None;
+            self.avatar_hd_texture = None;
             return;
         };
         let Ok(img) = image::load_from_memory(&bytes) else {
             self.avatar_texture = None;
+            self.avatar_hd_texture = None;
             return;
         };
         let rgba = img.to_rgba8();
@@ -859,6 +867,19 @@ impl PaperApp {
             color_img,
             egui::TextureOptions::LINEAR,
         ));
+        // Also load HD square avatar for zoom lightbox (falls back to circular avatar.png if absent)
+        if let Ok(hd_bytes) = fs::read(self.avatar_hd_file_path()) {
+            if let Ok(hd_img) = image::load_from_memory(&hd_bytes) {
+                let hd_rgba = hd_img.to_rgba8();
+                let hd_size = [hd_rgba.width() as usize, hd_rgba.height() as usize];
+                let hd_ci = egui::ColorImage::from_rgba_unmultiplied(hd_size, hd_rgba.as_raw());
+                self.avatar_hd_texture = Some(ctx.load_texture(
+                    "foliolab_user_avatar_hd",
+                    hd_ci,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
     }
 
     pub(super) fn pick_and_save_avatar(&mut self, ctx: &egui::Context) {
@@ -883,10 +904,25 @@ impl PaperApp {
                 return;
             }
         };
-        // Center-crop to square and resize to 128x128 with smooth circular alpha mask
+        // Center-crop to square: save HD copy (up to 512x512) for zoom lightbox + 128x128 circular avatar
         let (w, h) = (img.width(), img.height());
         let side = w.min(h).max(1);
         let cropped = img.crop_imm((w - side) / 2, (h - side) / 2, side, side);
+        let hd_side = side.min(512);
+        let hd_rgba = cropped
+            .resize_exact(hd_side, hd_side, image::imageops::FilterType::Lanczos3)
+            .to_rgba8();
+        let _ = hd_rgba.save_with_format(self.avatar_hd_file_path(), image::ImageFormat::Png);
+        let hd_ci = egui::ColorImage::from_rgba_unmultiplied(
+            [hd_side as usize, hd_side as usize],
+            hd_rgba.as_raw(),
+        );
+        self.avatar_hd_texture = Some(ctx.load_texture(
+            "foliolab_user_avatar_hd",
+            hd_ci,
+            egui::TextureOptions::LINEAR,
+        ));
+
         let mut rgba = cropped
             .resize_exact(128, 128, image::imageops::FilterType::Lanczos3)
             .to_rgba8();
@@ -920,7 +956,9 @@ impl PaperApp {
 
     pub(super) fn clear_avatar(&mut self) {
         let _ = fs::remove_file(self.avatar_file_path());
+        let _ = fs::remove_file(self.avatar_hd_file_path());
         self.avatar_texture = None;
+        self.avatar_hd_texture = None;
         self.avatar_loaded = true;
         self.set_notice(NoticeKind::Info, "已恢复默认字母头像。");
     }

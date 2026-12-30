@@ -267,7 +267,9 @@ impl ReaderState {
             return;
         }
         let id = self.find_id();
-        let focused = !data.block_reader_keys && ctx.memory(|m| m.has_focus(id));
+        let focused = !data.block_reader_keys
+            && !crate::win_hooks::is_ime_composing()
+            && ctx.memory(|m| m.has_focus(id));
         let f3 = !data.block_reader_keys
             && (prefs::shortcut_pressed(ctx, "F3") || prefs::shortcut_pressed(ctx, "Shift+F3"))
             && (!ctx.wants_keyboard_input() || focused)

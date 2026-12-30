@@ -191,9 +191,11 @@ impl ReaderState {
                                         ));
                                         out.state.store(ui.ctx(), out.response.id);
                                     }
-                                    let mut save = out.response.lost_focus()
+                                    let composing = crate::win_hooks::is_ime_composing();
+                                    let mut save = !composing && out.response.lost_focus()
                                         && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                    let mut cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                                    let mut cancel = !composing
+                                        && ui.input(|i| i.key_pressed(egui::Key::Escape));
                                     let valid = !edit.title.trim().is_empty();
                                     ui.horizontal(|ui| {
                                         save |= ui

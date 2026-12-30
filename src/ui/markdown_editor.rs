@@ -516,12 +516,9 @@ pub(crate) fn show_markdown_editor(
             }
         });
 
-        if do_paste_image {
+        if do_paste_image || crate::win_hooks::image_paste_requested(ctx) {
             if let Some(saved) = crate::win_hooks::paste_clipboard_image_to_dir(media_dir) {
-                // Consume text paste events so nothing weird pastes alongside the image
-                ctx.input_mut(|i| {
-                    i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));
-                });
+                crate::win_hooks::consume_image_paste(ctx);
                 let pos = state.insert_media_at_cursor(text, &saved);
                 pending_cursor = Some((pos, pos));
                 res.inserted_media.push(saved);
