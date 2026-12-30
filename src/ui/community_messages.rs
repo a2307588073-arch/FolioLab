@@ -35,8 +35,11 @@ impl PaperApp {
 
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let cat_w = 148.0;
-        let body_w = (avail_w - cat_w - 17.0).max(320.0);
+        let cat_w = self
+            .community
+            .msg_nav_width
+            .clamp(120.0, (avail_w * 0.32).max(160.0));
+        let body_w = (avail_w - cat_w - 20.0).max(260.0);
 
         ui.horizontal_top(|ui| {
             // Pane 1: Bilibili Image #9 left category rail
@@ -46,7 +49,8 @@ impl PaperApp {
                     let reply_unread = self.community.unread_count_by_kind("reply");
                     let mention_unread = self.community.unread_count_by_kind("mention");
                     let like_unread = self.community.unread_count_by_kind("like");
-                    let sys_unread = self.community.unread_count_by_kind("system");
+                    let sys_unread = self.community.unread_count_by_kind("system")
+                        + self.community.unread_count_by_kind("urgent");
                     let cats = [
                         (MessageCategory::DirectMessages, Icon::Send, "我的消息", dm_unread),
                         (MessageCategory::Replies, Icon::MessageSquare, "回复我的", reply_unread),
@@ -79,7 +83,8 @@ impl PaperApp {
                                     self.community.mark_kind_notifications_read("like", &uid)
                                 }
                                 MessageCategory::System => {
-                                    self.community.mark_kind_notifications_read("system", &uid)
+                                    self.community.mark_kind_notifications_read("system", &uid);
+                                    self.community.mark_kind_notifications_read("urgent", &uid);
                                 }
                                 _ => {}
                             }
@@ -89,13 +94,20 @@ impl PaperApp {
                 });
             });
 
-            // 1px vertical divider
-            let (d1, _) = ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
-            ui.painter().line_segment(
-                [d1.center_top(), d1.center_bottom()],
-                egui::Stroke::new(1.0_f32, p.hairline_soft),
+            // Draggable vertical splitter (Image #14)
+            let sp1 = crate::theme::vertical_splitter(
+                ui,
+                "msg_nav_vsplit",
+                p,
+                &mut self.community.msg_nav_width,
+                120.0,
+                (avail_w * 0.34).max(180.0),
+                avail_h,
             );
-            ui.add_space(12.0);
+            if sp1.drag_stopped() {
+                self.community.save_layout_prefs();
+            }
+            ui.add_space(6.0);
 
             // Pane 2 + 3: Category content
             ui.allocate_ui(egui::vec2(body_w, avail_h), |ui| {
@@ -155,8 +167,11 @@ impl PaperApp {
                 .or_insert_with(|| (String::new(), String::new(), 0));
         }
 
-        let list_w = (total_w * 0.34).clamp(170.0, 230.0);
-        let chat_w = (total_w - list_w - 17.0).max(200.0);
+        let list_w = self
+            .community
+            .msg_peer_width
+            .clamp(135.0, (total_w * 0.45).max(170.0));
+        let chat_w = (total_w - list_w - 20.0).max(180.0);
 
         ui.horizontal_top(|ui| {
             // Left: Recent DM conversations + Start new DM
@@ -256,12 +271,19 @@ impl PaperApp {
                 });
             });
 
-            let (d2, _) = ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
-            ui.painter().line_segment(
-                [d2.center_top(), d2.center_bottom()],
-                egui::Stroke::new(1.0_f32, p.hairline_soft),
+            let sp2 = crate::theme::vertical_splitter(
+                ui,
+                "msg_peer_vsplit",
+                p,
+                &mut self.community.msg_peer_width,
+                135.0,
+                (total_w * 0.48).max(180.0),
+                avail_h,
             );
-            ui.add_space(12.0);
+            if sp2.drag_stopped() {
+                self.community.save_layout_prefs();
+            }
+            ui.add_space(6.0);
 
             // Right: Active DM conversation window
             ui.allocate_ui(egui::vec2(chat_w, avail_h), |ui| {
@@ -281,10 +303,12 @@ impl PaperApp {
                                     .strong()
                                     .color(p.ink),
                             )
-                            .on_hover_text("查看个人主页");
+                            .on_hover_text("在独立窗口查看个人主页");
                         if resp.clicked() {
-                            self.community.viewing_user_name = Some(peer.clone());
-                            self.community.tab = CommunityTab::Profile;
+                            let my_uid = self.identity.user_id.clone();
+                            let my_name = self.identity.user_name.clone();
+                            self.community
+                                .open_user_profile_window(None, &peer, &my_uid, &my_name);
                         }
                     });
                     ui.separator();
@@ -485,11 +509,18 @@ impl PaperApp {
         kind: &str,
         empty_label: &str,
     ) {
+        let allow_urgent = self.community.msg_settings.notify_urgent_broadcast;
         let items: Vec<_> = self
             .community
             .notifications
             .iter()
-            .filter(|n| n.kind == kind)
+            .filter(|n| {
+                if kind == "system" {
+                    n.kind == "system" || (n.kind == "urgent" && allow_urgent)
+                } else {
+                    n.kind == kind
+                }
+            })
             .cloned()
             .collect();
         egui::ScrollArea::vertical()
@@ -721,17 +752,50 @@ impl PaperApp {
                             .strong()
                             .color(p.ink),
                     );
-                    ui.add_space(10.0);
-                    ui.checkbox(&mut self.community.msg_settings.notify_reply, "接收「回复我的」通知");
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.community.msg_settings.notify_mention, "接收「@ 我的」提醒");
-                    ui.add_space(4.0);
-                    ui.checkbox(&mut self.community.msg_settings.notify_like, "接收「收到的赞」提醒");
-                    ui.add_space(4.0);
-                    ui.checkbox(
-                        &mut self.community.msg_settings.allow_stranger_dm,
-                        "允许所有用户向我发送私信",
+                    ui.add_space(12.0);
+                    let mut changed = false;
+                    let mut row = |ui: &mut egui::Ui, label: &str, val: &mut bool| {
+                        crate::theme::row_centered(ui, 30.0, |ui| {
+                            ui.label(egui::RichText::new(label).size(TEXT_SM).color(p.body));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if crate::theme::toggle_switch(ui, p, val).changed() {
+                                        changed = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(4.0);
+                    };
+                    row(
+                        ui,
+                        "接收「回复我的」通知",
+                        &mut self.community.msg_settings.notify_reply,
                     );
+                    row(
+                        ui,
+                        "接收「@ 我的」提醒",
+                        &mut self.community.msg_settings.notify_mention,
+                    );
+                    row(
+                        ui,
+                        "接收「收到的赞」提醒",
+                        &mut self.community.msg_settings.notify_like,
+                    );
+                    row(
+                        ui,
+                        "接收「加急博客」全员广播提醒",
+                        &mut self.community.msg_settings.notify_urgent_broadcast,
+                    );
+                    row(
+                        ui,
+                        "允许所有用户向我发送私信",
+                        &mut self.community.msg_settings.allow_stranger_dm,
+                    );
+                    if changed {
+                        self.community.save_message_settings();
+                    }
                 });
             });
     }

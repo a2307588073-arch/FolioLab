@@ -1,19 +1,25 @@
-//! GitHub + Weibo/Douyin inspired Academic Profile page, Bookmarks view, and Browsing History view.
+//! GitHub + Weibo/Douyin inspired Academic Profile page, Universal Bookmarks view, and Browsing History view.
 //! - Verification badge (`edu.cn 已认证` / `校友认证`) is revealed ONLY here and inside Settings.
-//! - Supports full academic profile fields (college/department, campus, role, lab, location, links),
-//!   GitHub-style `Profile README` (Markdown), and live Visitor Layout Preview.
+//! - Ownership strictly matches by immutable `user_id` so renaming NEVER hides your own pools/blogs.
+//! - Supports multi-tag Research Directions, split ORCID & Public Email, click-to-copy / Ctrl+click-to-open links,
+//!   fixed 3-role icon selector (老师/学生/校友), GitHub profile + local README.md import,
+//!   Word/Markdown cursor-aware README editor with inline image/GIF preview, and detached OS windows for other users.
 
 use super::*;
 use crate::collab::community_proto::VerificationProfile;
 use crate::community::{
-    format_short_time, BlogSubTab, CommunitySettingsTab, CommunityTab, MessageCategory, ProfileTab,
+    format_short_time, BlogSubTab, BookmarkFilter, CommunitySettingsTab, CommunityTab,
+    MessageCategory, ProfileTab,
 };
 
 fn profile_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     crate::theme::row_centered(ui, 28.0, |ui| {
-        ui.add_sized(
-            [86.0, 22.0],
-            egui::Label::new(egui::RichText::new(label).size(TEXT_SM)),
+        ui.allocate_ui_with_layout(
+            egui::vec2(88.0, 22.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(egui::RichText::new(label).size(TEXT_SM).color(ui.visuals().text_color()));
+            },
         );
         ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
     });
@@ -28,10 +34,28 @@ fn open_external_url(raw: &str) {
         trimmed.to_owned()
     } else if trimmed.contains('@') && !trimmed.contains('/') {
         format!("mailto:{trimmed}")
+    } else if trimmed
+        .chars()
+        .all(|c| c.is_ascii_digit() || c == '-' || c == 'X' || c == 'x')
+        && trimmed.contains('-')
+    {
+        format!("https://orcid.org/{trimmed}")
     } else {
         format!("https://{trimmed}")
     };
     let _ = open::that(url);
+}
+
+fn parse_research_tags(raw: &str) -> Vec<String> {
+    raw.split([',', '，', ';', '；'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_owned())
+        .collect()
+}
+
+fn join_research_tags(tags: &[String]) -> String {
+    tags.join(", ")
 }
 
 impl PaperApp {
@@ -42,87 +66,116 @@ impl PaperApp {
         p: &ThemePalette,
         is_zh: bool,
     ) {
-        let is_self = self
-            .community
-            .viewing_user_name
-            .as_deref()
-            .is_none_or(|n| n == self.identity.user_name);
-        let display_name = if is_self && self.community.profile_preview_mode {
+        let viewing = self.community.viewing_user_name.clone();
+        self.draw_profile_content(ctx, ui, p, is_zh, None, viewing.as_deref(), false);
+    }
+
+    /// Reusable GitHub-style Academic Profile body (used both in main Community Profile tab
+    /// and inside standalone Detached Other-User Profile OS Windows).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_profile_content(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        is_zh: bool,
+        target_user_id: Option<&str>,
+        target_user_name: Option<&str>,
+        detached_window: bool,
+    ) {
+        let my_uid = self.identity.user_id.clone();
+        let is_self = if detached_window {
+            target_user_id.is_some_and(|u| u == my_uid)
+        } else {
+            target_user_name.is_none_or(|n| n == self.identity.user_name)
+                && target_user_id.is_none_or(|u| u == my_uid)
+        };
+
+        let display_name = if is_self && self.community.profile_preview_mode && !detached_window {
             let draft = self.community.nickname_draft.trim();
             if draft.is_empty() {
                 self.identity.user_name.clone()
             } else {
                 draft.to_owned()
             }
-        } else {
-            self.community
-                .viewing_user_name
-                .clone()
-                .unwrap_or_else(|| self.identity.user_name.clone())
-        };
-
-        // Build snapshot of profile to display (live unsaved drafts when previewing own profile!)
-        let view_profile: VerificationProfile = if is_self && self.community.profile_preview_mode {
-            let mut pr = self.community.profile.clone();
-            pr.self_department = self.community.self_dept_draft.trim().to_owned();
-            pr.self_campus = self.community.self_campus_draft.trim().to_owned();
-            pr.academic_role = self.community.academic_role_draft.trim().to_owned();
-            pr.lab_name = self.community.lab_name_draft.trim().to_owned();
-            pr.location = self.community.location_draft.trim().to_owned();
-            pr.website_url = self.community.website_url_draft.trim().to_owned();
-            pr.github_url = self.community.github_url_draft.trim().to_owned();
-            pr.scholar_url = self.community.scholar_url_draft.trim().to_owned();
-            pr.orcid = self.community.orcid_draft.trim().to_owned();
-            pr.public_email = self.community.public_email_draft.trim().to_owned();
-            pr.bio = self.community.bio_draft.trim().to_owned();
-            pr.research_interests = self.community.interests_draft.trim().to_owned();
-            pr.profile_readme = self.community.profile_readme_draft.clone();
-            pr
         } else if is_self {
-            self.community.profile.clone()
+            self.identity.user_name.clone()
         } else {
-            // Best-effort synthesis for another user from known posts/pools
-            let mut pr = VerificationProfile::default();
-            if let Some(post) = self
-                .community
-                .posts
-                .iter()
-                .find(|x| x.author_name == display_name)
-            {
-                pr.edu_verified = post.author_edu_verified;
-                pr.endorsed = post.author_endorsed;
-                if post.author_edu_verified {
-                    pr.edu_university = post.author_university.clone();
-                } else if post.author_endorsed {
-                    pr.endorsed_university = post.author_university.clone();
-                } else {
-                    pr.self_university = post.author_university.clone();
-                }
-            } else if let Some(pool) = self
-                .community
-                .pools
-                .iter()
-                .find(|x| x.owner_name == display_name)
-            {
-                pr.edu_verified = pool.owner_edu_verified;
-                if pool.owner_edu_verified {
-                    pr.edu_university = pool.university.clone();
-                } else {
-                    pr.self_university = pool.university.clone();
-                }
-                pr.self_department = pool.department.clone();
-            }
-            pr
+            target_user_name
+                .map(str::to_owned)
+                .unwrap_or_else(|| "学术用户".to_owned())
         };
 
-        let acting_as_visitor = !is_self || self.community.profile_preview_mode;
+        let match_uid: Option<String> = if is_self {
+            Some(my_uid.clone())
+        } else {
+            target_user_id.map(str::to_owned)
+        };
+
+        // Build profile snapshot (live unsaved drafts when previewing own profile)
+        let view_profile: VerificationProfile =
+            if is_self && self.community.profile_preview_mode && !detached_window {
+                let mut pr = self.community.profile.clone();
+                pr.self_department = self.community.self_dept_draft.trim().to_owned();
+                pr.self_campus = self.community.self_campus_draft.trim().to_owned();
+                pr.academic_role = self.community.academic_role_draft.trim().to_owned();
+                pr.lab_name = self.community.lab_name_draft.trim().to_owned();
+                pr.location = self.community.location_draft.trim().to_owned();
+                pr.website_url = self.community.website_url_draft.trim().to_owned();
+                pr.github_url = self.community.github_url_draft.trim().to_owned();
+                pr.scholar_url = self.community.scholar_url_draft.trim().to_owned();
+                pr.orcid = self.community.orcid_draft.trim().to_owned();
+                pr.public_email = self.community.public_email_draft.trim().to_owned();
+                pr.bio = self.community.bio_draft.trim().to_owned();
+                pr.research_interests = self.community.interests_draft.trim().to_owned();
+                pr.profile_readme = self.community.profile_readme_draft.clone();
+                pr
+            } else if is_self {
+                self.community.profile.clone()
+            } else {
+                let mut pr = VerificationProfile::default();
+                if let Some(post) = self.community.posts.iter().find(|x| {
+                    match_uid.as_deref() == Some(x.author_id.as_str())
+                        || x.author_name == display_name
+                }) {
+                    pr.edu_verified = post.author_edu_verified;
+                    pr.endorsed = post.author_endorsed;
+                    pr.academic_role = post.author_role.clone();
+                    if post.author_edu_verified {
+                        pr.edu_university = post.author_university.clone();
+                    } else if post.author_endorsed {
+                        pr.endorsed_university = post.author_university.clone();
+                    } else {
+                        pr.self_university = post.author_university.clone();
+                    }
+                } else if let Some(pool) = self.community.pools.iter().find(|x| {
+                    match_uid.as_deref() == Some(x.owner_id.as_str())
+                        || x.owner_name == display_name
+                }) {
+                    pr.edu_verified = pool.owner_edu_verified;
+                    if pool.owner_edu_verified {
+                        pr.edu_university = pool.university.clone();
+                    } else {
+                        pr.self_university = pool.university.clone();
+                    }
+                    pr.self_department = pool.department.clone();
+                }
+                pr
+            };
+
+        let acting_as_visitor = !is_self || self.community.profile_preview_mode || detached_window;
+        let scroll_id = if detached_window {
+            egui::Id::new(("detached_profile_scroll", &display_name))
+        } else {
+            egui::Id::new("community_profile_scroll")
+        };
 
         egui::ScrollArea::vertical()
-            .id_salt("community_profile_scroll")
+            .id_salt(scroll_id)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.vertical(|ui| {
-                    if is_self && self.community.profile_preview_mode {
+                    if is_self && self.community.profile_preview_mode && !detached_window {
                         egui::Frame::NONE
                             .fill(p.primary_tint)
                             .stroke(egui::Stroke::new(1.0_f32, p.primary))
@@ -131,7 +184,7 @@ impl PaperApp {
                             .show(ui, |ui| {
                                 crate::theme::row_centered(ui, 26.0, |ui| {
                                     ui.label(
-                                        egui::RichText::new("访客视角预览模式 · 以下为他人查看你主页时的实际布局（含当前未保存草稿）")
+                                        egui::RichText::new("访客视角预览模式（含当前未保存草稿）")
                                             .size(TEXT_SM)
                                             .color(p.ink),
                                     );
@@ -199,7 +252,7 @@ impl PaperApp {
                                         );
                                     }
                                     ui.add_space(8.0);
-                                    let info_w = (ui.available_width() - 280.0).max(200.0);
+                                    let info_w = (ui.available_width() - 280.0).max(180.0);
                                     ui.allocate_ui(egui::vec2(info_w, 52.0), |ui| {
                                         ui.vertical(|ui| {
                                             ui.horizontal_wrapped(|ui| {
@@ -208,6 +261,12 @@ impl PaperApp {
                                                         .size(19.0)
                                                         .strong()
                                                         .color(p.ink),
+                                                );
+                                                // Distinct vector role icon (老师 / 学生 / 校友; hidden if unset)
+                                                crate::theme::paint_role_badge(
+                                                    ui,
+                                                    p,
+                                                    &view_profile.academic_role,
                                                 );
                                                 if view_profile.edu_verified {
                                                     crate::theme::status_pill(
@@ -247,7 +306,6 @@ impl PaperApp {
                                             let sub: Vec<&str> = [
                                                 view_profile.self_department.as_str(),
                                                 view_profile.self_campus.as_str(),
-                                                view_profile.academic_role.as_str(),
                                                 view_profile.lab_name.as_str(),
                                                 view_profile.location.as_str(),
                                             ]
@@ -278,6 +336,9 @@ impl PaperApp {
                                                     self.community.nickname_draft =
                                                         self.identity.user_name.clone();
                                                     self.community.sync_profile_drafts_from_loaded();
+                                                    self.community.readme_editor_state.reset(
+                                                        &self.community.profile_readme_draft,
+                                                    );
                                                     self.community.profile_tab = ProfileTab::Edit;
                                                 }
                                                 if compact_button(ui, p, "预览主页").clicked() {
@@ -296,7 +357,9 @@ impl PaperApp {
                                                     self.community.active_dm_peer =
                                                         Some(display_name.clone());
                                                 }
-                                                if secondary_button(ui, p, "返回我的主页").clicked()
+                                                if !detached_window
+                                                    && secondary_button(ui, p, "返回我的主页")
+                                                        .clicked()
                                                 {
                                                     self.community.viewing_user_name = None;
                                                     self.community.profile_tab =
@@ -319,8 +382,8 @@ impl PaperApp {
                                     );
                                 }
 
-                                // Research interests & external GitHub/Scholar/ORCID/Website/Email links
-                                let has_interests = !view_profile.research_interests.is_empty();
+                                // Multi-tag Research Interests + External links (Left-click = Copy, Ctrl+Click = Open, Hover = Full URL)
+                                let interest_tags = parse_research_tags(&view_profile.research_interests);
                                 let links: Vec<(&str, &str)> = [
                                     ("主页", view_profile.website_url.as_str()),
                                     ("GitHub", view_profile.github_url.as_str()),
@@ -332,65 +395,71 @@ impl PaperApp {
                                 .filter(|(_, v)| !v.trim().is_empty())
                                 .collect();
 
-                                if has_interests || !links.is_empty() {
+                                if !interest_tags.is_empty() || !links.is_empty() {
                                     ui.add_space(8.0);
                                     ui.horizontal_wrapped(|ui| {
-                                        if has_interests {
-                                            for kw in view_profile
-                                                .research_interests
-                                                .split([',', '，', ';', '；'])
-                                                .map(str::trim)
-                                                .filter(|s| !s.is_empty())
-                                                .take(6)
-                                            {
-                                                crate::theme::status_pill(
-                                                    ui,
-                                                    kw,
-                                                    p.primary,
-                                                    p.primary_tint,
-                                                    p.primary_tint,
-                                                );
-                                            }
+                                        for kw in &interest_tags {
+                                            crate::theme::status_pill(
+                                                ui,
+                                                kw,
+                                                p.primary,
+                                                p.primary_tint,
+                                                p.primary_tint,
+                                            );
                                         }
                                         for (label, url) in links {
-                                            if compact_button(ui, p, label)
-                                                .on_hover_text(url)
-                                                .clicked()
-                                            {
-                                                open_external_url(url);
+                                            let resp = compact_button(ui, p, label)
+                                                .on_hover_text(format!(
+                                                    "{url}\n左键单击复制 · Ctrl+左键打开"
+                                                ));
+                                            if resp.clicked() {
+                                                let ctrl = ctx.input(|i| i.modifiers.command);
+                                                if ctrl {
+                                                    open_external_url(url);
+                                                } else {
+                                                    ctx.copy_text(url.to_owned());
+                                                    self.community.set_feedback(
+                                                        true,
+                                                        format!("已复制 {label}：{url}"),
+                                                    );
+                                                }
                                             }
                                         }
                                     });
                                 }
 
+                                // Stats matched strictly by immutable user_id (fixes Image #9 rename bug!)
                                 ui.add_space(10.0);
-                                let pool_count = self
-                                    .community
-                                    .pools
-                                    .iter()
-                                    .filter(|x| x.owner_name == display_name)
-                                    .count();
+                                let owns_pool = |x: &crate::collab::community_proto::PublicPool| {
+                                    if let Some(uid) = &match_uid {
+                                        x.owner_id == *uid
+                                    } else {
+                                        x.owner_name == display_name
+                                    }
+                                };
+                                let owns_post = |x: &crate::collab::community_proto::BlogPost| {
+                                    if let Some(uid) = &match_uid {
+                                        x.author_id == *uid
+                                    } else {
+                                        x.author_name == display_name
+                                    }
+                                };
+                                let pool_count =
+                                    self.community.pools.iter().filter(|x| owns_pool(x)).count();
                                 let post_count = self
                                     .community
                                     .posts
                                     .iter()
-                                    .filter(|x| {
-                                        x.author_name == display_name && x.visibility != "draft"
-                                    })
+                                    .filter(|x| owns_post(x) && x.visibility != "draft")
                                     .count();
                                 let like_sum: usize = self
                                     .community
                                     .posts
                                     .iter()
-                                    .filter(|x| x.author_name == display_name)
+                                    .filter(|x| owns_post(x))
                                     .map(|x| x.likes_count)
                                     .sum();
-                                let bookmark_count = self
-                                    .community
-                                    .posts
-                                    .iter()
-                                    .filter(|x| x.bookmarked_by_me)
-                                    .count();
+                                let bookmark_count = self.community.bookmarks.len();
                                 crate::theme::row_centered(ui, 24.0, |ui| {
                                     ui.label(
                                         egui::RichText::new(format!("{pool_count} 公开文库"))
@@ -437,43 +506,68 @@ impl PaperApp {
 
                     ui.add_space(12.0);
 
-                    // Profile Navigation Tabs (GitHub Overview / Pools / Blog + self tabs)
-                    crate::theme::row_centered(ui, 28.0, |ui| {
-                        let tabs: Vec<(ProfileTab, &str)> = if !acting_as_visitor {
-                            vec![
-                                (ProfileTab::Overview, "主页概览"),
-                                (ProfileTab::Pools, "公开文库"),
-                                (ProfileTab::Posts, "发布的博客"),
-                                (ProfileTab::Bookmarks, "收藏"),
-                                (ProfileTab::Comments, "留言记录"),
-                                (ProfileTab::Edit, "资料与主页编辑"),
-                            ]
-                        } else {
-                            vec![
-                                (ProfileTab::Overview, "主页概览"),
-                                (ProfileTab::Pools, "Ta 的公开文库"),
-                                (ProfileTab::Posts, "Ta 发布的博客"),
-                            ]
-                        };
-                        for (pt, lbl) in tabs {
-                            if ui
-                                .selectable_label(self.community.profile_tab == pt, lbl)
-                                .clicked()
+                    // Profile Navigation Tabs (detached window always uses Overview/Pools/Posts local tab)
+                    let active_tab = if detached_window {
+                        let tab_key = egui::Id::new(("detached_prof_tab", &display_name));
+                        let mut dt: u8 = ctx.data(|d| d.get_temp(tab_key).unwrap_or(0));
+                        crate::theme::row_centered(ui, 28.0, |ui| {
+                            for (idx, lbl) in
+                                [(0u8, "主页概览"), (1, "Ta 的公开文库"), (2, "Ta 发布的博客")]
                             {
-                                if pt == ProfileTab::Edit {
-                                    self.community.nickname_draft = self.identity.user_name.clone();
-                                    self.community.sync_profile_drafts_from_loaded();
+                                if ui.selectable_label(dt == idx, lbl).clicked() {
+                                    dt = idx;
+                                    ctx.data_mut(|d| d.insert_temp(tab_key, dt));
                                 }
-                                self.community.profile_tab = pt;
                             }
+                        });
+                        match dt {
+                            1 => ProfileTab::Pools,
+                            2 => ProfileTab::Posts,
+                            _ => ProfileTab::Overview,
                         }
-                    });
+                    } else {
+                        crate::theme::row_centered(ui, 28.0, |ui| {
+                            let tabs: Vec<(ProfileTab, &str)> = if !acting_as_visitor {
+                                vec![
+                                    (ProfileTab::Overview, "主页概览"),
+                                    (ProfileTab::Pools, "公开文库"),
+                                    (ProfileTab::Posts, "发布的博客"),
+                                    (ProfileTab::Bookmarks, "收藏"),
+                                    (ProfileTab::Comments, "留言记录"),
+                                    (ProfileTab::Edit, "资料与主页编辑"),
+                                ]
+                            } else {
+                                vec![
+                                    (ProfileTab::Overview, "主页概览"),
+                                    (ProfileTab::Pools, "Ta 的公开文库"),
+                                    (ProfileTab::Posts, "Ta 发布的博客"),
+                                ]
+                            };
+                            for (pt, lbl) in tabs {
+                                if ui
+                                    .selectable_label(self.community.profile_tab == pt, lbl)
+                                    .clicked()
+                                {
+                                    if pt == ProfileTab::Edit {
+                                        self.community.nickname_draft =
+                                            self.identity.user_name.clone();
+                                        self.community.sync_profile_drafts_from_loaded();
+                                        self.community.readme_editor_state.reset(
+                                            &self.community.profile_readme_draft,
+                                        );
+                                    }
+                                    self.community.profile_tab = pt;
+                                }
+                            }
+                        });
+                        self.community.profile_tab
+                    };
                     ui.separator();
                     ui.add_space(10.0);
 
-                    match self.community.profile_tab {
+                    match active_tab {
                         ProfileTab::Overview => {
-                            // 1. GitHub-style Profile README (Markdown)
+                            // 1. GitHub-style Profile README (inline images/GIFs rendered!)
                             egui::Frame::NONE
                                 .fill(p.surface_input)
                                 .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -504,6 +598,13 @@ impl PaperApp {
                                                                 self.identity.user_name.clone();
                                                             self.community
                                                                 .sync_profile_drafts_from_loaded();
+                                                            self.community
+                                                                .readme_editor_state
+                                                                .reset(
+                                                                    &self
+                                                                        .community
+                                                                        .profile_readme_draft,
+                                                                );
                                                             self.community.profile_tab =
                                                                 ProfileTab::Edit;
                                                         }
@@ -516,23 +617,23 @@ impl PaperApp {
                                         ui.add_space(8.0);
                                         if view_profile.profile_readme.trim().is_empty() {
                                             ui.weak(if is_self {
-                                                "还没有编写个人主页 README.md，点击右上角「编辑 README」向同行介绍你的研究方向、代表工作与合作意向。"
+                                                "还没有个人主页介绍，点击「编辑 README」或一键导入 GitHub README.md"
                                             } else {
-                                                "该用户尚未填写个人主页 README。"
+                                                "该用户尚未填写个人主页介绍"
                                             });
                                         } else {
-                                            crate::theme::render_markdown_notes(
+                                            crate::theme::render_markdown_rich(
+                                                ctx,
                                                 ui,
                                                 p,
                                                 &view_profile.profile_readme,
+                                                Some(&mut self.community.media_cache),
                                             );
                                         }
                                     });
                                 });
 
                             ui.add_space(14.0);
-
-                            // 2. Pinned / Featured Public Pools (2-column GitHub repository cards)
                             ui.label(
                                 egui::RichText::new("公开文库池")
                                     .size(TEXT_MD)
@@ -540,11 +641,9 @@ impl PaperApp {
                                     .color(p.ink),
                             );
                             ui.add_space(6.0);
-                            self.profile_pools_grid(ui, p, &display_name, 4);
+                            self.profile_pools_grid(ui, p, match_uid.as_deref(), &display_name, 4);
 
                             ui.add_space(14.0);
-
-                            // 3. Recent Published Blogs
                             ui.label(
                                 egui::RichText::new("近期博客")
                                     .size(TEXT_MD)
@@ -552,18 +651,30 @@ impl PaperApp {
                                     .color(p.ink),
                             );
                             ui.add_space(6.0);
-                            self.profile_posts_list(ui, p, &display_name, Some(4));
+                            self.profile_posts_list(
+                                ui,
+                                p,
+                                match_uid.as_deref(),
+                                &display_name,
+                                Some(4),
+                            );
                         }
                         ProfileTab::Pools => {
-                            self.profile_pools_grid(ui, p, &display_name, 50);
+                            self.profile_pools_grid(ui, p, match_uid.as_deref(), &display_name, 50);
                         }
                         ProfileTab::Posts => {
-                            self.profile_posts_list(ui, p, &display_name, None);
+                            self.profile_posts_list(
+                                ui,
+                                p,
+                                match_uid.as_deref(),
+                                &display_name,
+                                None,
+                            );
                         }
                         ProfileTab::Bookmarks => self.community_bookmarks_list(ui, p),
                         ProfileTab::Comments => self.community_my_comments_list(ui, p),
                         ProfileTab::Edit => {
-                            self.community_profile_edit_form(ui, p);
+                            self.community_profile_edit_form(ctx, ui, p);
                         }
                     }
                     let _ = is_zh;
@@ -575,6 +686,7 @@ impl PaperApp {
         &mut self,
         ui: &mut egui::Ui,
         p: &ThemePalette,
+        owner_id: Option<&str>,
         owner_name: &str,
         limit: usize,
     ) {
@@ -582,7 +694,13 @@ impl PaperApp {
             .community
             .pools
             .iter()
-            .filter(|x| x.owner_name == owner_name)
+            .filter(|x| {
+                if let Some(uid) = owner_id {
+                    x.owner_id == uid
+                } else {
+                    x.owner_name == owner_name
+                }
+            })
             .take(limit)
             .cloned()
             .collect();
@@ -697,6 +815,7 @@ impl PaperApp {
         &mut self,
         ui: &mut egui::Ui,
         p: &ThemePalette,
+        author_id: Option<&str>,
         author_name: &str,
         limit: Option<usize>,
     ) {
@@ -704,7 +823,14 @@ impl PaperApp {
             .community
             .posts
             .iter()
-            .filter(|x| x.author_name == author_name && x.visibility != "draft")
+            .filter(|x| {
+                let is_owner = if let Some(uid) = author_id {
+                    x.author_id == uid
+                } else {
+                    x.author_name == author_name
+                };
+                is_owner && x.visibility != "draft"
+            })
             .cloned()
             .collect();
         if let Some(n) = limit {
@@ -764,7 +890,12 @@ impl PaperApp {
         }
     }
 
-    fn community_profile_edit_form(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
+    fn community_profile_edit_form(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+    ) {
         egui::Frame::NONE
             .fill(p.sidebar)
             .stroke(egui::Stroke::new(1.0_f32, p.hairline))
@@ -783,9 +914,9 @@ impl PaperApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if primary_button(ui, p, "保存全部资料").clicked() {
                                 let nick = self.community.nickname_draft.trim().to_owned();
-                                if !nick.is_empty() {
-                                    self.identity.user_name = nick.clone();
-                                    self.set_pref("user_name", &nick);
+                                if !nick.is_empty() && nick != self.identity.user_name {
+                                    let col = self.identity.user_color.clone();
+                                    let _ = self.apply_identity(&nick, &col);
                                 }
                                 let uid = self.identity.user_id.clone();
                                 self.community.save_self_affiliation(&uid);
@@ -797,23 +928,97 @@ impl PaperApp {
                         });
                     });
                     ui.add_space(10.0);
-                    let c = &mut self.community;
+
                     ui.columns(2, |cols| {
+                        let c = &mut self.community;
                         profile_field(&mut cols[0], "显示昵称", &mut c.nickname_draft);
                         cols[0].add_space(6.0);
                         profile_field(&mut cols[0], "学院 / 院系", &mut c.self_dept_draft);
                         cols[0].add_space(6.0);
                         profile_field(&mut cols[0], "校区（选填）", &mut c.self_campus_draft);
                         cols[0].add_space(6.0);
-                        profile_field(&mut cols[0], "身份 / 职称", &mut c.academic_role_draft);
+
+                        // Fixed 3-choice optional Role selector (老师 / 学生 / 校友 — NOT free-text!)
+                        crate::theme::row_centered(&mut cols[0], 28.0, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(88.0, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new("身份（选填）").size(TEXT_SM));
+                                },
+                            );
+                            for (val, lbl) in [
+                                ("", "不显示"),
+                                ("老师", "老师"),
+                                ("学生", "学生"),
+                                ("校友", "校友"),
+                            ] {
+                                let active = c.academic_role_draft == val;
+                                if ui.selectable_label(active, lbl).clicked() {
+                                    c.academic_role_draft = val.to_owned();
+                                }
+                                if !val.is_empty() {
+                                    crate::theme::paint_role_badge(ui, p, val);
+                                }
+                            }
+                        });
                         cols[0].add_space(6.0);
                         profile_field(&mut cols[0], "实验室/课题组", &mut c.lab_name_draft);
                         cols[0].add_space(6.0);
                         profile_field(&mut cols[0], "所在城市", &mut c.location_draft);
+                        cols[0].add_space(6.0);
+                        profile_field(&mut cols[0], "一句话简介", &mut c.bio_draft);
 
-                        profile_field(&mut cols[1], "研究方向", &mut c.interests_draft);
-                        cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "一句话简介", &mut c.bio_draft);
+                        // Right column: multi-tag Research Directions + split ORCID & Public Email
+                        crate::theme::row_centered(&mut cols[1], 28.0, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(88.0, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new("研究方向").size(TEXT_SM));
+                                },
+                            );
+                            let te = ui.add(
+                                egui::TextEdit::singleline(&mut c.research_tag_input)
+                                    .desired_width((ui.available_width() - 62.0).max(90.0)),
+                            );
+                            let enter = te.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if compact_button(ui, p, "+ 添加").clicked() || enter {
+                                let mut tags = parse_research_tags(&c.interests_draft);
+                                for part in parse_research_tags(&c.research_tag_input) {
+                                    if !tags.iter().any(|t| t == &part) && tags.len() < 12 {
+                                        tags.push(part);
+                                    }
+                                }
+                                c.interests_draft = join_research_tags(&tags);
+                                c.research_tag_input.clear();
+                            }
+                        });
+                        let mut tags = parse_research_tags(&c.interests_draft);
+                        if !tags.is_empty() {
+                            cols[1].add_space(4.0);
+                            let mut rm_idx = None;
+                            cols[1].horizontal_wrapped(|ui| {
+                                ui.add_space(88.0);
+                                for (idx, t) in tags.iter().enumerate() {
+                                    crate::theme::status_pill(
+                                        ui,
+                                        t,
+                                        p.primary,
+                                        p.primary_tint,
+                                        p.primary_tint,
+                                    );
+                                    if ui.small_button("×").clicked() {
+                                        rm_idx = Some(idx);
+                                    }
+                                }
+                            });
+                            if let Some(i) = rm_idx {
+                                tags.remove(i);
+                                c.interests_draft = join_research_tags(&tags);
+                            }
+                        }
                         cols[1].add_space(6.0);
                         profile_field(&mut cols[1], "个人网站", &mut c.website_url_draft);
                         cols[1].add_space(6.0);
@@ -821,42 +1026,104 @@ impl PaperApp {
                         cols[1].add_space(6.0);
                         profile_field(&mut cols[1], "Google Scholar", &mut c.scholar_url_draft);
                         cols[1].add_space(6.0);
-                        profile_field(&mut cols[1], "ORCID / 邮箱", &mut c.public_email_draft);
+                        profile_field(&mut cols[1], "ORCID", &mut c.orcid_draft);
+                        cols[1].add_space(6.0);
+                        profile_field(&mut cols[1], "公开邮箱", &mut c.public_email_draft);
                     });
 
-                    ui.add_space(14.0);
+                    ui.add_space(12.0);
                     ui.separator();
-                    ui.add_space(10.0);
-                    crate::theme::row_centered(ui, 26.0, |ui| {
+                    ui.add_space(8.0);
+
+                    // Clean heading (NO verbose parenthetical note!) + GitHub / Local README.md import
+                    crate::theme::row_centered(ui, 28.0, |ui| {
                         ui.label(
-                            egui::RichText::new("个人主页介绍（GitHub 风格 README.md · 支持 Markdown）")
+                            egui::RichText::new("个人主页介绍")
                                 .size(TEXT_MD)
                                 .strong()
                                 .color(p.ink),
                         );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_button(ui, p, "导入本地 README.md").clicked() {
+                                if let Some(file) = rfd::FileDialog::new()
+                                    .add_filter("Markdown", &["md", "markdown", "txt"])
+                                    .pick_file()
+                                {
+                                    if let Ok(content) = std::fs::read_to_string(&file) {
+                                        self.community.profile_readme_draft = content;
+                                        self.community
+                                            .readme_editor_state
+                                            .reset(&self.community.profile_readme_draft);
+                                        self.community
+                                            .set_feedback(true, "已导入本地 README.md");
+                                    }
+                                }
+                            }
+                            let gh_btn_lbl = if self.community.github_importing {
+                                "导入中…"
+                            } else {
+                                "从 GitHub 导入"
+                            };
+                            if compact_button(ui, p, gh_btn_lbl).clicked()
+                                && !self.community.github_importing
+                            {
+                                let src = if !self.community.github_import_input.trim().is_empty() {
+                                    self.community.github_import_input.clone()
+                                } else {
+                                    self.community.github_url_draft.clone()
+                                };
+                                self.community.start_github_import(&src);
+                            }
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.community.github_import_input)
+                                    .desired_width(145.0),
+                            )
+                            .on_hover_text("输入 GitHub 用户名或主页链接（留空则使用上方 GitHub 字段）");
+                        });
                     });
                     ui.add_space(6.0);
-                    let half_w = ((ui.available_width() - 16.0) * 0.5).max(200.0);
-                    let editor_h = 220.0;
+
+                    let total_w = ui.available_width();
+                    let editor_h = 260.0;
+                    let mut left_w = (total_w * self.community.blog_editor_ratio)
+                        .clamp(200.0, (total_w - 200.0).max(200.0));
+                    let right_w = (total_w - left_w - 16.0).max(180.0);
+                    let media_dir = self.community.data_dir.join("community_media");
+
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui(egui::vec2(half_w, editor_h), |ui| {
+                        ui.allocate_ui(egui::vec2(left_w, editor_h + 36.0), |ui| {
                             ui.vertical(|ui| {
-                                ui.add_sized(
-                                    egui::vec2(half_w, editor_h),
-                                    egui::TextEdit::multiline(
-                                        &mut self.community.profile_readme_draft,
-                                    ),
+                                crate::markdown_editor::show_markdown_editor(
+                                    ctx,
+                                    ui,
+                                    p,
+                                    "profile_readme_editor",
+                                    &mut self.community.profile_readme_draft,
+                                    &mut self.community.readme_editor_state,
+                                    &media_dir,
+                                    true,
+                                    editor_h,
                                 );
                             });
                         });
-                        let (div, _) =
-                            ui.allocate_exact_size(egui::vec2(1.0, editor_h), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [div.center_top(), div.center_bottom()],
-                            egui::Stroke::new(1.0_f32, p.hairline_soft),
+                        let sp = crate::theme::vertical_splitter(
+                            ui,
+                            "readme_editor_vsplit",
+                            p,
+                            &mut left_w,
+                            200.0,
+                            (total_w - 200.0).max(200.0),
+                            editor_h + 36.0,
                         );
-                        ui.add_space(8.0);
-                        ui.allocate_ui(egui::vec2(half_w, editor_h), |ui| {
+                        if sp.dragged() {
+                            self.community.blog_editor_ratio =
+                                (left_w / total_w.max(1.0)).clamp(0.25, 0.78);
+                        }
+                        if sp.drag_stopped() {
+                            self.community.save_layout_prefs();
+                        }
+                        ui.add_space(6.0);
+                        ui.allocate_ui(egui::vec2(right_w, editor_h + 36.0), |ui| {
                             egui::Frame::NONE
                                 .fill(p.canvas)
                                 .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
@@ -865,7 +1132,7 @@ impl PaperApp {
                                 .show(ui, |ui| {
                                     egui::ScrollArea::vertical()
                                         .id_salt("profile_readme_live_preview")
-                                        .max_height(editor_h - 20.0)
+                                        .max_height(editor_h + 14.0)
                                         .auto_shrink([false, false])
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
@@ -875,12 +1142,16 @@ impl PaperApp {
                                                     .trim()
                                                     .is_empty()
                                                 {
-                                                    ui.weak("右侧实时预览个人主页 Markdown 排版效果");
+                                                    ui.weak("实时预览");
                                                 } else {
-                                                    crate::theme::render_markdown_notes(
+                                                    let md_snap =
+                                                        self.community.profile_readme_draft.clone();
+                                                    crate::theme::render_markdown_rich(
+                                                        ctx,
                                                         ui,
                                                         p,
-                                                        &self.community.profile_readme_draft,
+                                                        &md_snap,
+                                                        Some(&mut self.community.media_cache),
                                                     );
                                                 }
                                             });
@@ -893,13 +1164,29 @@ impl PaperApp {
     }
 
     pub(super) fn community_bookmarks_view(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        ui.label(
-            egui::RichText::new("我的收藏")
-                .size(TEXT_LG)
-                .strong()
-                .color(p.ink),
-        );
-        ui.add_space(8.0);
+        crate::theme::row_centered(ui, 34.0, |ui| {
+            ui.label(
+                egui::RichText::new("我的收藏")
+                    .size(TEXT_LG)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.add_space(12.0);
+            for (flt, lbl) in [
+                (BookmarkFilter::All, "全部"),
+                (BookmarkFilter::Paper, "文献"),
+                (BookmarkFilter::Blog, "博客"),
+                (BookmarkFilter::Pool, "文献库"),
+            ] {
+                if ui
+                    .selectable_label(self.community.bookmark_filter == flt, lbl)
+                    .clicked()
+                {
+                    self.community.bookmark_filter = flt;
+                }
+            }
+        });
+        ui.add_space(6.0);
         ui.separator();
         ui.add_space(10.0);
         egui::ScrollArea::vertical()
@@ -911,18 +1198,30 @@ impl PaperApp {
     }
 
     fn community_bookmarks_list(&mut self, ui: &mut egui::Ui, p: &ThemePalette) {
-        let posts: Vec<_> = self
+        let items: Vec<_> = self
             .community
-            .posts
+            .bookmarks
             .iter()
-            .filter(|x| x.bookmarked_by_me)
+            .filter(|b| match self.community.bookmark_filter {
+                BookmarkFilter::All => true,
+                BookmarkFilter::Paper => b.kind == "paper",
+                BookmarkFilter::Blog => b.kind == "blog",
+                BookmarkFilter::Pool => b.kind == "pool",
+            })
             .cloned()
             .collect();
-        if posts.is_empty() {
-            ui.weak("暂无收藏内容");
+        if items.is_empty() {
+            ui.weak("暂无收藏内容（右键论文、文库池或点击博客星标即可收藏）");
             return;
         }
-        for post in posts {
+        for item in items {
+            let (kind_lbl, fg, bg) = match item.kind.as_str() {
+                "paper" => ("文献", p.accent_teal, p.accent_teal_tint),
+                "pool" => ("文献库", p.warning, p.warning_tint),
+                _ => ("博客", p.primary, p.primary_tint),
+            };
+            let mut open_clicked = false;
+            let mut remove_clicked = false;
             let resp = ui
                 .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
                     egui::Frame::NONE
@@ -933,31 +1232,97 @@ impl PaperApp {
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
-                                ui.label(
-                                    egui::RichText::new(&post.title)
-                                        .size(TEXT_BASE)
-                                        .strong()
-                                        .color(p.ink),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} · {}",
-                                        post.author_name,
-                                        format_short_time(&post.created_at)
-                                    ))
-                                    .size(TEXT_XS)
-                                    .color(p.muted),
-                                );
+                                crate::theme::row_centered(ui, 24.0, |ui| {
+                                    crate::theme::status_pill(ui, kind_lbl, fg, bg, bg);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&item.title)
+                                                .size(TEXT_BASE)
+                                                .strong()
+                                                .color(p.ink),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if icon_button(
+                                                ui,
+                                                Icon::Star,
+                                                p.warning,
+                                                p.surface_card,
+                                                None,
+                                                22.0,
+                                            )
+                                            .on_hover_text("取消收藏")
+                                            .clicked()
+                                            {
+                                                remove_clicked = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(format_short_time(
+                                                    &item.created_at,
+                                                ))
+                                                .size(TEXT_XS)
+                                                .color(p.muted_soft),
+                                            );
+                                        },
+                                    );
+                                });
+                                if !item.subtitle.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&item.subtitle)
+                                            .size(TEXT_XS)
+                                            .color(p.muted),
+                                    );
+                                }
                             });
                         });
                 })
                 .response;
-            if resp.clicked() {
+            if resp.clicked() && !remove_clicked {
+                open_clicked = true;
+            }
+            if remove_clicked {
                 let uid = self.identity.user_id.clone();
-                self.community.tab = CommunityTab::Blog;
-                self.community.blog_sub_tab = BlogSubTab::Plaza;
-                self.community.selected_post_id = Some(post.id.clone());
-                self.community.load_post_comments(&post.id, &uid);
+                self.community.toggle_universal_bookmark(
+                    &item.kind,
+                    &item.target_id,
+                    &item.title,
+                    &item.subtitle,
+                    item.pool_id.as_deref(),
+                    &uid,
+                );
+            } else if open_clicked {
+                let uid = self.identity.user_id.clone();
+                match item.kind.as_str() {
+                    "blog" => {
+                        self.community.tab = CommunityTab::Blog;
+                        self.community.blog_sub_tab = BlogSubTab::Plaza;
+                        self.community.selected_post_id = Some(item.target_id.clone());
+                        self.community.load_post_comments(&item.target_id, &uid);
+                    }
+                    "pool" => {
+                        self.community.tab = CommunityTab::Pools;
+                        self.community.selected_pool_id = Some(item.target_id.clone());
+                        self.community.selected_pool_folder_id = None;
+                        self.community.load_pool_folders(&item.target_id);
+                        self.community.load_pool_papers(&item.target_id);
+                        self.community.load_pool_comments(&item.target_id, &uid);
+                    }
+                    "paper" => {
+                        if let Some(pid) = item.pool_id.clone() {
+                            self.community.tab = CommunityTab::Pools;
+                            self.community.selected_pool_id = Some(pid.clone());
+                            self.community.selected_pool_folder_id = None;
+                            self.community.selected_pool_paper_id = Some(item.target_id.clone());
+                            self.community.load_pool_folders(&pid);
+                            self.community.load_pool_papers(&pid);
+                            self.community.load_pool_comments(&pid, &uid);
+                        }
+                    }
+                    _ => {}
+                }
             }
             ui.add_space(6.0);
         }

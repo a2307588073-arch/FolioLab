@@ -48,7 +48,7 @@ impl PaperApp {
                     } else {
                         p
                     };
-                    // Bottom pinned flat `⚙ 设置` footer with quiet update pill on the right when a new release is available
+                    // Bottom pinned icon-only `⚙` Settings pill (Image #6 unified) + optional quiet update pill
                     egui::TopBottomPanel::bottom("sidebar_footer")
                         .show_separator_line(false)
                         .exact_height(32.0)
@@ -62,9 +62,53 @@ impl PaperApp {
                                 .available_update
                                 .as_ref()
                                 .map(|info| info.tag_name.clone());
-                            if let Some(tag) = update_tag {
-                                centered_row(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
+                            centered_row(ui, |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let (gear_rect, gear_resp) = ui.allocate_exact_size(
+                                    egui::vec2(28.0, 26.0),
+                                    egui::Sense::click(),
+                                );
+                                if ui.is_rect_visible(gear_rect) {
+                                    let bg = if self.show_settings_modal {
+                                        p.primary_tint
+                                    } else if gear_resp.hovered() {
+                                        p.surface_card
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    if bg != egui::Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(
+                                            gear_rect,
+                                            egui::CornerRadius::same(7),
+                                            bg,
+                                        );
+                                    }
+                                    paint_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            gear_rect.center(),
+                                            egui::vec2(16.0, 16.0),
+                                        ),
+                                        Icon::Settings,
+                                        if self.show_settings_modal || gear_resp.hovered() {
+                                            p.ink
+                                        } else {
+                                            p.muted
+                                        },
+                                    );
+                                }
+                                if gear_resp
+                                    .on_hover_text(if is_zh {
+                                        "设置 (Ctrl+,)"
+                                    } else {
+                                        "Settings (Ctrl+,)"
+                                    })
+                                    .clicked()
+                                {
+                                    self.show_settings_modal = true;
+                                }
+
+                                if let Some(tag) = update_tag {
                                     let badge_text = if is_zh { "有新版本" } else { "Update" };
                                     let badge_galley = ui.painter().layout_no_wrap(
                                         badge_text.to_owned(),
@@ -72,28 +116,6 @@ impl PaperApp {
                                         p.primary,
                                     );
                                     let badge_w = (badge_galley.size().x + 22.0).max(58.0);
-                                    let settings_w = (ui.available_width() - badge_w - 6.0).max(68.0);
-                                    ui.allocate_ui_with_layout(
-                                        egui::vec2(settings_w, 32.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            if sidebar_footer_item(
-                                                ui,
-                                                &p,
-                                                Icon::Settings,
-                                                if is_zh { "设置" } else { "Settings" },
-                                            )
-                                            .on_hover_text(if is_zh {
-                                                "主题、语言、Word、AI 模型与备份设置"
-                                            } else {
-                                                "Theme, language, Word, AI & backups"
-                                            })
-                                            .clicked()
-                                            {
-                                                self.show_settings_modal = true;
-                                            }
-                                        },
-                                    );
                                     let (rect, resp) = ui.allocate_exact_size(
                                         egui::vec2(badge_w, 22.0),
                                         egui::Sense::click(),
@@ -134,22 +156,8 @@ impl PaperApp {
                                     {
                                         self.show_update_modal = true;
                                     }
-                                });
-                            } else if sidebar_footer_item(
-                                ui,
-                                &p,
-                                Icon::Settings,
-                                if is_zh { "设置" } else { "Settings" },
-                            )
-                            .on_hover_text(if is_zh {
-                                "主题、语言、Word、AI 模型与备份设置"
-                            } else {
-                                "Theme, language, Word, AI & backups"
-                            })
-                            .clicked()
-                            {
-                                self.show_settings_modal = true;
-                            }
+                                }
+                            });
                         });
 
                     let collapsible_header = |ui: &mut egui::Ui, label: &str, open: &mut bool| {

@@ -250,6 +250,8 @@ pub(crate) struct PoolComment {
     pub author_name: String,
     pub author_university: String,
     pub author_edu_verified: bool,
+    #[serde(default)]
+    pub author_role: String,
     pub content: String,
     #[serde(default)]
     pub media_paths: Vec<String>,
@@ -291,10 +293,12 @@ pub(crate) struct DirectMessage {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct UniversityTheme {
     pub university: String,
-    /// `"emblem"` (默认校徽水印) | `"custom_image"` (高校内部投票选定背景)
+    /// `"emblem"` (上传校徽水印) | `"custom_image"` (高校内部投票选定背景)
     pub mode: String,
     #[serde(default)]
     pub image_path: String,
+    #[serde(default)]
+    pub emblem_path: String,
     #[serde(default)]
     pub updated_at: String,
 }
@@ -327,6 +331,8 @@ pub(crate) struct MessageSettings {
     pub notify_reply: bool,
     pub notify_mention: bool,
     pub notify_like: bool,
+    #[serde(default = "default_true")]
+    pub notify_urgent_broadcast: bool,
     pub allow_stranger_dm: bool,
 }
 
@@ -336,9 +342,50 @@ impl Default for MessageSettings {
             notify_reply: true,
             notify_mention: true,
             notify_like: true,
+            notify_urgent_broadcast: true,
             allow_stranger_dm: true,
         }
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct BookmarkEntry {
+    /// `"paper" | "blog" | "pool"`
+    pub kind: String,
+    pub target_id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: String,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct DiscussionGroupMeta {
+    pub group_id: String,
+    pub group_name: String,
+    pub is_public: bool,
+    pub owner_id: String,
+    pub member_count: usize,
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct DiscussionPaperLink {
+    pub id: String,
+    pub group_id: String,
+    pub paper_key: String,
+    pub paper_title: String,
+    #[serde(default)]
+    pub paper_doi: String,
+    #[serde(default)]
+    pub paper_sha256: String,
+    #[serde(default)]
+    pub pool_id: Option<String>,
+    #[serde(default)]
+    pub pool_paper_id: Option<String>,
+    pub created_at: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,6 +416,8 @@ pub(crate) struct PublicPoolPaper {
     pub abstract_text: String,
     pub contributor_id: String,
     pub contributor_name: String,
+    #[serde(default)]
+    pub contributor_role: String,
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
@@ -389,12 +438,22 @@ pub(crate) struct BlogPost {
     pub id: String,
     pub pool_id: Option<String>,
     #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub folder_name: String,
+    #[serde(default)]
     pub ref_paper_title: String,
     pub title: String,
     #[serde(default)]
     pub summary: String,
     #[serde(default = "default_public")]
     pub visibility: String, // "public" | "campus" | "draft"
+    /// `"normal" | "reading" | "help" | "urgent"`
+    #[serde(default = "default_normal_category")]
+    pub category: String,
+    /// Optional RFC3339 deadline for `urgent` posts (auto-deleted upon expiry).
+    #[serde(default)]
+    pub expires_at: Option<String>,
     pub content_md: String,
     #[serde(default = "default_true")]
     pub is_markdown: bool,
@@ -406,6 +465,8 @@ pub(crate) struct BlogPost {
     pub author_university: String,
     pub author_edu_verified: bool,
     pub author_endorsed: bool,
+    #[serde(default)]
+    pub author_role: String,
     pub likes_count: usize,
     pub liked_by_me: bool,
     #[serde(default)]
@@ -420,6 +481,10 @@ fn default_true() -> bool {
 
 fn default_public() -> String {
     "public".to_owned()
+}
+
+fn default_normal_category() -> String {
+    "normal".to_owned()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -440,6 +505,8 @@ pub(crate) struct BlogComment {
     pub author_university: String,
     pub author_edu_verified: bool,
     pub author_endorsed: bool,
+    #[serde(default)]
+    pub author_role: String,
     pub content: String,
     #[serde(default)]
     pub media_paths: Vec<String>,

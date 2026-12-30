@@ -2,10 +2,12 @@
 //! User Profiles (Weibo/Douyin style), Media/GIF rendering, and 3,240+ Chinese schools directory.
 
 use crate::collab::community_proto::{
-    match_edu_cn_university, BlogComment, BlogPost, DirectMessage, EndorseCodeRecord,
-    MessageSettings, NotificationItem, PoolComment, PoolFolder, PublicPool, PublicPoolPaper,
-    ThemeVoteProposal, UniversityTheme, VerificationProfile,
+    match_edu_cn_university, BlogComment, BlogPost, BookmarkEntry, DirectMessage,
+    DiscussionGroupMeta, DiscussionPaperLink, EndorseCodeRecord, MessageSettings,
+    NotificationItem, PoolComment, PoolFolder, PublicPool, PublicPoolPaper, ThemeVoteProposal,
+    UniversityTheme, VerificationProfile,
 };
+use crate::markdown_editor::MarkdownEditorState;
 use crate::models::now;
 use crate::theme::{AccentPreset, ThemePalette, RADIUS_MD};
 use eframe::egui;
@@ -21,19 +23,23 @@ const CN_SCHOOLS_RAW: &str = include_str!("../assets/cn_schools.txt");
 
 static CN_SCHOOLS_INDEX: OnceLock<Vec<(&'static str, &'static str)>> = OnceLock::new();
 
-pub(crate) fn search_cn_schools(query: &str, limit: usize) -> Vec<(&'static str, &'static str)> {
-    let q = query.trim();
-    if q.is_empty() {
-        return Vec::new();
-    }
-    let list = CN_SCHOOLS_INDEX.get_or_init(|| {
+fn cn_schools_list() -> &'static Vec<(&'static str, &'static str)> {
+    CN_SCHOOLS_INDEX.get_or_init(|| {
         CN_SCHOOLS_RAW
             .lines()
             .filter_map(|line| line.split_once('|'))
             .map(|(n, c)| (n.trim(), c.trim()))
             .filter(|(n, _)| !n.is_empty())
             .collect()
-    });
+    })
+}
+
+pub(crate) fn search_cn_schools(query: &str, limit: usize) -> Vec<(&'static str, &'static str)> {
+    let q = query.trim();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let list = cn_schools_list();
     let ql = q.to_lowercase();
     let mut prefix = Vec::new();
     let mut contains = Vec::new();
@@ -51,6 +57,54 @@ pub(crate) fn search_cn_schools(query: &str, limit: usize) -> Vec<(&'static str,
     prefix.extend(contains);
     prefix.truncate(limit);
     prefix
+}
+
+/// Strict canonical university name validation & anti-spoofing:
+/// - Each university has ONE unique official full name (no abbreviations, no lookalikes).
+/// - Rejects adding digits, ASCII letters, or symbols onto any university name (e.g. "西安电子科技大学1", "清华大学A").
+pub(crate) fn validate_university_name(
+    input: &str,
+    verified_uni: Option<&str>,
+) -> Result<String, String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if let Some(vu) = verified_uni.map(str::trim).filter(|s| !s.is_empty()) {
+        if trimmed == vu {
+            return Ok(vu.to_owned());
+        }
+    }
+    let schools = cn_schools_list();
+    if schools.iter().any(|(name, _)| *name == trimmed) {
+        return Ok(trimmed.to_owned());
+    }
+    // Anti-impersonation check: strip digits, ASCII letters, whitespace, and punctuation
+    let has_ascii_alnum = trimmed.chars().any(|c| c.is_ascii_alphanumeric());
+    let stripped: String = trimmed
+        .chars()
+        .filter(|c| {
+            !c.is_ascii_alphanumeric()
+                && !c.is_whitespace()
+                && !matches!(
+                    c,
+                    '_' | '-' | '.' | '·' | '(' | ')' | '（' | '）' | '#' | '@' | '/' | '\\'
+                )
+        })
+        .collect();
+    if !stripped.is_empty()
+        && schools.iter().any(|(name, _)| {
+            *name == stripped || stripped.contains(name) || name.contains(&stripped)
+        })
+    {
+        return Err(
+            "高校名称须使用唯一官方全称，禁止使用简称或在高校名后附加数字、字母及符号仿冒".into(),
+        );
+    }
+    if has_ascii_alnum {
+        return Err("高校名称不允许包含数字或英文字母，请使用官方中文全称".into());
+    }
+    Err("未在教育部官方高校名录中找到该校名，请填写完整官方高校全称".into())
 }
 
 /// Extract First Author + Corresponding Author (or First Author only if corresponding cannot be located).
@@ -201,15 +255,66 @@ pub(crate) struct DecodedMedia {
 #[derive(Default)]
 pub(crate) struct MediaCache {
     items: HashMap<String, Option<DecodedMedia>>,
+    remote_dir: Option<PathBuf>,
+    pending_remote: HashSet<String>,
+    remote_tx: Option<mpsc::Sender<(String, Option<PathBuf>)>>,
+    remote_rx: Option<mpsc::Receiver<(String, Option<PathBuf>)>>,
+    remote_files: HashMap<String, Option<PathBuf>>,
 }
 
 impl MediaCache {
+    pub fn set_remote_cache_dir(&mut self, dir: PathBuf) {
+        self.remote_dir = Some(dir);
+    }
+
+    pub fn poll_remote(&mut self) {
+        if let Some(rx) = &self.remote_rx {
+            while let Ok((url, path_opt)) = rx.try_recv() {
+                self.pending_remote.remove(&url);
+                self.remote_files.insert(url.clone(), path_opt);
+                self.items.remove(&url);
+            }
+        }
+    }
+
     pub fn texture_and_size(
         &mut self,
         ctx: &egui::Context,
         path: &str,
     ) -> Option<(egui::TextureId, egui::Vec2)> {
-        if !self.items.contains_key(path) {
+        self.poll_remote();
+        if path.starts_with("http://") || path.starts_with("https://") {
+            if let Some(local_opt) = self.remote_files.get(path).cloned() {
+                let local = local_opt?;
+                let local_str = local.to_string_lossy().into_owned();
+                if !self.items.contains_key(path) {
+                    let decoded = load_media_textures(ctx, &local_str);
+                    self.items.insert(path.to_owned(), decoded);
+                }
+            } else {
+                if !self.pending_remote.contains(path) {
+                    self.pending_remote.insert(path.to_owned());
+                    if self.remote_tx.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        self.remote_tx = Some(tx);
+                        self.remote_rx = Some(rx);
+                    }
+                    if let Some(tx) = self.remote_tx.clone() {
+                        let url = path.to_owned();
+                        let cache_dir = self
+                            .remote_dir
+                            .clone()
+                            .unwrap_or_else(|| std::env::temp_dir().join("foliolab_remote_media"));
+                        std::thread::spawn(move || {
+                            let res = download_remote_media(&url, &cache_dir);
+                            let _ = tx.send((url, res));
+                        });
+                    }
+                }
+                ctx.request_repaint_after(Duration::from_millis(180));
+                return None;
+            }
+        } else if !self.items.contains_key(path) {
             let decoded = if let Some(key) = path.strip_prefix("sticker://") {
                 Some(build_color_sticker_media(ctx, key))
             } else {
@@ -401,8 +506,10 @@ pub(crate) fn paint_emoji_picker(
         });
 }
 
-/// Render a university-wide pool background (default = aspect-preserving 1:1 academic emblem watermark;
-/// custom_image = aspect-preserving `object-fit: cover` campus background with frosted scrim).
+/// Render a university-wide pool background:
+/// - `custom_image`: aspect-preserving `object-fit: cover` campus background with frosted scrim
+/// - uploaded `emblem_path` (or legacy `image_path` in emblem mode): 1:1 aspect-preserving emblem watermark
+/// - If no custom background AND no uploaded emblem exist, renders NOTHING (no distorted placeholder emblem!).
 pub(crate) fn paint_university_background(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -410,95 +517,96 @@ pub(crate) fn paint_university_background(
     university: &str,
     theme: Option<&UniversityTheme>,
     media_cache: &mut MediaCache,
-    p: &ThemePalette,
+    _p: &ThemePalette,
     dark: bool,
 ) {
     let uni = university.trim();
     if uni.is_empty() || rect.width() < 80.0 || rect.height() < 80.0 {
         return;
     }
-    let clipped = painter.with_clip_rect(rect);
-    if let Some(th) = theme {
-        if th.mode == "custom_image" && !th.image_path.trim().is_empty() {
-            let alpha = if dark { 95 } else { 78 };
-            if media_cache.paint_cover(ctx, &clipped, rect, &th.image_path, alpha, dark) {
-                let veil = if dark {
-                    egui::Color32::from_rgba_unmultiplied(20, 19, 17, 138)
-                } else {
-                    egui::Color32::from_rgba_unmultiplied(250, 249, 245, 168)
-                };
-                clipped.rect_filled(rect, egui::CornerRadius::ZERO, veil);
-                return;
-            }
-        }
-        // Custom emblem file (1:1 aspect-preserving watermark in bottom-right corner)
-        if !th.image_path.trim().is_empty() && th.mode == "emblem" {
-            if let Some((tex_id, sz)) = media_cache.texture_and_size(ctx, &th.image_path) {
-                let side = (rect.width().min(rect.height()) * 0.36).clamp(108.0, 200.0);
-                let aspect = (sz.x / sz.y.max(1.0)).clamp(0.5, 2.0);
-                let (w, h) = if aspect >= 1.0 {
-                    (side, side / aspect)
-                } else {
-                    (side * aspect, side)
-                };
-                let dst = egui::Rect::from_min_size(
-                    egui::pos2(rect.right() - w - 26.0, rect.bottom() - h - 22.0),
-                    egui::vec2(w, h),
-                );
-                let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 42 } else { 34 });
-                clipped.image(
-                    tex_id,
-                    dst,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    tint,
-                );
-                return;
-            }
-        }
-    }
-
-    // Default: refined 1:1 procedural academic double-ring university crest watermark (0 distortion!)
-    let radius = (rect.width().min(rect.height()) * 0.19).clamp(64.0, 108.0);
-    let center = egui::pos2(rect.right() - radius - 26.0, rect.bottom() - radius - 24.0);
-    let base = if dark { p.primary } else { p.primary_active };
-    let ring_col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 34 } else { 28 });
-    let soft_fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 14 } else { 11 });
-    let text_col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 52 } else { 42 });
-
-    clipped.circle_filled(center, radius, soft_fill);
-    clipped.circle_stroke(center, radius, egui::Stroke::new(2.0_f32, ring_col));
-    clipped.circle_stroke(center, radius * 0.84, egui::Stroke::new(1.1_f32, ring_col));
-    clipped.circle_stroke(center, radius * 0.56, egui::Stroke::new(1.0_f32, ring_col));
-
-    // Subtle 12 academic dial ticks between inner and middle ring
-    for i in 0..12 {
-        let ang = (i as f32) * std::f32::consts::TAU / 12.0;
-        let p1 = center + egui::vec2(ang.cos(), ang.sin()) * (radius * 0.86);
-        let p2 = center + egui::vec2(ang.cos(), ang.sin()) * (radius * 0.95);
-        clipped.line_segment([p1, p2], egui::Stroke::new(1.2_f32, ring_col));
-    }
-
-    // Center monogram (first 2 CJK chars or 3 ASCII initials)
-    let mono: String = uni.chars().take(2).collect();
-    clipped.text(
-        egui::pos2(center.x, center.y - radius * 0.08),
-        egui::Align2::CENTER_CENTER,
-        mono,
-        egui::FontId::proportional((radius * 0.42).clamp(24.0, 42.0)),
-        text_col,
-    );
-    let short_uni: String = if uni.chars().count() > 10 {
-        format!("{}…", uni.chars().take(9).collect::<String>())
-    } else {
-        uni.to_owned()
+    let Some(th) = theme else {
+        return;
     };
-    clipped.text(
-        egui::pos2(center.x, center.y + radius * 0.34),
-        egui::Align2::CENTER_CENTER,
-        short_uni,
-        egui::FontId::proportional((radius * 0.145).clamp(10.0, 14.0)),
-        text_col,
-    );
+    let clipped = painter.with_clip_rect(rect);
+    if th.mode == "custom_image" && !th.image_path.trim().is_empty() {
+        let alpha = if dark { 92 } else { 78 };
+        if media_cache.paint_cover(ctx, &clipped, rect, &th.image_path, alpha, dark) {
+            let veil = if dark {
+                egui::Color32::from_rgba_unmultiplied(20, 19, 17, 138)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(250, 249, 245, 168)
+            };
+            clipped.rect_filled(rect, egui::CornerRadius::ZERO, veil);
+            return;
+        }
+    }
+    // Uploaded university emblem (strict 1:1 aspect-preserving watermark in bottom-right corner)
+    let emblem = if !th.emblem_path.trim().is_empty() {
+        th.emblem_path.trim()
+    } else if th.mode == "emblem" && !th.image_path.trim().is_empty() {
+        th.image_path.trim()
+    } else {
+        ""
+    };
+    if !emblem.is_empty() {
+        if let Some((tex_id, sz)) = media_cache.texture_and_size(ctx, emblem) {
+            let side = (rect.width().min(rect.height()) * 0.34).clamp(96.0, 188.0);
+            let aspect = (sz.x / sz.y.max(1.0)).clamp(0.4, 2.5);
+            let (w, h) = if aspect >= 1.0 {
+                (side, side / aspect)
+            } else {
+                (side * aspect, side)
+            };
+            let dst = egui::Rect::from_min_size(
+                egui::pos2(rect.right() - w - 24.0, rect.bottom() - h - 20.0),
+                egui::vec2(w, h),
+            );
+            let tint =
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 48 } else { 42 });
+            clipped.image(
+                tex_id,
+                dst,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                tint,
+            );
+        }
+    }
+}
+
+fn download_remote_media(url: &str, cache_dir: &Path) -> Option<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let _ = std::fs::create_dir_all(cache_dir);
+    let mut hasher = Sha256::new();
+    hasher.update(url.as_bytes());
+    let key = format!("{:x}", hasher.finalize());
+    let ext = url
+        .split('?')
+        .next()
+        .and_then(|u| Path::new(u).extension())
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+        .unwrap_or_else(|| "img".to_owned());
+    let dst = cache_dir.join(format!("remote_{}.{ext}", &key[..16]));
+    if dst.is_file() {
+        return Some(dst);
+    }
+    let resp = ureq::get(url)
+        .timeout(Duration::from_secs(10))
+        .set("User-Agent", "FolioLab/0.6")
+        .call()
+        .ok()?;
+    let mut bytes = Vec::new();
+    use std::io::Read;
+    resp.into_reader()
+        .take(8 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    std::fs::write(&dst, &bytes).ok()?;
+    Some(dst)
 }
 
 fn build_color_sticker_media(ctx: &egui::Context, key: &str) -> DecodedMedia {
@@ -682,11 +790,44 @@ fn load_media_textures(ctx: &egui::Context, path: &str) -> Option<DecodedMedia> 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommunityTab {
     Pools,
+    Discussions,
     Blog,
     Messages,
     Profile,
     Bookmarks,
     History,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlogCategoryFilter {
+    All,
+    Reading,
+    Help,
+    Urgent,
+    Normal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BookmarkFilter {
+    All,
+    Paper,
+    Blog,
+    Pool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct DetachedProfileTarget {
+    pub user_id: Option<String>,
+    pub display_name: String,
+    pub open_frames: u8,
+}
+
+pub(crate) struct GitHubImportResult {
+    pub readme: String,
+    pub bio: String,
+    pub location: String,
+    pub website: String,
+    pub err: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -768,6 +909,8 @@ pub(crate) struct CommunityState {
     pub profile_tab: ProfileTab,
     pub viewing_user_name: Option<String>, // None = self; Some(name) = other user's profile
     pub settings_tab: CommunitySettingsTab,
+    pub blog_category_filter: BlogCategoryFilter,
+    pub bookmark_filter: BookmarkFilter,
     pub data_dir: PathBuf,
     pub db: Option<Connection>,
     pub media_cache: MediaCache,
@@ -776,6 +919,10 @@ pub(crate) struct CommunityState {
     pub endorse_codes: Vec<EndorseCodeRecord>,
     pub pools: Vec<PublicPool>,
     pub pool_folders: Vec<PoolFolder>,
+    pub all_pool_folders: Vec<PoolFolder>,
+    pub bookmarks: Vec<BookmarkEntry>,
+    pub discussion_metas: HashMap<String, DiscussionGroupMeta>,
+    pub discussion_links: Vec<DiscussionPaperLink>,
     pub expanded_pool_ids: HashSet<String>,
     pub selected_pool_id: Option<String>,
     pub selected_pool_folder_id: Option<String>,
@@ -809,6 +956,7 @@ pub(crate) struct CommunityState {
     pub editing_pool_id: Option<String>,
     pub edit_pool_title: String,
     pub edit_pool_desc: String,
+    pub edit_pool_discipline: String,
     pub edit_pool_tags: String,
     pub editing_paper_id: Option<String>,
     pub edit_paper_title: String,
@@ -843,8 +991,30 @@ pub(crate) struct CommunityState {
     pub show_settings_modal: bool,
     pub settings_search: String,
     pub detached_post_ids: Vec<String>,
+    pub detached_profile_users: Vec<DetachedProfileTarget>,
     pub nickname_draft: String,
     pub profile_preview_mode: bool,
+
+    // Draggable resizable pane widths/heights (persisted in SQLite community_prefs)
+    pub rail_width: f32,
+    pub pools_left_width: f32,
+    pub pools_comments_height: f32,
+    pub pools_comments_collapsed: bool,
+    pub blog_list_width: f32,
+    pub blog_editor_ratio: f32,
+    pub msg_nav_width: f32,
+    pub msg_peer_width: f32,
+    pub discussions_left_width: f32,
+
+    // Word/Markdown cursor-aware editor states
+    pub blog_editor_state: MarkdownEditorState,
+    pub readme_editor_state: MarkdownEditorState,
+
+    // Profile multi-tag & GitHub import state
+    pub research_tag_input: String,
+    pub github_import_input: String,
+    pub github_importing: bool,
+    pub github_import_rx: Option<mpsc::Receiver<GitHubImportResult>>,
 
     // Verification lock protection (prevent accidental overwrite once verified)
     pub verification_change_unlocked: bool,
@@ -887,6 +1057,7 @@ pub(crate) struct CommunityState {
     pub new_pool_desc: String,
     pub new_pool_uni: String,
     pub new_pool_dept: String,
+    pub new_pool_discipline: String,
     pub new_pool_tags: String,
     pub new_pool_campus_only: bool,
 
@@ -896,11 +1067,18 @@ pub(crate) struct CommunityState {
     pub new_post_tags: String,
     pub new_post_summary: String,
     pub new_post_visibility: String,
+    pub new_post_category: String, // "normal" | "reading" | "help" | "urgent"
+    /// 0 = 1天 (24h), 1 = 3天 (72h), 2 = 7天 (168h), 3 = 自定义 (hours/days, max 15 days)
+    pub new_post_deadline_preset: u8,
+    pub new_post_custom_deadline_val: String,
+    pub new_post_custom_deadline_is_days: bool,
     pub new_post_body: String,
     pub new_post_is_markdown: bool,
     pub new_post_split_preview: bool,
     pub new_post_attachments: Vec<String>,
     pub new_post_pool_id: Option<String>,
+    pub new_post_folder_id: Option<String>,
+    pub new_post_folder_name: String,
     pub new_post_ref_paper_title: String,
     pub new_post_notify_user: Option<String>,
     pub show_publish_modal: bool,
@@ -940,9 +1118,15 @@ impl CommunityState {
             profile_tab: ProfileTab::Overview,
             viewing_user_name: None,
             settings_tab: CommunitySettingsTab::Appearance,
+            blog_category_filter: BlogCategoryFilter::All,
+            bookmark_filter: BookmarkFilter::All,
             data_dir: data_dir.to_path_buf(),
             db,
-            media_cache: MediaCache::default(),
+            media_cache: {
+                let mut mc = MediaCache::default();
+                mc.set_remote_cache_dir(data_dir.join("community_media").join("remote"));
+                mc
+            },
             profile: VerificationProfile {
                 user_id: user_id.to_owned(),
                 ..Default::default()
@@ -950,6 +1134,10 @@ impl CommunityState {
             endorse_codes: Vec::new(),
             pools: Vec::new(),
             pool_folders: Vec::new(),
+            all_pool_folders: Vec::new(),
+            bookmarks: Vec::new(),
+            discussion_metas: HashMap::new(),
+            discussion_links: Vec::new(),
             expanded_pool_ids: HashSet::new(),
             selected_pool_id: None,
             selected_pool_folder_id: None,
@@ -979,6 +1167,7 @@ impl CommunityState {
             editing_pool_id: None,
             edit_pool_title: String::new(),
             edit_pool_desc: String::new(),
+            edit_pool_discipline: String::new(),
             edit_pool_tags: String::new(),
             editing_paper_id: None,
             edit_paper_title: String::new(),
@@ -1010,8 +1199,24 @@ impl CommunityState {
             show_settings_modal: false,
             settings_search: String::new(),
             detached_post_ids: Vec::new(),
+            detached_profile_users: Vec::new(),
             nickname_draft: String::new(),
             profile_preview_mode: false,
+            rail_width: 210.0,
+            pools_left_width: 270.0,
+            pools_comments_height: 185.0,
+            pools_comments_collapsed: false,
+            blog_list_width: 260.0,
+            blog_editor_ratio: 0.5,
+            msg_nav_width: 155.0,
+            msg_peer_width: 185.0,
+            discussions_left_width: 250.0,
+            blog_editor_state: MarkdownEditorState::default(),
+            readme_editor_state: MarkdownEditorState::default(),
+            research_tag_input: String::new(),
+            github_import_input: String::new(),
+            github_importing: false,
+            github_import_rx: None,
             verification_change_unlocked: false,
             confirm_unbind_verification: false,
             edu_email_draft: String::new(),
@@ -1044,6 +1249,7 @@ impl CommunityState {
             new_pool_desc: String::new(),
             new_pool_uni: String::new(),
             new_pool_dept: String::new(),
+            new_pool_discipline: String::new(),
             new_pool_tags: String::new(),
             new_pool_campus_only: false,
             editing_post_id: None,
@@ -1051,11 +1257,17 @@ impl CommunityState {
             new_post_tags: String::new(),
             new_post_summary: String::new(),
             new_post_visibility: "public".into(),
+            new_post_category: "normal".into(),
+            new_post_deadline_preset: 0,
+            new_post_custom_deadline_val: "24".into(),
+            new_post_custom_deadline_is_days: false,
             new_post_body: String::new(),
             new_post_is_markdown: true,
             new_post_split_preview: false,
             new_post_attachments: Vec::new(),
             new_post_pool_id: None,
+            new_post_folder_id: None,
+            new_post_folder_name: String::new(),
             new_post_ref_paper_title: String::new(),
             new_post_notify_user: None,
             show_publish_modal: false,
@@ -1099,6 +1311,9 @@ impl CommunityState {
     }
 
     pub fn unread_count_by_kind(&self, kind: &str) -> usize {
+        if kind == "urgent" && !self.msg_settings.notify_urgent_broadcast {
+            return 0;
+        }
         self.notifications
             .iter()
             .filter(|n| !n.read && n.kind == kind)
@@ -1110,7 +1325,540 @@ impl CommunityState {
     }
 
     pub fn total_unread_count(&self) -> usize {
-        self.notifications.iter().filter(|n| !n.read).count() + self.unread_dm_count()
+        self.notifications
+            .iter()
+            .filter(|n| {
+                !n.read && (n.kind != "urgent" || self.msg_settings.notify_urgent_broadcast)
+            })
+            .count()
+            + self.unread_dm_count()
+    }
+
+    pub fn open_user_profile_window(
+        &mut self,
+        user_id: Option<String>,
+        display_name: &str,
+        my_user_id: &str,
+        my_name: &str,
+    ) {
+        let is_self = user_id.as_deref() == Some(my_user_id)
+            || (user_id.is_none() && display_name.trim() == my_name.trim());
+        if is_self {
+            self.viewing_user_name = None;
+            self.profile_preview_mode = false;
+            self.profile_tab = ProfileTab::Overview;
+            self.tab = CommunityTab::Profile;
+            return;
+        }
+        let clean_name = display_name.trim();
+        if clean_name.is_empty() {
+            return;
+        }
+        let already = self.detached_profile_users.iter().any(|t| {
+            (user_id.is_some() && t.user_id == user_id) || t.display_name == clean_name
+        });
+        if !already {
+            self.detached_profile_users.push(DetachedProfileTarget {
+                user_id,
+                display_name: clean_name.to_owned(),
+                open_frames: 0,
+            });
+        }
+    }
+
+    pub fn resolved_urgent_deadline_hours(&self) -> Result<u32, String> {
+        const MAX_HOURS: u32 = 15 * 24; // 最长不超过 15 天 (360 小时)
+        match self.new_post_deadline_preset {
+            0 => Ok(24),      // 1 天
+            1 => Ok(72),      // 3 天
+            2 => Ok(168),     // 7 天
+            _ => {
+                let raw = self.new_post_custom_deadline_val.trim();
+                let val: u32 = raw
+                    .parse()
+                    .map_err(|_| "请输入有效的正整数自定义时长".to_owned())?;
+                if val == 0 {
+                    return Err("截止时长必须大于 0".into());
+                }
+                let hours = if self.new_post_custom_deadline_is_days {
+                    val.saturating_mul(24)
+                } else {
+                    val
+                };
+                if hours > MAX_HOURS {
+                    return Err("加急截止时长最长不超过 15 天（360 小时）".into());
+                }
+                Ok(hours)
+            }
+        }
+    }
+
+    pub fn poll_expired_urgent_posts(&mut self, user_id: &str) {
+        let now_utc = chrono::Utc::now();
+        let expired: Vec<String> = self
+            .posts
+            .iter()
+            .filter(|p| p.category == "urgent")
+            .filter(|p| {
+                p.expires_at
+                    .as_deref()
+                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                    .is_some_and(|dt| now_utc >= dt.with_timezone(&chrono::Utc))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            for id in &expired {
+                let _ = db.execute("DELETE FROM blog_posts WHERE id = ?1", [id]);
+                let _ = db.execute(
+                    "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                    [id],
+                );
+                let _ = db.execute(
+                    "DELETE FROM community_bookmarks WHERE kind = 'blog' AND target_id = ?1",
+                    [id],
+                );
+            }
+        }
+        if let Some(sel) = &self.selected_post_id {
+            if expired.contains(sel) {
+                self.selected_post_id = None;
+                self.comments.clear();
+            }
+        }
+        self.detached_post_ids.retain(|id| !expired.contains(id));
+        self.reload_local(user_id);
+    }
+
+    /// Recursive count of non-draft blogs linked to a pool (aggregates root + all subfolders).
+    pub fn blog_count_for_pool(&self, pool_id: &str) -> usize {
+        self.posts
+            .iter()
+            .filter(|p| p.visibility != "draft" && p.pool_id.as_deref() == Some(pool_id))
+            .count()
+    }
+
+    /// Recursive count of non-draft blogs linked to `folder_id` or any descendant subfolder.
+    pub fn blog_count_for_folder(&self, pool_id: &str, folder_id: &str) -> usize {
+        let mut set = HashSet::new();
+        set.insert(folder_id.to_owned());
+        loop {
+            let before = set.len();
+            for f in &self.all_pool_folders {
+                if f.pool_id == pool_id
+                    && f.parent_id.as_deref().is_some_and(|pid| set.contains(pid))
+                {
+                    set.insert(f.id.clone());
+                }
+            }
+            if set.len() == before {
+                break;
+            }
+        }
+        self.posts
+            .iter()
+            .filter(|p| {
+                p.visibility != "draft"
+                    && p.pool_id.as_deref() == Some(pool_id)
+                    && p.folder_id.as_deref().is_some_and(|fid| set.contains(fid))
+            })
+            .count()
+    }
+
+    /// Cascade-update display name across all tables belonging to `user_id` so renaming NEVER hides own content!
+    pub fn rename_user_records(&mut self, user_id: &str, new_name: &str) {
+        let clean = new_name.trim();
+        if clean.is_empty() {
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE public_pools SET owner_name = ?1 WHERE owner_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE public_pool_papers SET contributor_name = ?1 WHERE contributor_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE pool_comments SET author_name = ?1 WHERE author_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE blog_posts SET author_name = ?1 WHERE author_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE blog_comments SET author_name = ?1 WHERE author_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE endorse_codes SET creator_name = ?1 WHERE creator_user_id = ?2",
+                params![clean, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE university_theme_proposals SET proposer_name = ?1 WHERE proposer_id = ?2",
+                params![clean, user_id],
+            );
+        }
+        self.reload_local(user_id);
+    }
+
+    /// Save persistent message settings (including urgent broadcast opt-out toggle).
+    pub fn save_message_settings(&mut self) {
+        let Some(db) = &self.db else { return };
+        if let Ok(json) = serde_json::to_string(&self.msg_settings) {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO community_prefs(key, value) VALUES('message_settings', ?1)",
+                [json],
+            );
+        }
+    }
+
+    /// Save persistent resizable splitter widths/heights.
+    pub fn save_layout_prefs(&self) {
+        let Some(db) = &self.db else { return };
+        let pairs = [
+            ("rail_width", self.rail_width.to_string()),
+            ("pools_left_width", self.pools_left_width.to_string()),
+            ("pools_comments_height", self.pools_comments_height.to_string()),
+            ("blog_list_width", self.blog_list_width.to_string()),
+            ("blog_editor_ratio", self.blog_editor_ratio.to_string()),
+            ("msg_nav_width", self.msg_nav_width.to_string()),
+            ("msg_peer_width", self.msg_peer_width.to_string()),
+            ("discussions_left_width", self.discussions_left_width.to_string()),
+        ];
+        for (k, v) in pairs {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO community_prefs(key, value) VALUES(?1, ?2)",
+                params![k, v],
+            );
+        }
+    }
+
+    pub fn is_bookmarked(&self, kind: &str, target_id: &str) -> bool {
+        self.bookmarks
+            .iter()
+            .any(|b| b.kind == kind && b.target_id == target_id)
+    }
+
+    pub fn toggle_universal_bookmark(
+        &mut self,
+        kind: &str,
+        target_id: &str,
+        title: &str,
+        subtitle: &str,
+        pool_id: Option<&str>,
+        user_id: &str,
+    ) {
+        let existed = self.is_bookmarked(kind, target_id);
+        if let Some(db) = &self.db {
+            if existed {
+                let _ = db.execute(
+                    "DELETE FROM community_bookmarks WHERE user_id = ?1 AND kind = ?2 AND target_id = ?3",
+                    params![user_id, kind, target_id],
+                );
+                if kind == "blog" {
+                    let _ = db.execute(
+                        "DELETE FROM blog_bookmarks WHERE post_id = ?1 AND user_id = ?2",
+                        params![target_id, user_id],
+                    );
+                }
+            } else {
+                let ts = now();
+                let _ = db.execute(
+                    "INSERT OR REPLACE INTO community_bookmarks(user_id, kind, target_id, title, subtitle, pool_id, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![user_id, kind, target_id, title, subtitle, pool_id, ts],
+                );
+                if kind == "blog" {
+                    let _ = db.execute(
+                        "INSERT OR IGNORE INTO blog_bookmarks(post_id, user_id, created_at) VALUES(?1, ?2, ?3)",
+                        params![target_id, user_id, ts],
+                    );
+                }
+            }
+        }
+        self.reload_local(user_id);
+        self.set_feedback(true, if existed { "已取消收藏" } else { "已加入收藏" });
+    }
+
+    pub fn start_github_import(&mut self, raw_input: &str) {
+        let trimmed = raw_input.trim();
+        let username = trimmed
+            .trim_start_matches("https://github.com/")
+            .trim_start_matches("http://github.com/")
+            .trim_start_matches("github.com/")
+            .trim_start_matches('@')
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if username.is_empty()
+            || !username
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            self.set_feedback(false, "请输入有效的 GitHub 用户名或主页链接");
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.github_import_rx = Some(rx);
+        self.github_importing = true;
+        self.set_feedback(true, format!("正在从 GitHub 导入 @{username} 主页与 README.md…"));
+        std::thread::spawn(move || {
+            let res = fetch_github_profile_and_readme(&username);
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn poll_github_import(&mut self) {
+        let Some(rx) = &self.github_import_rx else {
+            return;
+        };
+        if let Ok(res) = rx.try_recv() {
+            self.github_import_rx = None;
+            self.github_importing = false;
+            if let Some(err) = res.err {
+                self.set_feedback(false, err);
+                return;
+            }
+            if !res.readme.trim().is_empty() {
+                self.profile_readme_draft = res.readme;
+                self.readme_editor_state.reset(&self.profile_readme_draft);
+            }
+            if self.bio_draft.trim().is_empty() && !res.bio.trim().is_empty() {
+                self.bio_draft = res.bio;
+            }
+            if self.location_draft.trim().is_empty() && !res.location.trim().is_empty() {
+                self.location_draft = res.location;
+            }
+            if self.website_url_draft.trim().is_empty() && !res.website.trim().is_empty() {
+                self.website_url_draft = res.website;
+            }
+            self.set_feedback(true, "已从 GitHub 导入主页与 README.md（请点击保存生效）");
+        }
+    }
+
+    /// Upload a real university emblem image directly (1:1 ratio, zero procedural fallback distortion).
+    pub fn upload_university_emblem(&mut self, university: &str, user_id: &str) {
+        let uni = university.trim();
+        if uni.is_empty() {
+            self.set_feedback(false, "该文库池尚未关联高校");
+            return;
+        }
+        if !self.can_vote_university_theme(uni) {
+            self.set_feedback(false, format!("仅「{uni}」已认证成员可上传本校校徽"));
+            return;
+        }
+        let Some(img_path) = self.pick_theme_image() else {
+            return;
+        };
+        if let Some(db) = &self.db {
+            let cur_mode = self
+                .university_themes
+                .get(uni)
+                .map(|t| t.mode.clone())
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| "emblem".into());
+            let cur_bg = self
+                .university_themes
+                .get(uni)
+                .map(|t| t.image_path.clone())
+                .unwrap_or_default();
+            let _ = db.execute(
+                "INSERT INTO university_themes(university, mode, image_path, emblem_path, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(university) DO UPDATE SET
+                   emblem_path = excluded.emblem_path,
+                   updated_at = excluded.updated_at",
+                params![uni, cur_mode, cur_bg, img_path, now()],
+            );
+        }
+        self.reload_local(user_id);
+        self.set_feedback(true, format!("已上传「{uni}」官方校徽"));
+    }
+
+    // ── Discussion Groups (Public/Private Toggle + Paper Binding) ─────────────
+    pub fn is_discussion_public(&self, group_id: &str) -> bool {
+        self.discussion_metas
+            .get(group_id)
+            .is_some_and(|m| m.is_public)
+    }
+
+    pub fn sync_discussion_meta(
+        &mut self,
+        group_id: &str,
+        group_name: &str,
+        owner_id: &str,
+        member_count: usize,
+    ) {
+        let is_pub = self.is_discussion_public(group_id);
+        let ts = now();
+        let changed = self.discussion_metas.get(group_id).is_none_or(|m| {
+            m.group_name != group_name || m.member_count != member_count || m.owner_id != owner_id
+        });
+        if !changed {
+            return;
+        }
+        let meta = DiscussionGroupMeta {
+            group_id: group_id.to_owned(),
+            group_name: group_name.to_owned(),
+            is_public: is_pub,
+            owner_id: owner_id.to_owned(),
+            member_count,
+            updated_at: ts.clone(),
+        };
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO discussion_group_meta(group_id, group_name, is_public, owner_id, member_count, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(group_id) DO UPDATE SET
+                   group_name = excluded.group_name,
+                   owner_id = excluded.owner_id,
+                   member_count = excluded.member_count,
+                   updated_at = excluded.updated_at",
+                params![
+                    meta.group_id,
+                    meta.group_name,
+                    if meta.is_public { 1 } else { 0 },
+                    meta.owner_id,
+                    meta.member_count as i64,
+                    ts
+                ],
+            );
+        }
+        self.discussion_metas.insert(group_id.to_owned(), meta);
+    }
+
+    pub fn set_discussion_public(
+        &mut self,
+        group_id: &str,
+        group_name: &str,
+        owner_id: &str,
+        member_count: usize,
+        is_public: bool,
+        user_id: &str,
+    ) {
+        let ts = now();
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO discussion_group_meta(group_id, group_name, is_public, owner_id, member_count, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(group_id) DO UPDATE SET
+                   group_name = excluded.group_name,
+                   is_public = excluded.is_public,
+                   owner_id = excluded.owner_id,
+                   member_count = excluded.member_count,
+                   updated_at = excluded.updated_at",
+                params![
+                    group_id,
+                    group_name,
+                    if is_public { 1 } else { 0 },
+                    owner_id,
+                    member_count as i64,
+                    ts
+                ],
+            );
+        }
+        self.reload_local(user_id);
+        self.set_feedback(
+            true,
+            if is_public {
+                format!("讨论组「{group_name}」已设为公开，将在关联论文中显示")
+            } else {
+                format!("讨论组「{group_name}」已设为私密")
+            },
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_paper_to_discussion(
+        &mut self,
+        group_id: &str,
+        paper_title: &str,
+        paper_doi: &str,
+        paper_sha256: &str,
+        pool_id: Option<&str>,
+        pool_paper_id: Option<&str>,
+        user_id: &str,
+    ) {
+        let title = paper_title.trim();
+        if title.is_empty() || group_id.trim().is_empty() {
+            return;
+        }
+        let key = normalize_paper_match_key(title, paper_doi, paper_sha256);
+        let already = self
+            .discussion_links
+            .iter()
+            .any(|l| l.group_id == group_id && l.paper_key == key);
+        if already {
+            self.set_feedback(true, "该论文已关联到此讨论组");
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO discussion_paper_links(id, group_id, paper_key, paper_title, paper_doi, paper_sha256, pool_id, pool_paper_id, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    Uuid::new_v4().to_string(),
+                    group_id,
+                    key,
+                    title,
+                    paper_doi.trim(),
+                    paper_sha256.trim(),
+                    pool_id,
+                    pool_paper_id,
+                    now()
+                ],
+            );
+        }
+        self.reload_local(user_id);
+        self.set_feedback(true, format!("已将「{title}」设为讨论论文"));
+    }
+
+    pub fn unbind_paper_from_discussion(&mut self, link_id: &str, user_id: &str) {
+        if let Some(db) = &self.db {
+            let _ = db.execute("DELETE FROM discussion_paper_links WHERE id = ?1", [link_id]);
+        }
+        self.reload_local(user_id);
+        self.set_feedback(true, "已取消关联讨论论文");
+    }
+
+    pub fn links_for_discussion(&self, group_id: &str) -> Vec<&DiscussionPaperLink> {
+        self.discussion_links
+            .iter()
+            .filter(|l| l.group_id == group_id)
+            .collect()
+    }
+
+    /// Return all PUBLIC discussion groups linked to `paper` (matched by pool_paper_id, sha256, DOI, or normalized title).
+    pub fn public_discussions_for_paper(&self, paper: &PublicPoolPaper) -> Vec<DiscussionGroupMeta> {
+        let p_key = normalize_paper_match_key(&paper.title, &paper.doi, &paper.sha256);
+        let p_title = paper.title.trim().to_ascii_lowercase();
+        let p_doi = paper.doi.trim().to_ascii_lowercase();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for link in &self.discussion_links {
+            let matched = link.pool_paper_id.as_deref() == Some(paper.id.as_str())
+                || (!paper.sha256.trim().is_empty() && link.paper_sha256 == paper.sha256.trim())
+                || (!p_doi.is_empty() && link.paper_doi.to_ascii_lowercase() == p_doi)
+                || link.paper_key == p_key
+                || (!p_title.is_empty() && link.paper_title.trim().to_ascii_lowercase() == p_title);
+            if !matched {
+                continue;
+            }
+            if let Some(meta) = self.discussion_metas.get(&link.group_id) {
+                if meta.is_public && seen.insert(meta.group_id.clone()) {
+                    out.push(meta.clone());
+                }
+            }
+        }
+        out
     }
 
     /// Copy picked image/GIF into `community_media/` so comments/DMs remain valid even if original file moves.
@@ -1277,14 +2025,16 @@ impl CommunityState {
         }
 
         if let Ok(mut stmt) = db.prepare(
-            "SELECT p.id, p.pool_id, COALESCE(p.ref_paper_title, ''), p.title,
-                    COALESCE(p.summary, ''), COALESCE(p.visibility, 'public'), p.content_md,
-                    COALESCE(p.is_markdown, 1), COALESCE(p.attachments, ''), p.tags,
+            "SELECT p.id, p.pool_id, p.folder_id, COALESCE(p.folder_name, ''),
+                    COALESCE(p.ref_paper_title, ''), p.title,
+                    COALESCE(p.summary, ''), COALESCE(p.visibility, 'public'),
+                    COALESCE(p.category, 'normal'), p.expires_at,
+                    p.content_md, COALESCE(p.is_markdown, 1), COALESCE(p.attachments, ''), p.tags,
                     p.author_id, p.author_name, p.author_university, p.author_edu_verified,
-                    p.author_endorsed, p.created_at,
+                    p.author_endorsed, COALESCE(p.author_role, ''), p.created_at,
                     (SELECT COUNT(*) FROM blog_likes l WHERE l.post_id = p.id),
                     (SELECT EXISTS(SELECT 1 FROM blog_likes l WHERE l.post_id = p.id AND l.user_id = ?1)),
-                    (SELECT EXISTS(SELECT 1 FROM blog_bookmarks b WHERE b.post_id = p.id AND b.user_id = ?1)),
+                    (SELECT EXISTS(SELECT 1 FROM community_bookmarks b WHERE b.kind = 'blog' AND b.target_id = p.id AND b.user_id = ?1)),
                     (SELECT COUNT(*) FROM blog_comments c WHERE c.post_id = p.id)
              FROM blog_posts p ORDER BY p.created_at DESC",
         ) {
@@ -1293,30 +2043,154 @@ impl CommunityState {
                     Ok(BlogPost {
                         id: r.get(0)?,
                         pool_id: r.get(1)?,
-                        ref_paper_title: r.get(2)?,
-                        title: r.get(3)?,
-                        summary: r.get(4)?,
-                        visibility: r.get(5)?,
-                        content_md: r.get(6)?,
-                        is_markdown: r.get::<_, i64>(7)? != 0,
-                        attachments: r.get(8)?,
-                        tags: r.get(9)?,
-                        author_id: r.get(10)?,
-                        author_name: r.get(11)?,
-                        author_university: r.get(12)?,
-                        author_edu_verified: r.get::<_, i64>(13)? != 0,
-                        author_endorsed: r.get::<_, i64>(14)? != 0,
-                        created_at: r.get(15)?,
-                        likes_count: r.get::<_, i64>(16)?.max(0) as usize,
-                        liked_by_me: r.get::<_, i64>(17)? != 0,
-                        bookmarked_by_me: r.get::<_, i64>(18)? != 0,
-                        comment_count: r.get::<_, i64>(19)?.max(0) as usize,
+                        folder_id: r.get(2)?,
+                        folder_name: r.get(3)?,
+                        ref_paper_title: r.get(4)?,
+                        title: r.get(5)?,
+                        summary: r.get(6)?,
+                        visibility: r.get(7)?,
+                        category: r.get(8)?,
+                        expires_at: r.get(9)?,
+                        content_md: r.get(10)?,
+                        is_markdown: r.get::<_, i64>(11)? != 0,
+                        attachments: r.get(12)?,
+                        tags: r.get(13)?,
+                        author_id: r.get(14)?,
+                        author_name: r.get(15)?,
+                        author_university: r.get(16)?,
+                        author_edu_verified: r.get::<_, i64>(17)? != 0,
+                        author_endorsed: r.get::<_, i64>(18)? != 0,
+                        author_role: r.get(19)?,
+                        created_at: r.get(20)?,
+                        likes_count: r.get::<_, i64>(21)?.max(0) as usize,
+                        liked_by_me: r.get::<_, i64>(22)? != 0,
+                        bookmarked_by_me: r.get::<_, i64>(23)? != 0,
+                        comment_count: r.get::<_, i64>(24)?.max(0) as usize,
                     })
                 })
                 .ok()
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
         }
+
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT id, pool_id, parent_id, name, created_at FROM pool_folders ORDER BY name COLLATE NOCASE",
+        ) {
+            self.all_pool_folders = stmt
+                .query_map([], |r| {
+                    Ok(PoolFolder {
+                        id: r.get(0)?,
+                        pool_id: r.get(1)?,
+                        parent_id: r.get(2)?,
+                        name: r.get(3)?,
+                        created_at: r.get(4)?,
+                    })
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT kind, target_id, title, subtitle, pool_id, created_at
+             FROM community_bookmarks WHERE user_id = ?1 ORDER BY created_at DESC",
+        ) {
+            self.bookmarks = stmt
+                .query_map([user_id], |r| {
+                    Ok(BookmarkEntry {
+                        kind: r.get(0)?,
+                        target_id: r.get(1)?,
+                        title: r.get(2)?,
+                        subtitle: r.get(3)?,
+                        pool_id: r.get(4)?,
+                        created_at: r.get(5)?,
+                    })
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT group_id, group_name, is_public, owner_id, member_count, updated_at FROM discussion_group_meta",
+        ) {
+            self.discussion_metas = stmt
+                .query_map([], |r| {
+                    let gid: String = r.get(0)?;
+                    Ok((
+                        gid.clone(),
+                        DiscussionGroupMeta {
+                            group_id: gid,
+                            group_name: r.get(1)?,
+                            is_public: r.get::<_, i64>(2)? != 0,
+                            owner_id: r.get(3)?,
+                            member_count: r.get::<_, i64>(4)?.max(0) as usize,
+                            updated_at: r.get(5)?,
+                        },
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT id, group_id, paper_key, paper_title, paper_doi, paper_sha256, pool_id, pool_paper_id, created_at
+             FROM discussion_paper_links ORDER BY created_at DESC",
+        ) {
+            self.discussion_links = stmt
+                .query_map([], |r| {
+                    Ok(DiscussionPaperLink {
+                        id: r.get(0)?,
+                        group_id: r.get(1)?,
+                        paper_key: r.get(2)?,
+                        paper_title: r.get(3)?,
+                        paper_doi: r.get(4)?,
+                        paper_sha256: r.get(5)?,
+                        pool_id: r.get(6)?,
+                        pool_paper_id: r.get(7)?,
+                        created_at: r.get(8)?,
+                    })
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
+        // Load persistent message settings & draggable splitter widths
+        if let Ok(Some(raw)) = db
+            .query_row(
+                "SELECT value FROM community_prefs WHERE key = 'message_settings'",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            if let Ok(ms) = serde_json::from_str::<MessageSettings>(&raw) {
+                self.msg_settings = ms;
+            }
+        }
+        let load_f32 = |key: &str, default: f32, lo: f32, hi: f32| -> f32 {
+            db.query_row(
+                "SELECT value FROM community_prefs WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f32>().ok())
+            .map(|v| v.clamp(lo, hi))
+            .unwrap_or(default)
+        };
+        self.rail_width = load_f32("rail_width", 210.0, 168.0, 320.0);
+        self.pools_left_width = load_f32("pools_left_width", 270.0, 180.0, 420.0);
+        self.pools_comments_height = load_f32("pools_comments_height", 185.0, 96.0, 420.0);
+        self.blog_list_width = load_f32("blog_list_width", 260.0, 185.0, 440.0);
+        self.blog_editor_ratio = load_f32("blog_editor_ratio", 0.5, 0.25, 0.78);
+        self.msg_nav_width = load_f32("msg_nav_width", 155.0, 120.0, 260.0);
+        self.msg_peer_width = load_f32("msg_peer_width", 185.0, 130.0, 320.0);
+        self.discussions_left_width = load_f32("discussions_left_width", 250.0, 175.0, 400.0);
 
         // My comments across blogs & pools
         let mut my_list = Vec::new();
@@ -1423,7 +2297,7 @@ impl CommunityState {
         }
 
         if let Ok(mut stmt) = db.prepare(
-            "SELECT university, mode, image_path, updated_at FROM university_themes",
+            "SELECT university, mode, image_path, COALESCE(emblem_path, ''), updated_at FROM university_themes",
         ) {
             self.university_themes = stmt
                 .query_map([], |r| {
@@ -1433,7 +2307,8 @@ impl CommunityState {
                             university: r.get(0)?,
                             mode: r.get(1)?,
                             image_path: r.get(2)?,
-                            updated_at: r.get(3)?,
+                            emblem_path: r.get(3)?,
+                            updated_at: r.get(4)?,
                         },
                     ))
                 })
@@ -1511,7 +2386,7 @@ impl CommunityState {
         if let Ok(mut stmt) = db.prepare(
             "SELECT id, pool_id, folder_id, COALESCE(sha256, ''), COALESCE(pdf_path, ''),
                     title, authors, year, journal, doi, abstract_text, contributor_id,
-                    contributor_name, created_at, COALESCE(updated_at, created_at)
+                    contributor_name, COALESCE(contributor_role, ''), created_at, COALESCE(updated_at, created_at)
              FROM public_pool_papers WHERE pool_id = ?1 ORDER BY COALESCE(updated_at, created_at) DESC",
         ) {
             self.pool_papers = stmt
@@ -1530,8 +2405,9 @@ impl CommunityState {
                         abstract_text: r.get(10)?,
                         contributor_id: r.get(11)?,
                         contributor_name: r.get(12)?,
-                        created_at: r.get(13)?,
-                        updated_at: r.get(14)?,
+                        contributor_role: r.get(13)?,
+                        created_at: r.get(14)?,
+                        updated_at: r.get(15)?,
                     })
                 })
                 .ok()
@@ -1544,7 +2420,7 @@ impl CommunityState {
         let Some(db) = &self.db else { return };
         if let Ok(mut stmt) = db.prepare(
             "SELECT c.id, c.pool_id, c.author_id, c.author_name, c.author_university, c.author_edu_verified,
-                    c.content, COALESCE(c.media_json, '[]'),
+                    COALESCE(c.author_role, ''), c.content, COALESCE(c.media_json, '[]'),
                     (SELECT COUNT(*) FROM comment_likes l WHERE l.comment_id = c.id),
                     (SELECT EXISTS(SELECT 1 FROM comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?2)),
                     c.created_at
@@ -1552,7 +2428,7 @@ impl CommunityState {
         ) {
             self.pool_comments = stmt
                 .query_map(params![pool_id, user_id], |r| {
-                    let media_raw: String = r.get(7)?;
+                    let media_raw: String = r.get(8)?;
                     Ok(PoolComment {
                         id: r.get(0)?,
                         pool_id: r.get(1)?,
@@ -1560,11 +2436,12 @@ impl CommunityState {
                         author_name: r.get(3)?,
                         author_university: r.get(4)?,
                         author_edu_verified: r.get::<_, i64>(5)? != 0,
-                        content: r.get(6)?,
+                        author_role: r.get(6)?,
+                        content: r.get(7)?,
                         media_paths: serde_json::from_str(&media_raw).unwrap_or_default(),
-                        likes_count: r.get::<_, i64>(8)?.max(0) as usize,
-                        liked_by_me: r.get::<_, i64>(9)? != 0,
-                        created_at: r.get(10)?,
+                        likes_count: r.get::<_, i64>(9)?.max(0) as usize,
+                        liked_by_me: r.get::<_, i64>(10)? != 0,
+                        created_at: r.get(11)?,
                     })
                 })
                 .ok()
@@ -1577,7 +2454,8 @@ impl CommunityState {
         let Some(db) = &self.db else { return };
         if let Ok(mut stmt) = db.prepare(
             "SELECT c.id, c.post_id, c.parent_comment_id, c.author_id, c.author_name, c.author_university,
-                    c.author_edu_verified, c.author_endorsed, c.content, COALESCE(c.media_json, '[]'),
+                    c.author_edu_verified, c.author_endorsed, COALESCE(c.author_role, ''),
+                    c.content, COALESCE(c.media_json, '[]'),
                     (SELECT COUNT(*) FROM comment_likes l WHERE l.comment_id = c.id),
                     (SELECT EXISTS(SELECT 1 FROM comment_likes l WHERE l.comment_id = c.id AND l.user_id = ?2)),
                     c.created_at
@@ -1585,7 +2463,7 @@ impl CommunityState {
         ) {
             self.comments = stmt
                 .query_map(params![post_id, user_id], |r| {
-                    let media_raw: String = r.get(9)?;
+                    let media_raw: String = r.get(10)?;
                     Ok(BlogComment {
                         id: r.get(0)?,
                         post_id: r.get(1)?,
@@ -1595,11 +2473,12 @@ impl CommunityState {
                         author_university: r.get(5)?,
                         author_edu_verified: r.get::<_, i64>(6)? != 0,
                         author_endorsed: r.get::<_, i64>(7)? != 0,
-                        content: r.get(8)?,
+                        author_role: r.get(8)?,
+                        content: r.get(9)?,
                         media_paths: serde_json::from_str(&media_raw).unwrap_or_default(),
-                        likes_count: r.get::<_, i64>(10)?.max(0) as usize,
-                        liked_by_me: r.get::<_, i64>(11)? != 0,
-                        created_at: r.get(12)?,
+                        likes_count: r.get::<_, i64>(11)?.max(0) as usize,
+                        liked_by_me: r.get::<_, i64>(12)? != 0,
+                        created_at: r.get(13)?,
                     })
                 })
                 .ok()
@@ -1839,11 +2718,21 @@ impl CommunityState {
         let uni = if self.profile.edu_verified || self.profile.endorsed {
             self.profile.self_university.clone()
         } else {
-            self.self_uni_draft.trim().to_owned()
+            match validate_university_name(&self.self_uni_draft, None) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.set_feedback(false, msg);
+                    return;
+                }
+            }
         };
         let dept = self.self_dept_draft.trim().to_owned();
         let campus = self.self_campus_draft.trim().to_owned();
-        let role = self.academic_role_draft.trim().to_owned();
+        let role = match self.academic_role_draft.trim() {
+            "老师" | "学生" | "校友" => self.academic_role_draft.trim().to_owned(),
+            _ => String::new(),
+        };
+        self.academic_role_draft = role.clone();
         let lab = self.lab_name_draft.trim().to_owned();
         let loc = self.location_draft.trim().to_owned();
         let web = self.website_url_draft.trim().to_owned();
@@ -1883,6 +2772,23 @@ impl CommunityState {
                     pub_email, bio, interests, readme, now()
                 ],
             );
+            // Cascade updated role icon across user's historical posts, papers, and comments
+            let _ = db.execute(
+                "UPDATE public_pool_papers SET contributor_role = ?1 WHERE contributor_id = ?2",
+                params![role, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE pool_comments SET author_role = ?1 WHERE author_id = ?2",
+                params![role, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE blog_posts SET author_role = ?1 WHERE author_id = ?2",
+                params![role, user_id],
+            );
+            let _ = db.execute(
+                "UPDATE blog_comments SET author_role = ?1 WHERE author_id = ?2",
+                params![role, user_id],
+            );
         }
         self.reload_local(user_id);
         self.set_feedback(true, "已保存个人资料与主页");
@@ -1903,13 +2809,32 @@ impl CommunityState {
         } else {
             "public"
         };
+        let verified_uni = if self.profile.edu_verified {
+            Some(self.profile.edu_university.as_str())
+        } else if self.profile.endorsed {
+            Some(self.profile.endorsed_university.as_str())
+        } else {
+            None
+        };
         let university = if self.new_pool_campus_only {
             self.profile.edu_university.clone()
         } else if !self.new_pool_uni.trim().is_empty() {
-            self.new_pool_uni.trim().to_owned()
+            match validate_university_name(&self.new_pool_uni, verified_uni) {
+                Ok(v) => v,
+                Err(msg) => {
+                    self.set_feedback(false, msg);
+                    return;
+                }
+            }
         } else {
             self.profile.display_university().to_owned()
         };
+        let discipline = self
+            .new_pool_discipline
+            .trim()
+            .chars()
+            .take(12)
+            .collect::<String>();
         let clean_tags: String = self
             .new_pool_tags
             .split([',', '，', ';', '；'])
@@ -1922,13 +2847,14 @@ impl CommunityState {
         if let Some(db) = &self.db {
             let _ = db.execute(
                 "INSERT INTO public_pools(id, title, description, university, department, discipline, tags, visibility, owner_id, owner_name, owner_edu_verified, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, '', ?6, ?7, ?8, ?9, ?10, ?11)",
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     id,
                     title,
                     self.new_pool_desc.trim(),
                     university,
                     self.new_pool_dept.trim(),
+                    discipline,
                     clean_tags,
                     visibility,
                     user_id,
@@ -1940,6 +2866,7 @@ impl CommunityState {
         }
         self.new_pool_title.clear();
         self.new_pool_desc.clear();
+        self.new_pool_discipline.clear();
         self.new_pool_tags.clear();
         self.show_create_pool = false;
         self.selected_pool_id = Some(id);
@@ -1949,10 +2876,23 @@ impl CommunityState {
     }
 
     pub fn update_pool(&mut self, pool_id: &str, title: &str, desc: &str, tags: &str, user_id: &str) {
+        self.update_pool_with_discipline(pool_id, title, desc, &self.edit_pool_discipline.clone(), tags, user_id);
+    }
+
+    pub fn update_pool_with_discipline(
+        &mut self,
+        pool_id: &str,
+        title: &str,
+        desc: &str,
+        discipline: &str,
+        tags: &str,
+        user_id: &str,
+    ) {
         let t = title.trim();
         if t.is_empty() {
             return;
         }
+        let disc: String = discipline.trim().chars().take(12).collect();
         let clean_tags: String = tags
             .split([',', '，', ';', '；'])
             .map(|s| s.trim().chars().take(12).collect::<String>())
@@ -1962,8 +2902,8 @@ impl CommunityState {
             .join(",");
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "UPDATE public_pools SET title=?1, description=?2, tags=?3 WHERE id=?4",
-                params![t, desc.trim(), clean_tags, pool_id],
+                "UPDATE public_pools SET title=?1, description=?2, discipline=?3, tags=?4 WHERE id=?5",
+                params![t, desc.trim(), disc, clean_tags, pool_id],
             );
         }
         self.editing_pool_id = None;
@@ -2070,8 +3010,8 @@ impl CommunityState {
         };
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "INSERT INTO public_pool_papers(id, pool_id, folder_id, sha256, pdf_path, title, authors, year, journal, doi, abstract_text, contributor_id, contributor_name, created_at, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                "INSERT INTO public_pool_papers(id, pool_id, folder_id, sha256, pdf_path, title, authors, year, journal, doi, abstract_text, contributor_id, contributor_name, contributor_role, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
                 params![
                     Uuid::new_v4().to_string(),
                     pool_id,
@@ -2086,6 +3026,7 @@ impl CommunityState {
                     paper.abstract_text,
                     user_id,
                     user_name,
+                    self.profile.academic_role,
                     ts,
                     ts
                 ],
@@ -2519,8 +3460,8 @@ impl CommunityState {
         let media_json = serde_json::to_string(&self.pool_comment_media).unwrap_or_else(|_| "[]".into());
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "INSERT INTO pool_comments(id, pool_id, author_id, author_name, author_university, author_edu_verified, content, media_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                "INSERT INTO pool_comments(id, pool_id, author_id, author_name, author_university, author_edu_verified, author_role, content, media_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     Uuid::new_v4().to_string(),
                     pool_id,
@@ -2528,6 +3469,7 @@ impl CommunityState {
                     author_name,
                     self.profile.display_university(),
                     if self.profile.edu_verified { 1 } else { 0 },
+                    self.profile.academic_role,
                     content,
                     media_json,
                     now()
@@ -2613,11 +3555,26 @@ impl CommunityState {
             return;
         }
         let attachments = self.new_post_attachments.join("\n");
-        // Strictly clear empty pool_id so unlinked posts NEVER display a bogus jump link (Image #6 fix!)
         let pool_id = self
             .new_post_pool_id
             .clone()
             .filter(|s| !s.trim().is_empty());
+        let folder_id = if pool_id.is_some() {
+            self.new_post_folder_id
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+        } else {
+            None
+        };
+        let folder_name = if let Some(fid) = &folder_id {
+            self.all_pool_folders
+                .iter()
+                .find(|f| &f.id == fid)
+                .map(|f| f.name.clone())
+                .unwrap_or_else(|| self.new_post_folder_name.clone())
+        } else {
+            String::new()
+        };
         let ref_paper = if pool_id.is_some() {
             self.new_post_ref_paper_title.trim().to_owned()
         } else {
@@ -2628,22 +3585,44 @@ impl CommunityState {
         } else {
             self.new_post_visibility.clone()
         };
+        let category = match self.new_post_category.as_str() {
+            "reading" | "help" | "urgent" => self.new_post_category.clone(),
+            _ => "normal".to_owned(),
+        };
+        let expires_at = if category == "urgent" && vis != "draft" {
+            match self.resolved_urgent_deadline_hours() {
+                Ok(hours) => Some(
+                    (chrono::Utc::now() + chrono::Duration::hours(hours as i64)).to_rfc3339(),
+                ),
+                Err(msg) => {
+                    self.set_feedback(false, msg);
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let summary = self.new_post_summary.trim().to_owned();
 
         let post_id = if let Some(edit_id) = self.editing_post_id.take() {
             if let Some(db) = &self.db {
                 let _ = db.execute(
-                    "UPDATE blog_posts SET pool_id=?1, ref_paper_title=?2, title=?3, summary=?4, visibility=?5, content_md=?6, is_markdown=?7, attachments=?8, tags=?9 WHERE id=?10",
+                    "UPDATE blog_posts SET pool_id=?1, folder_id=?2, folder_name=?3, ref_paper_title=?4, title=?5, summary=?6, visibility=?7, category=?8, expires_at=?9, content_md=?10, is_markdown=?11, attachments=?12, tags=?13, author_role=?14 WHERE id=?15",
                     params![
                         pool_id,
+                        folder_id,
+                        folder_name,
                         ref_paper,
                         title,
                         summary,
                         vis,
+                        category,
+                        expires_at,
                         body,
                         if self.new_post_is_markdown { 1 } else { 0 },
                         attachments,
                         self.new_post_tags.trim(),
+                        self.profile.academic_role,
                         edit_id
                     ],
                 );
@@ -2653,15 +3632,19 @@ impl CommunityState {
             let id = Uuid::new_v4().to_string();
             if let Some(db) = &self.db {
                 let _ = db.execute(
-                    "INSERT INTO blog_posts(id, pool_id, ref_paper_title, title, summary, visibility, content_md, is_markdown, attachments, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+                    "INSERT INTO blog_posts(id, pool_id, folder_id, folder_name, ref_paper_title, title, summary, visibility, category, expires_at, content_md, is_markdown, attachments, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, created_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
                     params![
                         id,
                         pool_id,
+                        folder_id,
+                        folder_name,
                         ref_paper,
                         title,
                         summary,
                         vis,
+                        category,
+                        expires_at,
                         body,
                         if self.new_post_is_markdown { 1 } else { 0 },
                         attachments,
@@ -2671,6 +3654,7 @@ impl CommunityState {
                         self.profile.display_university(),
                         if self.profile.edu_verified { 1 } else { 0 },
                         if self.profile.endorsed { 1 } else { 0 },
+                        self.profile.academic_role,
                         now()
                     ],
                 );
@@ -2679,6 +3663,21 @@ impl CommunityState {
         };
 
         if vis != "draft" {
+            if category == "urgent" {
+                let deadline_hint = expires_at
+                    .as_deref()
+                    .map(|e| format!("截止时间：{}（到期后自动删除）", format_short_time(e)))
+                    .unwrap_or_default();
+                self.push_notification(
+                    "__ALL__",
+                    author_name,
+                    "urgent",
+                    &format!("【加急广播】{author_name} 发布了加急贴「{title}」"),
+                    &deadline_hint,
+                    pool_id.as_deref(),
+                    Some(&post_id),
+                );
+            }
             if let Some(notify_u) = self.new_post_notify_user.take() {
                 self.push_notification(
                     &notify_u,
@@ -2697,9 +3696,14 @@ impl CommunityState {
         self.new_post_tags.clear();
         self.new_post_summary.clear();
         self.new_post_visibility = "public".into();
+        self.new_post_category = "normal".into();
+        self.new_post_deadline_preset = 0;
         self.new_post_body.clear();
+        self.blog_editor_state.reset("");
         self.new_post_attachments.clear();
         self.new_post_pool_id = None;
+        self.new_post_folder_id = None;
+        self.new_post_folder_name.clear();
         self.new_post_ref_paper_title.clear();
         self.show_publish_modal = false;
         self.selected_post_id = Some(post_id);
@@ -2709,7 +3713,16 @@ impl CommunityState {
             BlogSubTab::Plaza
         };
         self.reload_local(user_id);
-        self.set_feedback(true, if vis == "draft" { "已存为草稿" } else { "已发布博客" });
+        self.set_feedback(
+            true,
+            if vis == "draft" {
+                "已存为草稿"
+            } else if category == "urgent" {
+                "已发布加急博客并全员广播"
+            } else {
+                "已发布博客"
+            },
+        );
     }
 
     pub fn delete_post(&mut self, post_id: &str, user_id: &str) {
@@ -2742,8 +3755,8 @@ impl CommunityState {
         let media_json = serde_json::to_string(&self.new_comment_media).unwrap_or_else(|_| "[]".into());
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "INSERT INTO blog_comments(id, post_id, parent_comment_id, author_id, author_name, author_university, author_edu_verified, author_endorsed, content, media_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                "INSERT INTO blog_comments(id, post_id, parent_comment_id, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, content, media_json, created_at)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     Uuid::new_v4().to_string(),
                     post_id,
@@ -2753,6 +3766,7 @@ impl CommunityState {
                     self.profile.display_university(),
                     if self.profile.edu_verified { 1 } else { 0 },
                     if self.profile.endorsed { 1 } else { 0 },
+                    self.profile.academic_role,
                     final_content,
                     media_json,
                     now()
@@ -2826,27 +3840,13 @@ impl CommunityState {
     }
 
     pub fn toggle_bookmark(&mut self, post_id: &str, user_id: &str) {
-        if let Some(db) = &self.db {
-            let existed: bool = db
-                .query_row(
-                    "SELECT EXISTS(SELECT 1 FROM blog_bookmarks WHERE post_id = ?1 AND user_id = ?2)",
-                    params![post_id, user_id],
-                    |r| r.get::<_, i64>(0).map(|v| v != 0),
-                )
-                .unwrap_or(false);
-            if existed {
-                let _ = db.execute(
-                    "DELETE FROM blog_bookmarks WHERE post_id = ?1 AND user_id = ?2",
-                    params![post_id, user_id],
-                );
-            } else {
-                let _ = db.execute(
-                    "INSERT OR IGNORE INTO blog_bookmarks(post_id, user_id, created_at) VALUES(?1, ?2, ?3)",
-                    params![post_id, user_id, now()],
-                );
-            }
-        }
-        self.reload_local(user_id);
+        let (title, sub, pool_id) = self
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .map(|p| (p.title.clone(), p.author_name.clone(), p.pool_id.clone()))
+            .unwrap_or_else(|| (String::new(), String::new(), None));
+        self.toggle_universal_bookmark("blog", post_id, &title, &sub, pool_id.as_deref(), user_id);
     }
 
     pub fn send_direct_message(&mut self, peer_name: &str, from_name: &str, user_id: &str) {
@@ -3216,6 +4216,39 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
              voted_at TEXT NOT NULL,
              PRIMARY KEY (proposal_id, user_id),
              FOREIGN KEY(proposal_id) REFERENCES university_theme_proposals(id) ON DELETE CASCADE
+         );
+         CREATE TABLE IF NOT EXISTS community_bookmarks (
+             user_id TEXT NOT NULL,
+             kind TEXT NOT NULL,
+             target_id TEXT NOT NULL,
+             title TEXT NOT NULL DEFAULT '',
+             subtitle TEXT NOT NULL DEFAULT '',
+             pool_id TEXT,
+             created_at TEXT NOT NULL,
+             PRIMARY KEY (user_id, kind, target_id)
+         );
+         CREATE TABLE IF NOT EXISTS discussion_group_meta (
+             group_id TEXT PRIMARY KEY,
+             group_name TEXT NOT NULL DEFAULT '',
+             is_public INTEGER NOT NULL DEFAULT 0,
+             owner_id TEXT NOT NULL DEFAULT '',
+             member_count INTEGER NOT NULL DEFAULT 1,
+             updated_at TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS discussion_paper_links (
+             id TEXT PRIMARY KEY,
+             group_id TEXT NOT NULL,
+             paper_key TEXT NOT NULL,
+             paper_title TEXT NOT NULL,
+             paper_doi TEXT NOT NULL DEFAULT '',
+             paper_sha256 TEXT NOT NULL DEFAULT '',
+             pool_id TEXT,
+             pool_paper_id TEXT,
+             created_at TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS community_prefs (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL DEFAULT ''
          );",
     )
     .map_err(|e| e.to_string())?;
@@ -3237,18 +4270,136 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
         "ALTER TABLE public_pool_papers ADD COLUMN folder_id TEXT",
         "ALTER TABLE public_pool_papers ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN pdf_path TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE public_pool_papers ADD COLUMN contributor_role TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN updated_at TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE pool_comments ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE pool_comments ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE blog_posts ADD COLUMN folder_id TEXT",
+        "ALTER TABLE blog_posts ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_posts ADD COLUMN ref_paper_title TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_posts ADD COLUMN summary TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_posts ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'",
+        "ALTER TABLE blog_posts ADD COLUMN category TEXT NOT NULL DEFAULT 'normal'",
+        "ALTER TABLE blog_posts ADD COLUMN expires_at TEXT",
         "ALTER TABLE blog_posts ADD COLUMN is_markdown INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE blog_posts ADD COLUMN attachments TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_comments ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_comments ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'",
+        "ALTER TABLE university_themes ADD COLUMN emblem_path TEXT NOT NULL DEFAULT ''",
     ] {
         let _ = db.execute(sql, []);
     }
+    // Migrate legacy blog_bookmarks into universal community_bookmarks once
+    let _ = db.execute(
+        "INSERT OR IGNORE INTO community_bookmarks(user_id, kind, target_id, title, subtitle, pool_id, created_at)
+         SELECT b.user_id, 'blog', b.post_id, COALESCE(p.title, ''), COALESCE(p.author_name, ''), p.pool_id, b.created_at
+         FROM blog_bookmarks b LEFT JOIN blog_posts p ON p.id = b.post_id",
+        [],
+    );
     Ok(())
+}
+
+fn normalize_paper_match_key(title: &str, doi: &str, sha256: &str) -> String {
+    let s = sha256.trim().to_ascii_lowercase();
+    if !s.is_empty() {
+        return format!("sha:{s}");
+    }
+    let d = doi.trim().to_ascii_lowercase();
+    if !d.is_empty() {
+        return format!("doi:{d}");
+    }
+    let clean: String = title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    format!("title:{clean}")
+}
+
+fn rewrite_github_relative_images(md: &str, username: &str, branch: &str) -> String {
+    let base = format!("https://raw.githubusercontent.com/{username}/{username}/{branch}/");
+    let mut out = String::with_capacity(md.len());
+    let mut rest = md;
+    while let Some(pos) = rest.find("![") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        if let Some(br) = after.find("](") {
+            let after_open = &after[br + 2..];
+            if let Some(par) = after_open.find(')') {
+                let alt = &after[..br];
+                let url = after_open[..par].trim();
+                let resolved = if url.starts_with("http://") || url.starts_with("https://") {
+                    url.to_owned()
+                } else {
+                    format!("{base}{}", url.trim_start_matches("./").trim_start_matches('/'))
+                };
+                out.push_str(&format!("![{alt}]({resolved})"));
+                rest = &after_open[par + 1..];
+                continue;
+            }
+        }
+        out.push_str("![");
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn fetch_github_profile_and_readme(username: &str) -> GitHubImportResult {
+    let mut readme = String::new();
+    for branch in ["main", "master"] {
+        let url = format!("https://raw.githubusercontent.com/{username}/{username}/{branch}/README.md");
+        if let Ok(resp) = ureq::get(&url)
+            .timeout(Duration::from_secs(10))
+            .set("User-Agent", "FolioLab/0.6")
+            .call()
+        {
+            if let Ok(body) = resp.into_string() {
+                if !body.trim().is_empty() {
+                    readme = rewrite_github_relative_images(&body, username, branch);
+                    break;
+                }
+            }
+        }
+    }
+    let mut bio = String::new();
+    let mut location = String::new();
+    let mut website = String::new();
+    let api_url = format!("https://api.github.com/users/{username}");
+    if let Ok(resp) = ureq::get(&api_url)
+        .timeout(Duration::from_secs(8))
+        .set("User-Agent", "FolioLab/0.6")
+        .call()
+    {
+        if let Ok(v) = resp.into_json::<serde_json::Value>() {
+            if let Some(s) = v.get("bio").and_then(|x| x.as_str()) {
+                bio = s.trim().to_owned();
+            }
+            if let Some(s) = v.get("location").and_then(|x| x.as_str()) {
+                location = s.trim().to_owned();
+            }
+            if let Some(s) = v.get("blog").and_then(|x| x.as_str()) {
+                website = s.trim().to_owned();
+            }
+        }
+    }
+    if readme.is_empty() && bio.is_empty() && location.is_empty() && website.is_empty() {
+        return GitHubImportResult {
+            readme,
+            bio,
+            location,
+            website,
+            err: Some(format!("未找到 @{username} 的公开 GitHub 主页或 {username}/{username}/README.md")),
+        };
+    }
+    GitHubImportResult {
+        readme,
+        bio,
+        location,
+        website,
+        err: None,
+    }
 }
 
 #[cfg(test)]
@@ -3349,6 +4500,112 @@ mod tests {
         st.dm_input_draft = "你好，讨论一下这篇论文".into();
         st.send_direct_message("Bob", "Alice", "u1");
         assert_eq!(st.direct_messages.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v3_anti_spoofing_urgent_deadline_bookmarks_rename_and_discussions() {
+        // 1. Canonical university validation & anti-spoofing
+        assert_eq!(
+            validate_university_name("西安电子科技大学", None).as_deref(),
+            Ok("西安电子科技大学")
+        );
+        assert!(validate_university_name("西电", None).is_err());
+        assert!(validate_university_name("西安电子科技大学1", None).is_err());
+        assert!(validate_university_name("清华大学A", None).is_err());
+        assert!(validate_university_name("北京大学2025", None).is_err());
+        assert!(validate_university_name("西安电子科技大学_lab", None).is_err());
+
+        let dir = std::env::temp_dir().join(format!("foliolab_comm3_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        // 2. Urgent deadline cap (1d, 3d, 7d, custom <= 15d = 360h)
+        st.new_post_deadline_preset = 0;
+        assert_eq!(st.resolved_urgent_deadline_hours(), Ok(24));
+        st.new_post_deadline_preset = 1;
+        assert_eq!(st.resolved_urgent_deadline_hours(), Ok(72));
+        st.new_post_deadline_preset = 2;
+        assert_eq!(st.resolved_urgent_deadline_hours(), Ok(168));
+        st.new_post_deadline_preset = 3;
+        st.new_post_custom_deadline_is_days = true;
+        st.new_post_custom_deadline_val = "15".into();
+        assert_eq!(st.resolved_urgent_deadline_hours(), Ok(360));
+        st.new_post_custom_deadline_val = "16".into();
+        assert!(st.resolved_urgent_deadline_hours().is_err());
+
+        // 3. Pool + subfolder blog linking + parent aggregation + rename cascade
+        st.new_pool_title = "测试1".into();
+        st.new_pool_discipline = "计算机".into();
+        st.new_pool_tags = "视觉,多模态".into();
+        st.create_pool("u1", "sh");
+        let pid = st.pools[0].id.clone();
+        st.create_pool_folder(&pid, None, "123", "u1");
+        let fid = st.pool_folders[0].id.clone();
+        st.new_post_title = "子目录精读".into();
+        st.new_post_body = "正文".into();
+        st.new_post_pool_id = Some(pid.clone());
+        st.new_post_folder_id = Some(fid.clone());
+        st.new_post_folder_name = "123".into();
+        st.new_post_category = "reading".into();
+        st.publish_post("u1", "sh");
+        assert_eq!(st.blog_count_for_folder(&pid, &fid), 1);
+        assert_eq!(st.blog_count_for_pool(&pid), 1);
+
+        st.rename_user_records("u1", "施不食油饼");
+        assert_eq!(st.pools[0].owner_name, "施不食油饼");
+        assert_eq!(st.posts[0].author_name, "施不食油饼");
+
+        // 4. Universal bookmarks (pool / paper / blog)
+        st.toggle_universal_bookmark("pool", &pid, "测试1", "计算机", Some(&pid), "u1");
+        assert!(st.is_bookmarked("pool", &pid));
+        st.toggle_universal_bookmark("paper", "p1", "Demo Paper", "2025", Some(&pid), "u1");
+        assert!(st.is_bookmarked("paper", "p1"));
+
+        // 5. Public vs Private discussion group paper linkage
+        st.contribute_paper_to_pool(
+            &pid,
+            &crate::models::Paper {
+                title: "Attention Is All You Need".into(),
+                doi: "10.48550/arXiv.1706.03762".into(),
+                ..Default::default()
+            },
+            "u1",
+            "施不食油饼",
+        );
+        let paper = st.pool_papers[0].clone();
+        st.sync_discussion_meta("g1", "Transformer精读组", "u1", 3);
+        st.bind_paper_to_discussion(
+            "g1",
+            &paper.title,
+            &paper.doi,
+            &paper.sha256,
+            Some(&pid),
+            Some(&paper.id),
+            "u1",
+        );
+        // Private by default -> not shown on public pool paper
+        assert!(st.public_discussions_for_paper(&paper).is_empty());
+        // Toggle Public -> surfaces on pool paper
+        st.set_discussion_public("g1", "Transformer精读组", "u1", 3, true, "u1");
+        assert_eq!(st.public_discussions_for_paper(&paper).len(), 1);
+
+        // 6. Urgent post expiry auto-delete
+        st.new_post_title = "加急求助".into();
+        st.new_post_body = "急求代码".into();
+        st.new_post_category = "urgent".into();
+        st.new_post_deadline_preset = 0;
+        st.publish_post("u1", "施不食油饼");
+        let urgent_id = st.posts.iter().find(|p| p.category == "urgent").unwrap().id.clone();
+        assert!(st.notifications.iter().any(|n| n.kind == "urgent"));
+        if let Some(db) = &st.db {
+            let past = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            let _ = db.execute("UPDATE blog_posts SET expires_at = ?1 WHERE id = ?2", params![past, urgent_id]);
+        }
+        st.reload_local("u1");
+        st.poll_expired_urgent_posts("u1");
+        assert!(!st.posts.iter().any(|p| p.id == urgent_id));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -434,8 +434,51 @@ pub(crate) fn apply_reader_scroll_style(ui: &mut egui::Ui) {
 }
 
 /// Render full GitHub-style Markdown (headings, bullets, numbered lists, **bold**, *italic*,
-/// `inline code`, fenced code blocks, blockquotes, horizontal rules, and [links](url)).
+/// `inline code`, fenced code blocks, blockquotes, horizontal rules, inline `![alt](path)` images/GIFs,
+/// and clickable `[links](url)`).
 pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdown: &str) {
+    let ctx = ui.ctx().clone();
+    render_markdown_rich(&ctx, ui, p, markdown, None);
+}
+
+/// Extract standalone or embedded `![alt](target)` image/GIF tokens from a Markdown line.
+fn parse_markdown_image_segments(line: &str) -> Vec<Result<&str, (&str, &str)>> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(start) = rest.find("![") {
+            let after_bang = &rest[start + 2..];
+            if let Some(close_br) = after_bang.find("](") {
+                let after_open = &after_bang[close_br + 2..];
+                if let Some(close_par) = after_open.find(')') {
+                    if start > 0 {
+                        out.push(Ok(&rest[..start]));
+                    }
+                    let alt = &after_bang[..close_br];
+                    let target = &after_open[..close_par];
+                    out.push(Err((alt, target)));
+                    rest = &after_open[close_par + 1..];
+                    continue;
+                }
+            }
+            out.push(Ok(&rest[..start + 2]));
+            rest = &rest[start + 2..];
+        } else {
+            out.push(Ok(rest));
+            break;
+        }
+    }
+    out
+}
+
+/// Rich Markdown renderer with inline static image & animated GIF rendering (local files & cached remote URLs).
+pub(crate) fn render_markdown_rich(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    markdown: &str,
+    mut media_cache: Option<&mut crate::community::MediaCache>,
+) {
     let append_inline = |job: &mut egui::text::LayoutJob, line: &str, base_size: f32| {
         let mut rest = line;
         while !rest.is_empty() {
@@ -581,7 +624,56 @@ pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdow
             ui.separator();
             continue;
         }
-        if let Some(h) = line.strip_prefix("### ") {
+        if line.contains("![") {
+            let segs = parse_markdown_image_segments(line);
+            for seg in segs {
+                match seg {
+                    Ok(text) if !text.trim().is_empty() => {
+                        let mut job = egui::text::LayoutJob::default();
+                        append_inline(&mut job, text.trim(), 12.5);
+                        ui.add(egui::Label::new(job).wrap());
+                    }
+                    Ok(_) => {}
+                    Err((alt, raw_target)) => {
+                        let target = raw_target.trim().trim_matches(['<', '>']);
+                        let max_w = ui.available_width().clamp(160.0, 560.0);
+                        let rendered = if let Some(cache) = media_cache.as_deref_mut() {
+                            cache.paint_media(ctx, ui, target, max_w, 340.0).is_some()
+                        } else {
+                            false
+                        };
+                        if !rendered {
+                            let label = if alt.trim().is_empty() {
+                                std::path::Path::new(target)
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or(target)
+                            } else {
+                                alt.trim()
+                            };
+                            if compact_button(ui, p, &format!("🖼 {label}"))
+                                .on_hover_text(target)
+                                .clicked()
+                            {
+                                let _ = open::that(target);
+                            }
+                        }
+                        ui.add_space(4.0);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(h) = line.strip_prefix("#### ") {
+            ui.add_space(3.0);
+            ui.label(
+                egui::RichText::new(h.trim())
+                    .size(13.0)
+                    .strong()
+                    .color(p.ink),
+            );
+            ui.add_space(1.0);
+        } else if let Some(h) = line.strip_prefix("### ") {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new(h.trim())
@@ -618,6 +710,22 @@ pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdow
                 ui.label(egui::RichText::new("•").size(13.0).color(p.primary));
                 let mut job = egui::text::LayoutJob::default();
                 append_inline(&mut job, item.trim(), 12.5);
+                ui.add(egui::Label::new(job).wrap());
+            });
+            ui.add_space(2.0);
+        } else if let Some((num, rest)) = line.split_once(". ").filter(|(n, _)| {
+            !n.is_empty() && n.len() <= 3 && n.chars().all(|c| c.is_ascii_digit())
+        }) {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    egui::RichText::new(format!("{num}."))
+                        .size(12.5)
+                        .strong()
+                        .color(p.primary),
+                );
+                let mut job = egui::text::LayoutJob::default();
+                append_inline(&mut job, rest.trim(), 12.5);
                 ui.add(egui::Label::new(job).wrap());
             });
             ui.add_space(2.0);
@@ -1850,9 +1958,10 @@ pub(crate) fn searchable_model_popup(
     ev
 }
 
-/// Refined editorial context menu styling & helpers (consistent height, shortcut hints, hover tint).
+/// Refined editorial context menu styling & helpers (compact width, shortcut hints, hover tint).
 pub(crate) fn apply_context_menu_style(ui: &mut egui::Ui, p: &ThemePalette) {
-    ui.set_min_width(188.0);
+    ui.set_min_width(184.0);
+    ui.set_max_width(214.0);
     ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
     ui.spacing_mut().button_padding = egui::vec2(10.0, 5.0);
     let v = ui.visuals_mut();
@@ -1881,7 +1990,7 @@ pub(crate) fn ctx_menu_item(
     shortcut: Option<&str>,
     enabled: bool,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
     let sense = if enabled {
         egui::Sense::click()
     } else {
@@ -1929,7 +2038,7 @@ pub(crate) fn ctx_menu_danger(
     label: &str,
     shortcut: Option<&str>,
 ) -> egui::Response {
-    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
@@ -1961,7 +2070,7 @@ pub(crate) fn ctx_menu_danger(
 
 pub(crate) fn ctx_menu_sep(ui: &mut egui::Ui, p: &ThemePalette) {
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(176.0), 7.0),
+        egui::vec2(ui.available_width().clamp(176.0, 206.0), 7.0),
         egui::Sense::hover(),
     );
     ui.painter().line_segment(
@@ -2061,7 +2170,7 @@ pub(crate) fn aligned_dropdown(
     resp
 }
 
-/// Smart right/left-flipping context submenu that NEVER overlaps its parent menu near the right window edge.
+/// Smart right/left-flipping context submenu that NEVER overlaps its parent menu and NEVER jumps to x=8.
 pub(crate) fn ctx_submenu(
     ui: &mut egui::Ui,
     p: &ThemePalette,
@@ -2071,7 +2180,7 @@ pub(crate) fn ctx_submenu(
 ) {
     let sub_id = ui.make_persistent_id(("ctx_sub", id_salt));
     let active_key = egui::Id::new(("ctx_sub_active_group", ui.layer_id()));
-    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let desired = egui::vec2(ui.available_width().clamp(176.0, 206.0), 27.0);
     let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
     let prev_open = ui
         .ctx()
@@ -2115,15 +2224,15 @@ pub(crate) fn ctx_submenu(
 
     if is_open {
         let screen = ui.ctx().screen_rect();
-        let parent_rect = ui.clip_rect().intersect(screen);
         let est_w = 204.0;
-        let right_edge = rect.right().max(parent_rect.right());
-        let left_edge = rect.left().min(parent_rect.left());
-        let open_right = right_edge + 6.0 + est_w <= screen.right() - 8.0;
+        // Anchor tightly to this trigger item's actual parent menu edge (NOT screen-wide clip_rect!)
+        let right_edge = rect.right() + 6.0;
+        let left_edge = rect.left() - 6.0;
+        let open_right = right_edge + est_w <= screen.right() - 8.0;
         let pos_x = if open_right {
-            right_edge + 4.0
+            right_edge + 2.0
         } else {
-            (left_edge - est_w - 4.0).max(screen.left() + 8.0)
+            (left_edge - est_w - 2.0).max(screen.left() + 8.0)
         };
         let pos_y = rect.top().clamp(screen.top() + 8.0, (screen.bottom() - 160.0).max(8.0));
 
@@ -2140,12 +2249,12 @@ pub(crate) fn ctx_submenu(
                     .inner_margin(egui::Margin::same(6))
                     .show(sub_ui, |sub_ui| {
                         apply_context_menu_style(sub_ui, p);
-                        sub_ui.set_min_width(190.0);
-                        sub_ui.set_max_width(240.0);
                         sub_ui.vertical(|sub_ui| {
                             add_contents(sub_ui);
                         });
-                        if sub_ui.input(|i| i.pointer.any_released()) && sub_ui.rect_contains_pointer(sub_ui.max_rect()) {
+                        if sub_ui.input(|i| i.pointer.any_released())
+                            && sub_ui.rect_contains_pointer(sub_ui.max_rect())
+                        {
                             close_all = true;
                         }
                     });
@@ -2154,17 +2263,157 @@ pub(crate) fn ctx_submenu(
         // Keep open while pointer is over the trigger row, the bridge gap, or the submenu itself
         if let Some(ptr) = ui.ctx().pointer_latest_pos() {
             let bridge = rect.union(area.response.rect).expand(10.0);
-            if prev_open && !rect.expand(4.0).contains(ptr) && !area.response.rect.expand(6.0).contains(ptr) && !bridge.contains(ptr) {
+            if prev_open
+                && !rect.expand(4.0).contains(ptr)
+                && !area.response.rect.expand(6.0).contains(ptr)
+                && !bridge.contains(ptr)
+            {
                 is_open = false;
             }
         }
         if close_all || !is_open {
-            ui.ctx().data_mut(|d| d.insert_temp::<Option<egui::Id>>(active_key, None));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp::<Option<egui::Id>>(active_key, None));
             if close_all {
                 ui.close_menu();
             }
         }
     }
+}
+
+/// Smooth sliding pill toggle switch for all boolean settings (matching macOS / iOS / Image #2).
+pub(crate) fn toggle_switch(ui: &mut egui::Ui, p: &ThemePalette, on: &mut bool) -> egui::Response {
+    let desired = egui::vec2(38.0, 22.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    if ui.is_rect_visible(rect) {
+        let how_on = ui.ctx().animate_bool_responsive(resp.id, *on);
+        let radius = rect.height() * 0.5;
+        let off_bg = if resp.hovered() {
+            p.surface_card
+        } else {
+            p.hairline
+        };
+        let on_bg = if resp.hovered() {
+            p.primary_hover
+        } else {
+            p.primary
+        };
+        let track_color = egui::Color32::from_rgb(
+            (off_bg.r() as f32 + (on_bg.r() as f32 - off_bg.r() as f32) * how_on) as u8,
+            (off_bg.g() as f32 + (on_bg.g() as f32 - off_bg.g() as f32) * how_on) as u8,
+            (off_bg.b() as f32 + (on_bg.b() as f32 - off_bg.b() as f32) * how_on) as u8,
+        );
+        ui.painter().rect_filled(
+            rect,
+            egui::CornerRadius::same(radius.round() as u8),
+            track_color,
+        );
+        let knob_r = radius - 3.0;
+        let cx = egui::lerp((rect.left() + radius)..=(rect.right() - radius), how_on);
+        ui.painter().circle(
+            egui::pos2(cx, rect.center().y),
+            knob_r,
+            egui::Color32::WHITE,
+            egui::Stroke::new(0.8_f32, egui::Color32::from_black_alpha(28)),
+        );
+    }
+    resp
+}
+
+/// Draggable vertical pane splitter (6px invisible hit target + crisp 1px line that highlights on hover/drag).
+pub(crate) fn vertical_splitter(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    p: &ThemePalette,
+    width: &mut f32,
+    min_w: f32,
+    max_w: f32,
+    avail_h: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("vsplit", id_salt));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(7.0, avail_h.max(1.0)), egui::Sense::drag());
+    let resp = ui.interact(rect, id, egui::Sense::drag()).union(resp);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if resp.dragged() {
+        *width = (*width + resp.drag_delta().x).clamp(min_w, max_w.max(min_w));
+    }
+    let line_col = if resp.dragged() {
+        p.primary
+    } else if resp.hovered() {
+        p.primary.gamma_multiply(0.7)
+    } else {
+        p.hairline_soft
+    };
+    let stroke_w = if resp.hovered() || resp.dragged() {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    ui.painter().line_segment(
+        [rect.center_top(), rect.center_bottom()],
+        egui::Stroke::new(stroke_w, line_col),
+    );
+    resp
+}
+
+/// Draggable horizontal pane splitter controlling a bottom-docked panel height.
+pub(crate) fn horizontal_splitter(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash,
+    p: &ThemePalette,
+    bottom_h: &mut f32,
+    min_h: f32,
+    max_h: f32,
+    avail_w: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("hsplit", id_salt));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(avail_w.max(1.0), 7.0), egui::Sense::drag());
+    let resp = ui.interact(rect, id, egui::Sense::drag()).union(resp);
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if resp.dragged() {
+        *bottom_h = (*bottom_h - resp.drag_delta().y).clamp(min_h, max_h.max(min_h));
+    }
+    let line_col = if resp.dragged() {
+        p.primary
+    } else if resp.hovered() {
+        p.primary.gamma_multiply(0.7)
+    } else {
+        p.hairline_soft
+    };
+    let stroke_w = if resp.hovered() || resp.dragged() {
+        2.0_f32
+    } else {
+        1.0_f32
+    };
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        egui::Stroke::new(stroke_w, line_col),
+    );
+    resp
+}
+
+/// Render the fixed 3-choice academic role icon (`老师` / `学生` / `校友`) inline beside usernames.
+/// Renders NOTHING if unset or empty.
+pub(crate) fn paint_role_badge(ui: &mut egui::Ui, p: &ThemePalette, role: &str) {
+    let (icon, color, tip) = match role.trim() {
+        "老师" => (Icon::RoleTeacher, p.primary, "身份：老师"),
+        "学生" => (Icon::RoleStudent, p.accent_teal, "身份：学生"),
+        "校友" => (Icon::RoleAlumni, p.warning, "身份：校友"),
+        _ => return,
+    };
+    let (r, resp) = ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+    if ui.is_rect_visible(r) {
+        paint_icon(ui.painter(), r.shrink(0.5), icon, color);
+    }
+    resp.on_hover_text(tip);
 }
 
 /// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).

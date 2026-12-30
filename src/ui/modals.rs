@@ -1796,62 +1796,115 @@ impl PaperApp {
                     }
                 }
                 if self.wallpaper.mode != crate::wallpaper::WallpaperMode::None {
-                    ui.add_space(8.0);
-                    ui.horizontal_wrapped(|ui| {
+                    ui.add_space(10.0);
+                    crate::theme::row_centered(ui, 26.0, |ui| {
                         ui.label(
-                            egui::RichText::new(if is_zh { "生效区域" } else { "Apply to" })
-                                .size(TEXT_SM)
-                                .color(p.muted),
+                            egui::RichText::new(if is_zh {
+                                "生效区域与独立透明度"
+                            } else {
+                                "Regions & Independent Transparency"
+                            })
+                            .size(TEXT_SM)
+                            .strong()
+                            .color(p.ink),
                         );
-                        if ui
-                            .checkbox(
-                                &mut self.wallpaper.apply_left,
-                                if is_zh { "左侧导航栏" } else { "Left sidebar" },
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.wallpaper.apply_center,
-                                if is_zh { "中间文献列表" } else { "Center list" },
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .checkbox(
-                                &mut self.wallpaper.apply_right,
-                                if is_zh { "右侧工作区" } else { "Right panel" },
-                            )
-                            .changed()
-                        {
-                            changed = true;
-                        }
-                        if ui
-                            .small_button(if is_zh { "全部应用" } else { "All" })
-                            .clicked()
-                        {
-                            self.wallpaper.apply_left = true;
-                            self.wallpaper.apply_center = true;
-                            self.wallpaper.apply_right = true;
-                            changed = true;
-                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if compact_button(ui, p, if is_zh { "全部开启" } else { "Enable All" })
+                                .clicked()
+                            {
+                                self.wallpaper.apply_top = true;
+                                self.wallpaper.apply_left = true;
+                                self.wallpaper.apply_center = true;
+                                self.wallpaper.apply_right = true;
+                                changed = true;
+                            }
+                        });
                     });
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new(if is_zh {"背景透明度"}else{"Background transparency"}).size(TEXT_SM).color(p.muted));
-                    // The preference stores opacity, so old wallpaper settings keep their appearance.
-                    let mut transparency = self.wallpaper.transparency();
-                    ui.spacing_mut().slider_width = (ui.available_width()-62.).clamp(70.,215.);
-                    if ui.add(egui::Slider::new(&mut transparency, 0..=100).suffix("%"))
-                        .on_hover_text(if is_zh {"0% 完全显示背景，100% 隐藏背景"}else{"0% fully visible, 100% hidden"}).changed(){
-                        self.wallpaper.set_transparency(transparency);
-                        changed=true;
+
+                    let regions = [
+                        (
+                            crate::wallpaper::WallpaperRegion::Top,
+                            if is_zh { "顶部栏" } else { "Top bar" },
+                        ),
+                        (
+                            crate::wallpaper::WallpaperRegion::Left,
+                            if is_zh { "左侧栏" } else { "Left sidebar" },
+                        ),
+                        (
+                            crate::wallpaper::WallpaperRegion::Center,
+                            if is_zh { "中间区域" } else { "Center area" },
+                        ),
+                        (
+                            crate::wallpaper::WallpaperRegion::Right,
+                            if is_zh { "右侧栏" } else { "Right panel" },
+                        ),
+                    ];
+                    for (region, label) in regions {
+                        let mut enabled = match region {
+                            crate::wallpaper::WallpaperRegion::Top => self.wallpaper.apply_top,
+                            crate::wallpaper::WallpaperRegion::Left => self.wallpaper.apply_left,
+                            crate::wallpaper::WallpaperRegion::Center => {
+                                self.wallpaper.apply_center
+                            }
+                            crate::wallpaper::WallpaperRegion::Right => self.wallpaper.apply_right,
+                        };
+                        crate::theme::row_centered(ui, 28.0, |ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(72.0, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(label)
+                                            .size(TEXT_SM)
+                                            .color(p.body),
+                                    );
+                                },
+                            );
+                            if crate::theme::toggle_switch(ui, p, &mut enabled).changed() {
+                                match region {
+                                    crate::wallpaper::WallpaperRegion::Top => {
+                                        self.wallpaper.apply_top = enabled;
+                                    }
+                                    crate::wallpaper::WallpaperRegion::Left => {
+                                        self.wallpaper.apply_left = enabled;
+                                    }
+                                    crate::wallpaper::WallpaperRegion::Center => {
+                                        self.wallpaper.apply_center = enabled;
+                                    }
+                                    crate::wallpaper::WallpaperRegion::Right => {
+                                        self.wallpaper.apply_right = enabled;
+                                    }
+                                }
+                                changed = true;
+                            }
+                            if enabled {
+                                let mut tr_pct = self.wallpaper.transparency_for(region);
+                                ui.spacing_mut().slider_width =
+                                    (ui.available_width() - 62.0).clamp(80.0, 210.0);
+                                if ui
+                                    .add(egui::Slider::new(&mut tr_pct, 0..=100).suffix("%"))
+                                    .on_hover_text(if is_zh {
+                                        "0% 完全显示壁纸，100% 完全隐藏"
+                                    } else {
+                                        "0% fully visible, 100% hidden"
+                                    })
+                                    .changed()
+                                {
+                                    self.wallpaper.set_transparency_for(region, tr_pct);
+                                    changed = true;
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(if is_zh { "已关闭" } else { "Off" })
+                                        .size(TEXT_XS)
+                                        .color(p.muted_soft),
+                                );
+                            }
+                        });
+                        ui.add_space(2.0);
                     }
-                    });
                 }
                 if changed {
                     self.save_prefs();
@@ -2007,53 +2060,41 @@ impl PaperApp {
                 );
                 ui.add_space(8.0);
                 let rp = &mut self.reader_prefs;
+                let mut toggle_cell = |ui: &mut egui::Ui, label: &str, val: &mut bool| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if crate::theme::toggle_switch(ui, p, val).changed() {
+                            changed = true;
+                        }
+                        ui.label(egui::RichText::new(label).size(TEXT_SM).color(p.body));
+                    });
+                };
                 egui::Grid::new("reader_menu_toggles")
                     .num_columns(2)
-                    .spacing([28.0, 6.0])
+                    .spacing([28.0, 8.0])
                     .show(ui, |ui| {
-                        changed |= ui
-                            .checkbox(&mut rp.menu_copy, if is_zh { "复制选中文本" } else { "Copy" })
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut rp.menu_translate,
-                                if is_zh {
-                                    "翻译（按上方默认引擎）"
-                                } else {
-                                    "Translate (default engine)"
-                                },
-                            )
-                            .changed();
+                        toggle_cell(ui, if is_zh { "复制选中文本" } else { "Copy" }, &mut rp.menu_copy);
+                        toggle_cell(
+                            ui,
+                            if is_zh {
+                                "翻译（按上方默认引擎）"
+                            } else {
+                                "Translate (default engine)"
+                            },
+                            &mut rp.menu_translate,
+                        );
                         ui.end_row();
 
-                        changed |= ui
-                            .checkbox(
-                                &mut rp.menu_ask_ai,
-                                if is_zh { "引用到 AI" } else { "Quote to AI" },
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut rp.menu_explain,
-                                if is_zh { "AI 解释" } else { "AI Explain" },
-                            )
-                            .changed();
+                        toggle_cell(ui, if is_zh { "引用到 AI" } else { "Quote to AI" }, &mut rp.menu_ask_ai);
+                        toggle_cell(ui, if is_zh { "AI 解释" } else { "AI Explain" }, &mut rp.menu_explain);
                         ui.end_row();
 
-                        changed |= ui
-                            .checkbox(&mut rp.menu_highlight, if is_zh { "高亮" } else { "Highlight" })
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut rp.menu_underline, if is_zh { "下划线" } else { "Underline" })
-                            .changed();
+                        toggle_cell(ui, if is_zh { "高亮" } else { "Highlight" }, &mut rp.menu_highlight);
+                        toggle_cell(ui, if is_zh { "下划线" } else { "Underline" }, &mut rp.menu_underline);
                         ui.end_row();
 
-                        changed |= ui
-                            .checkbox(&mut rp.menu_strikeout, if is_zh { "删除线" } else { "Strikeout" })
-                            .changed();
-                        changed |= ui
-                            .checkbox(&mut rp.menu_note, if is_zh { "便利贴批注" } else { "Sticky Note" })
-                            .changed();
+                        toggle_cell(ui, if is_zh { "删除线" } else { "Strikeout" }, &mut rp.menu_strikeout);
+                        toggle_cell(ui, if is_zh { "便利贴批注" } else { "Sticky Note" }, &mut rp.menu_note);
                         ui.end_row();
                     });
             });

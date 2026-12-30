@@ -9,10 +9,55 @@
 use super::*;
 use crate::collab::community_proto::BlogPost;
 use crate::community::{
-    format_short_time, paint_emoji_picker, search_cn_schools, BlogSubTab, CommunitySettingsTab,
-    CommunityTab, MessageCategory, ProfileTab,
+    format_short_time, paint_emoji_picker, remaining_time_label, search_cn_schools,
+    BlogCategoryFilter, BlogSubTab, CommunitySettingsTab, CommunityTab, MessageCategory,
+    ProfileTab,
 };
 use crate::wallpaper::WallpaperRegion;
+
+fn is_image_attachment(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+            )
+        })
+}
+
+fn paint_blog_category_pill(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    category: &str,
+    expires_at: Option<&str>,
+) {
+    match category {
+        "urgent" => {
+            let (fr, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+            paint_icon(ui.painter(), fr, Icon::Flame, p.error);
+            let lbl = match expires_at {
+                Some(exp) => format!("加急 · {}", remaining_time_label(exp)),
+                None => "加急".into(),
+            };
+            crate::theme::status_pill(ui, &lbl, p.error, p.error_tint, p.error);
+        }
+        "help" => {
+            crate::theme::status_pill(ui, "求助", p.warning, p.warning_tint, p.warning);
+        }
+        "reading" => {
+            crate::theme::status_pill(
+                ui,
+                "精读",
+                p.accent_teal,
+                p.accent_teal_tint,
+                p.accent_teal,
+            );
+        }
+        _ => {}
+    }
+}
 
 fn trunc_chars(s: &str, max: usize) -> String {
     if s.chars().count() > max {
@@ -41,6 +86,7 @@ impl PaperApp {
         is_zh: bool,
     ) {
         self.draw_detached_blog_windows(ctx, is_zh);
+        self.draw_detached_profile_windows(ctx, is_zh);
         if !self.community.open {
             return;
         }
@@ -48,6 +94,8 @@ impl PaperApp {
         let uid_poll = self.identity.user_id.clone();
         self.community.poll_pool_enrich(&uid_poll);
         self.community.poll_and_settle_theme_proposals(&uid_poll);
+        self.community.poll_expired_urgent_posts(&uid_poll);
+        self.community.poll_github_import();
 
         let vp_id = egui::ViewportId::from_hash_of("foliolab_public_community_window");
         let title = if is_zh {
@@ -90,7 +138,11 @@ impl PaperApp {
                 self.community.open_frames = 0;
                 return;
             }
+            crate::win_hooks::sync_window_and_flush_emojis(child);
             crate::theme::handle_window_resize_edges(child);
+            if child.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+                self.community.show_settings_modal = !self.community.show_settings_modal;
+            }
 
             self.community.open_frames = self.community.open_frames.saturating_add(1);
             if self.community.open_frames >= 4 {
@@ -117,24 +169,38 @@ impl PaperApp {
                 child.request_repaint_after(Duration::from_millis(120));
             }
 
-            // 1. Unified Frameless Titlebar + Top Toolbar (100% Main Window Image #4 match; NO duplicate Settings button!)
+            // 1. Unified Frameless Titlebar + Top Toolbar with Topbar Wallpaper support (Image #1)
+            let top_wp = self.wallpaper.is_active_on(WallpaperRegion::Top);
+            let mut search_anchor_rect: Option<egui::Rect> = None;
             egui::TopBottomPanel::top("community_topbar")
                 .exact_height(42.0)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
-                        .fill(cp.sidebar)
+                        .fill(if top_wp { cp.canvas } else { cp.sidebar })
                         .inner_margin(egui::Margin::symmetric(12, 7)),
                 )
                 .show(child, |ui| {
                     let bar_rect = ui.max_rect().expand2(egui::vec2(12.0, 7.0));
+                    let tp = if top_wp {
+                        self.wallpaper.paint_on_region(
+                            child,
+                            ui.painter(),
+                            bar_rect,
+                            WallpaperRegion::Top,
+                            &cp,
+                            dark,
+                        );
+                        crate::theme::apply_wallpaper_panel_visuals(ui, &cp, dark)
+                    } else {
+                        cp
+                    };
                     crate::theme::titlebar_drag_behavior(child, bar_rect, ui);
 
-                    // Subtle bottom hairline divider (matching Main Window light & dark modes — zero stark black border!)
                     ui.painter().hline(
                         bar_rect.x_range(),
                         bar_rect.bottom(),
-                        egui::Stroke::new(1.0_f32, cp.hairline_soft),
+                        egui::Stroke::new(1.0_f32, tp.hairline_soft),
                     );
 
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -148,7 +214,7 @@ impl PaperApp {
                             ui.painter(),
                             egui::Rect::from_center_size(logo_r.center(), egui::vec2(18.0, 18.0)),
                             Icon::Logo,
-                            cp.primary,
+                            tp.primary,
                         );
                         if icon_button(
                             ui,
@@ -156,11 +222,11 @@ impl PaperApp {
                                 open: !self.community.sidebar_collapsed,
                             },
                             if self.community.sidebar_collapsed {
-                                cp.muted
+                                tp.muted
                             } else {
-                                cp.ink
+                                tp.ink
                             },
-                            cp.surface_card,
+                            tp.surface_card,
                             None,
                             28.0,
                         )
@@ -170,14 +236,23 @@ impl PaperApp {
                             self.community.sidebar_collapsed = !self.community.sidebar_collapsed;
                         }
 
-                        // Collapsible Search button (identical to Main Window)
+                        // Collapsible Search button + 3,240-school typeahead strictly during search
+                        let before_search = ui.next_widget_position();
                         Self::search_field(
                             ui,
-                            &cp,
+                            &tp,
                             &mut self.community.global_search,
                             &mut self.community.search_expanded,
-                            if is_zh { "搜索文库、文献或博客" } else { "Search" },
+                            if is_zh { "搜索文库、高校、文献或博客" } else { "Search" },
                         );
+                        if self.community.search_expanded
+                            && !self.community.global_search.trim().is_empty()
+                        {
+                            search_anchor_rect = Some(egui::Rect::from_min_size(
+                                egui::pos2(before_search.x + 32.0, bar_rect.bottom() + 2.0),
+                                egui::vec2(260.0, 28.0),
+                            ));
+                        }
 
                         // Right-aligned Bilibili shortcuts + Theme + Frameless Window Controls (NO duplicate Settings icon!)
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -310,7 +385,8 @@ impl PaperApp {
                                         (
                                             MessageCategory::System,
                                             "系统消息",
-                                            self.community.unread_count_by_kind("system"),
+                                            self.community.unread_count_by_kind("system")
+                                                + self.community.unread_count_by_kind("urgent"),
                                         ),
                                         (
                                             MessageCategory::DirectMessages,
@@ -340,12 +416,234 @@ impl PaperApp {
                     });
                 });
 
-            // 2. Left Rail (DECLARED BEFORE any bottom toast so toast NEVER intrudes into left sidebar!)
+            // 2. Unified 32px Main-Window-Style Bottom Bar (Image #6, #7, #8)
+            // Left segment = compact 20px avatar + nickname + pure gear icon (NO text, NO top divider line!);
+            // Right segment = subtle status dot pill toast (strictly inside content area, NEVER intruding into sidebar!).
+            let left_rail_w = if self.community.sidebar_collapsed {
+                0.0
+            } else {
+                self.community.rail_width.clamp(168.0, 320.0)
+            };
+            egui::TopBottomPanel::bottom("community_unified_status_bar")
+                .exact_height(32.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(cp.sidebar)
+                        .inner_margin(egui::Margin::ZERO),
+                )
+                .show(child, |ui| {
+                    let full_r = ui.max_rect();
+                    ui.painter().hline(
+                        full_r.x_range(),
+                        full_r.top(),
+                        egui::Stroke::new(1.0_f32, cp.hairline_soft),
+                    );
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.set_height(32.0);
+                        ui.spacing_mut().item_spacing.x = 0.0;
+
+                        // Left segment: User avatar (20px) + nickname + icon-only Settings gear
+                        let seg_w = if left_rail_w > 0.0 {
+                            left_rail_w
+                        } else {
+                            152.0
+                        };
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(seg_w, 32.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add_space(10.0);
+                                let profile_active = self.community.tab == CommunityTab::Profile
+                                    && self.community.viewing_user_name.is_none();
+                                let acct_w = (seg_w - 50.0).max(70.0);
+                                let (rect, resp) = ui.allocate_exact_size(
+                                    egui::vec2(acct_w, 26.0),
+                                    egui::Sense::click(),
+                                );
+                                if ui.is_rect_visible(rect) {
+                                    let bg = if profile_active {
+                                        cp.primary_tint
+                                    } else if resp.hovered() {
+                                        cp.surface_card
+                                    } else {
+                                        egui::Color32::TRANSPARENT
+                                    };
+                                    if bg != egui::Color32::TRANSPARENT {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            egui::CornerRadius::same(7),
+                                            bg,
+                                        );
+                                    }
+                                    let av = egui::Rect::from_center_size(
+                                        egui::pos2(rect.left() + 13.0, rect.center().y),
+                                        egui::vec2(20.0, 20.0),
+                                    );
+                                    self.ensure_avatar_texture(child);
+                                    if let Some(tex) = &self.avatar_texture {
+                                        ui.painter().image(
+                                            tex.id(),
+                                            av,
+                                            egui::Rect::from_min_max(
+                                                egui::pos2(0.0, 0.0),
+                                                egui::pos2(1.0, 1.0),
+                                            ),
+                                            egui::Color32::WHITE,
+                                        );
+                                    } else {
+                                        ui.painter().circle_filled(
+                                            av.center(),
+                                            9.5,
+                                            parse_hex_color(&self.identity.user_color),
+                                        );
+                                        let ch = self
+                                            .identity
+                                            .user_name
+                                            .chars()
+                                            .next()
+                                            .unwrap_or('U')
+                                            .to_uppercase()
+                                            .to_string();
+                                        ui.painter().text(
+                                            av.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            ch,
+                                            egui::FontId::proportional(10.0),
+                                            egui::Color32::WHITE,
+                                        );
+                                    }
+                                    let name_clip = egui::Rect::from_min_max(
+                                        egui::pos2(rect.left() + 28.0, rect.top()),
+                                        egui::pos2(rect.right() - 4.0, rect.bottom()),
+                                    );
+                                    let galley = ui.painter().layout_no_wrap(
+                                        self.identity.user_name.clone(),
+                                        egui::FontId::proportional(TEXT_SM),
+                                        if profile_active { cp.ink } else { cp.body },
+                                    );
+                                    ui.painter().with_clip_rect(name_clip).galley(
+                                        egui::pos2(
+                                            rect.left() + 28.0,
+                                            rect.center().y - galley.size().y * 0.5,
+                                        ),
+                                        galley,
+                                        if profile_active { cp.ink } else { cp.body },
+                                    );
+                                }
+                                if resp.on_hover_text("个人主页与资料").clicked() {
+                                    self.community.viewing_user_name = None;
+                                    self.community.profile_preview_mode = false;
+                                    self.community.profile_tab = ProfileTab::Overview;
+                                    self.community.tab = CommunityTab::Profile;
+                                }
+
+                                // Pure icon-only Settings button (Image #6: gear icon only, no text!)
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(6.0);
+                                        if icon_button(
+                                            ui,
+                                            Icon::Settings,
+                                            if self.community.show_settings_modal {
+                                                cp.primary
+                                            } else {
+                                                cp.muted
+                                            },
+                                            cp.surface_card,
+                                            self.community
+                                                .show_settings_modal
+                                                .then_some(cp.primary_tint),
+                                            26.0,
+                                        )
+                                        .on_hover_text("设置 (Ctrl+,)")
+                                        .clicked()
+                                        {
+                                            self.community.show_settings_modal = true;
+                                        }
+                                    },
+                                );
+                            },
+                        );
+
+                        // Vertical hairline continuing the left rail seamlessly
+                        let (sep_r, _) =
+                            ui.allocate_exact_size(egui::vec2(1.0, 32.0), egui::Sense::hover());
+                        ui.painter().line_segment(
+                            [sep_r.center_top(), sep_r.center_bottom()],
+                            egui::Stroke::new(1.0_f32, cp.hairline_soft),
+                        );
+
+                        // Right segment: Main-Window-style subtle status dot pill (Image #8)
+                        ui.add_space(12.0);
+                        if let Some((ok, msg)) = self.community.feedback.clone() {
+                            let (dot_col, fg, bg) = if ok {
+                                (cp.success, cp.success, cp.success_tint)
+                            } else {
+                                (cp.error, cp.error, cp.error_tint)
+                            };
+                            let max_msg_w = (ui.available_width() - 34.0).max(120.0);
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::symmetric(8, 2))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(max_msg_w);
+                                    ui.horizontal(|ui| {
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(7.0, 7.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot.center(), 3.0, dot_col);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&msg)
+                                                    .size(TEXT_SM)
+                                                    .color(fg),
+                                            )
+                                            .truncate(),
+                                        );
+                                    });
+                                });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(10.0);
+                                    if ui.small_button("×").clicked() {
+                                        self.community.feedback = None;
+                                        self.community.feedback_expires_at = None;
+                                    }
+                                },
+                            );
+                            child.request_repaint_after(Duration::from_millis(300));
+                        } else {
+                            let status_txt = format!(
+                                "{} 个公开文库 · {} 个讨论组 · {} 篇博客",
+                                self.community.pools.len(),
+                                self.groups.len(),
+                                self.community
+                                    .posts
+                                    .iter()
+                                    .filter(|x| x.visibility != "draft")
+                                    .count()
+                            );
+                            ui.label(
+                                egui::RichText::new(status_txt)
+                                    .size(TEXT_XS)
+                                    .color(cp.muted_soft),
+                            );
+                        }
+                    });
+                });
+
+            // 3. Draggable Resizable Left Rail (Image #14) with 讨论组 integrated!
             if !self.community.sidebar_collapsed {
                 let left_wp = self.wallpaper.is_active_on(WallpaperRegion::Left);
-                egui::SidePanel::left("community_rail")
-                    .resizable(false)
-                    .exact_width(210.0)
+                let rail_resp = egui::SidePanel::left("community_rail")
+                    .resizable(true)
+                    .default_width(self.community.rail_width.clamp(168.0, 320.0))
+                    .width_range(168.0..=320.0)
                     .show_separator_line(false)
                     .frame(
                         egui::Frame::NONE
@@ -367,136 +665,13 @@ impl PaperApp {
                         } else {
                             cp
                         };
-                        // Crisp 1px vertical hairline on right edge (no stark black border in light mode!)
                         ui.painter().vline(
                             rail_rect.right(),
                             rail_rect.y_range(),
                             egui::Stroke::new(1.0_f32, rp.hairline_soft),
                         );
 
-                        // Bottom Footer: Account + Settings on the SAME ROW (Image #2 fix!)
-                        egui::TopBottomPanel::bottom("community_rail_footer")
-                            .show_separator_line(false)
-                            .frame(
-                                egui::Frame::NONE
-                                    .fill(egui::Color32::TRANSPARENT)
-                                    .inner_margin(egui::Margin::ZERO),
-                            )
-                            .show_inside(ui, |ui| {
-                                ui.separator();
-                                ui.add_space(6.0);
-                                crate::theme::row_centered(ui, 36.0, |ui| {
-                                    let profile_active = self.community.tab == CommunityTab::Profile
-                                        && self.community.viewing_user_name.is_none();
-                                    let account_w = (ui.available_width() - 36.0).max(110.0);
-                                    let (rect, resp) = ui.allocate_exact_size(
-                                        egui::vec2(account_w, 34.0),
-                                        egui::Sense::click(),
-                                    );
-                                    if ui.is_rect_visible(rect) {
-                                        let bg = if profile_active {
-                                            rp.primary_tint
-                                        } else if resp.hovered() {
-                                            rp.surface_card
-                                        } else {
-                                            egui::Color32::TRANSPARENT
-                                        };
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            egui::CornerRadius::same(RADIUS_MD),
-                                            bg,
-                                        );
-                                        let av = egui::Rect::from_center_size(
-                                            egui::pos2(rect.left() + 16.0, rect.center().y),
-                                            egui::vec2(24.0, 24.0),
-                                        );
-                                        self.ensure_avatar_texture(child);
-                                        if let Some(tex) = &self.avatar_texture {
-                                            ui.painter().image(
-                                                tex.id(),
-                                                av,
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                egui::Color32::WHITE,
-                                            );
-                                        } else {
-                                            ui.painter().circle_filled(
-                                                av.center(),
-                                                11.0,
-                                                parse_hex_color(&self.identity.user_color),
-                                            );
-                                            let ch = self
-                                                .identity
-                                                .user_name
-                                                .chars()
-                                                .next()
-                                                .unwrap_or('U')
-                                                .to_uppercase()
-                                                .to_string();
-                                            ui.painter().text(
-                                                av.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                ch,
-                                                egui::FontId::proportional(11.0),
-                                                egui::Color32::WHITE,
-                                            );
-                                        }
-                                        let name_clip = egui::Rect::from_min_max(
-                                            egui::pos2(rect.left() + 34.0, rect.top()),
-                                            egui::pos2(rect.right() - 6.0, rect.bottom()),
-                                        );
-                                        let galley = ui.painter().layout_no_wrap(
-                                            self.identity.user_name.clone(),
-                                            egui::FontId::proportional(TEXT_BASE),
-                                            if profile_active { rp.ink } else { rp.body },
-                                        );
-                                        ui.painter().with_clip_rect(name_clip).galley(
-                                            egui::pos2(
-                                                rect.left() + 34.0,
-                                                rect.center().y - galley.size().y * 0.5,
-                                            ),
-                                            galley,
-                                            if profile_active { rp.ink } else { rp.body },
-                                        );
-                                    }
-                                    if resp.on_hover_text("个人主页与资料").clicked() {
-                                        self.community.viewing_user_name = None;
-                                        self.community.profile_preview_mode = false;
-                                        self.community.profile_tab = ProfileTab::Overview;
-                                        self.community.tab = CommunityTab::Profile;
-                                    }
-
-                                    // Same-row Settings button right next to Account!
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if icon_button(
-                                                ui,
-                                                Icon::Settings,
-                                                if self.community.show_settings_modal {
-                                                    rp.primary
-                                                } else {
-                                                    rp.muted
-                                                },
-                                                rp.surface_card,
-                                                self.community
-                                                    .show_settings_modal
-                                                    .then_some(rp.primary_tint),
-                                                30.0,
-                                            )
-                                            .on_hover_text("设置（外观壁纸 · 高校认证 · 消息）")
-                                            .clicked()
-                                            {
-                                                self.community.show_settings_modal = true;
-                                            }
-                                        },
-                                    );
-                                });
-                            });
-
-                        // Main nav items
+                        // Main nav items: 公开文库池 / 讨论组 / 博客 / 消息中心
                         let total_unread = self.community.total_unread_count();
                         let nav_items = [
                             (
@@ -504,6 +679,12 @@ impl PaperApp {
                                 Icon::Folder,
                                 if is_zh { "公开文库池" } else { "Public Pools" },
                                 Some(self.community.pools.len()),
+                            ),
+                            (
+                                CommunityTab::Discussions,
+                                Icon::Group,
+                                if is_zh { "讨论组" } else { "Discussions" },
+                                Some(self.groups.len()),
                             ),
                             (
                                 CommunityTab::Blog,
@@ -540,84 +721,106 @@ impl PaperApp {
                             ui.add_space(4.0);
                         }
                     });
+                let actual_w = rail_resp.response.rect.width().clamp(168.0, 320.0);
+                if (actual_w - self.community.rail_width).abs() > 1.0 {
+                    self.community.rail_width = actual_w;
+                    self.community.save_layout_prefs();
+                }
             }
 
-            // 3. Bottom Toast STRICTLY in the right content area (AFTER SidePanel::left — Image #3 fix!)
-            if let Some((ok, msg)) = self.community.feedback.clone() {
-                let (fg, bg, stroke) = if ok {
-                    (cp.success, cp.success_tint, cp.success)
-                } else {
-                    (cp.error, cp.error_tint, cp.error)
-                };
-                egui::TopBottomPanel::bottom("community_content_toast")
-                    .show_separator_line(false)
+            // 4. Main Content Area (Discussions uses viewport-level group panels directly; other tabs share CentralPanel)
+            if self.community.tab == CommunityTab::Discussions {
+                self.community_discussions_view(child, &cp, dark, is_zh);
+            } else {
+                let center_wp = self.wallpaper.is_active_on(WallpaperRegion::Center);
+                egui::CentralPanel::default()
                     .frame(
                         egui::Frame::NONE
-                            .fill(bg)
-                            .stroke(egui::Stroke::new(1.0_f32, stroke))
-                            .inner_margin(egui::Margin::symmetric(16, 6)),
+                            .fill(cp.canvas)
+                            .inner_margin(egui::Margin::symmetric(22, 16)),
                     )
                     .show(child, |ui| {
-                        crate::theme::row_centered(ui, 22.0, |ui| {
-                            ui.label(egui::RichText::new(&msg).size(TEXT_SM).color(fg));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("×").clicked() {
-                                        self.community.feedback = None;
-                                        self.community.feedback_expires_at = None;
-                                    }
-                                },
+                        let content_rect = ui.max_rect().expand2(egui::vec2(22.0, 16.0));
+                        let mp = if center_wp {
+                            self.wallpaper.paint_on_region(
+                                child,
+                                ui.painter(),
+                                content_rect,
+                                WallpaperRegion::Center,
+                                &cp,
+                                dark,
                             );
-                        });
+                            crate::theme::apply_wallpaper_panel_visuals(ui, &cp, dark)
+                        } else {
+                            cp
+                        };
+
+                        match self.community.tab {
+                            CommunityTab::Pools => self.community_pools_view(child, ui, &mp, is_zh),
+                            CommunityTab::Discussions => {}
+                            CommunityTab::Blog => self.community_blog_view(child, ui, &mp, is_zh),
+                            CommunityTab::Messages => {
+                                self.community_messages_view(child, ui, &mp, is_zh)
+                            }
+                            CommunityTab::Profile => {
+                                self.community_profile_view(child, ui, &mp, is_zh)
+                            }
+                            CommunityTab::Bookmarks => self.community_bookmarks_view(ui, &mp),
+                            CommunityTab::History => self.community_history_view(ui, &mp),
+                        }
                     });
-                child.request_repaint_after(Duration::from_millis(300));
             }
 
-            // 4. Main Content Area with full Wallpaper & Frosted Glass Engine (Image #4 & #8 unified!)
-            let center_wp = self.wallpaper.is_active_on(WallpaperRegion::Center);
-            egui::CentralPanel::default()
-                .frame(
-                    egui::Frame::NONE
-                        .fill(cp.canvas)
-                        .inner_margin(egui::Margin::symmetric(22, 16)),
-                )
-                .show(child, |ui| {
-                    let content_rect = ui.max_rect().expand2(egui::vec2(22.0, 16.0));
-                    let mp = if center_wp {
-                        self.wallpaper.paint_on_region(
-                            child,
-                            ui.painter(),
-                            content_rect,
-                            WallpaperRegion::Center,
-                            &cp,
-                            dark,
-                        );
-                        crate::theme::apply_wallpaper_panel_visuals(ui, &cp, dark)
-                    } else {
-                        cp
-                    };
+            // 5. Floating 3,240-school typeahead strictly while searching in topbar
+            if let Some(anchor) = search_anchor_rect {
+                let hits = search_cn_schools(&self.community.global_search, 6);
+                let exact = hits
+                    .iter()
+                    .any(|(n, _)| *n == self.community.global_search.trim());
+                if !hits.is_empty() && !exact {
+                    egui::Area::new(egui::Id::new("community_search_school_popup"))
+                        .order(egui::Order::Tooltip)
+                        .fixed_pos(anchor.min)
+                        .show(child, |ui| {
+                            egui::Frame::popup(ui.style())
+                                .fill(cp.canvas)
+                                .stroke(egui::Stroke::new(1.0_f32, cp.hairline))
+                                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                                .inner_margin(egui::Margin::same(6))
+                                .show(ui, |ui| {
+                                    ui.set_min_width(250.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("匹配高校（点击筛选）")
+                                                .size(10.5)
+                                                .color(cp.muted_soft),
+                                        );
+                                        ui.add_space(3.0);
+                                        for (school, city) in hits {
+                                            if crate::theme::ctx_menu_item(
+                                                ui,
+                                                &cp,
+                                                school,
+                                                Some(city),
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.community.global_search = school.to_owned();
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                }
+            }
 
-                    match self.community.tab {
-                        CommunityTab::Pools => self.community_pools_view(child, ui, &mp, is_zh),
-                        CommunityTab::Blog => self.community_blog_view(child, ui, &mp, is_zh),
-                        CommunityTab::Messages => {
-                            self.community_messages_view(child, ui, &mp, is_zh)
-                        }
-                        CommunityTab::Profile => {
-                            self.community_profile_view(child, ui, &mp, is_zh)
-                        }
-                        CommunityTab::Bookmarks => self.community_bookmarks_view(ui, &mp),
-                        CommunityTab::History => self.community_history_view(ui, &mp),
-                    }
-                });
-
-            // 5. Unified Image #5 Centered Rounded Two-Column Settings Modal
+            // 6. Unified Image #5 Centered Rounded Two-Column Settings Modal
             if self.community.show_settings_modal {
                 self.draw_community_settings_modal(child, &cp, is_zh);
             }
 
-            // 6. Publish Settings Modal for Blog
+            // 7. Publish Settings Modal for Blog
             if self.community.show_publish_modal {
                 self.community_publish_modal(child, &cp);
             }
@@ -977,10 +1180,14 @@ impl PaperApp {
                 .with_min_inner_size([560.0, 420.0]);
             let mut still_open = true;
             ctx.show_viewport_immediate(vp_id, builder, |child, _| {
-                if child.input(|i| i.viewport().close_requested()) {
+                if child.input(|i| i.viewport().close_requested())
+                    || (!child.wants_keyboard_input()
+                        && child.input(|i| i.key_pressed(egui::Key::Escape)))
+                {
                     still_open = false;
                     return;
                 }
+                crate::win_hooks::sync_window_and_flush_emojis(child);
                 crate::theme::handle_window_resize_edges(child);
                 let cp = ThemePalette::for_mode_with_accent(dark, accent);
                 egui::TopBottomPanel::top(egui::Id::new(("detached_blog_tb", &post.id)))
@@ -1026,12 +1233,20 @@ impl PaperApp {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        egui::RichText::new(&post.title)
-                                            .size(21.0)
-                                            .strong()
-                                            .color(cp.ink),
-                                    );
+                                    crate::theme::row_centered(ui, 28.0, |ui| {
+                                        paint_blog_category_pill(
+                                            ui,
+                                            &cp,
+                                            &post.category,
+                                            post.expires_at.as_deref(),
+                                        );
+                                        ui.label(
+                                            egui::RichText::new(&post.title)
+                                                .size(21.0)
+                                                .strong()
+                                                .color(cp.ink),
+                                        );
+                                    });
                                     ui.add_space(6.0);
                                     crate::theme::row_centered(ui, 22.0, |ui| {
                                         ui.label(
@@ -1040,6 +1255,7 @@ impl PaperApp {
                                                 .strong()
                                                 .color(cp.body),
                                         );
+                                        crate::theme::paint_role_badge(ui, &cp, &post.author_role);
                                         if !post.author_university.is_empty() {
                                             let ucol = if post.author_edu_verified {
                                                 cp.primary
@@ -1062,10 +1278,12 @@ impl PaperApp {
                                     ui.separator();
                                     ui.add_space(12.0);
                                     if post.is_markdown {
-                                        crate::theme::render_markdown_notes(
+                                        crate::theme::render_markdown_rich(
+                                            child,
                                             ui,
                                             &cp,
                                             &post.content_md,
+                                            Some(&mut self.community.media_cache),
                                         );
                                     } else {
                                         ui.add(
@@ -1076,6 +1294,27 @@ impl PaperApp {
                                             )
                                             .wrap(),
                                         );
+                                    }
+                                    if !post.attachments.trim().is_empty() {
+                                        ui.add_space(10.0);
+                                        for att in post.attachments.lines().filter(|s| !s.is_empty())
+                                        {
+                                            if is_image_attachment(att) {
+                                                let max_w = ui.available_width().clamp(160.0, 560.0);
+                                                self.community.media_cache.paint_media(
+                                                    child, ui, att, max_w, 340.0,
+                                                );
+                                                ui.add_space(6.0);
+                                            } else {
+                                                let name = Path::new(att)
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or(att);
+                                                if compact_button(ui, &cp, name).clicked() {
+                                                    let _ = open::that(att);
+                                                }
+                                            }
+                                        }
                                     }
                                     let _ = is_zh;
                                 });
@@ -1089,7 +1328,141 @@ impl PaperApp {
         self.community.detached_post_ids = keep;
     }
 
-    /// Publish Settings Modal before finalizing a blog post (using `aligned_dropdown`, zero ComboBox drop!).
+    /// Standalone OS windows for viewing other users' profiles (Image #16: never disrupts current view; Esc closes fast!).
+    fn draw_detached_profile_windows(&mut self, ctx: &egui::Context, is_zh: bool) {
+        if self.community.detached_profile_users.is_empty() {
+            return;
+        }
+        let dark = self.dark_mode;
+        let accent = self.accent_preset;
+        let mut keep = Vec::new();
+        for mut target in std::mem::take(&mut self.community.detached_profile_users) {
+            let vp_id = egui::ViewportId::from_hash_of((
+                "foliolab_user_profile",
+                target.user_id.as_deref().unwrap_or(""),
+                &target.display_name,
+            ));
+            let builder = egui::ViewportBuilder::default()
+                .with_title(format!("{} · 个人主页", target.display_name))
+                .with_decorations(false)
+                .with_inner_size([840.0, 680.0])
+                .with_min_inner_size([560.0, 440.0]);
+            let mut still_open = true;
+            ctx.show_viewport_immediate(vp_id, builder, |child, _| {
+                if child.input(|i| i.viewport().close_requested())
+                    || child.input(|i| i.key_pressed(egui::Key::Escape))
+                {
+                    still_open = false;
+                    return;
+                }
+                crate::win_hooks::sync_window_and_flush_emojis(child);
+                crate::theme::handle_window_resize_edges(child);
+                let cp = if target.open_frames == 0 {
+                    apply_theme_with_accent(child, dark, accent)
+                } else {
+                    ThemePalette::for_mode_with_accent(dark, accent)
+                };
+                target.open_frames = target.open_frames.saturating_add(1);
+
+                let top_wp = self.wallpaper.is_active_on(WallpaperRegion::Top);
+                egui::TopBottomPanel::top(egui::Id::new((
+                    "detached_profile_tb",
+                    &target.display_name,
+                )))
+                .exact_height(40.0)
+                .show_separator_line(false)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(if top_wp { cp.canvas } else { cp.sidebar })
+                        .inner_margin(egui::Margin::symmetric(14, 6)),
+                )
+                .show(child, |ui| {
+                    let bar_rect = ui.max_rect().expand2(egui::vec2(14.0, 6.0));
+                    let tp = if top_wp {
+                        self.wallpaper.paint_on_region(
+                            child,
+                            ui.painter(),
+                            bar_rect,
+                            WallpaperRegion::Top,
+                            &cp,
+                            dark,
+                        );
+                        crate::theme::apply_wallpaper_panel_visuals(ui, &cp, dark)
+                    } else {
+                        cp
+                    };
+                    crate::theme::titlebar_drag_behavior(child, bar_rect, ui);
+                    ui.painter().hline(
+                        bar_rect.x_range(),
+                        bar_rect.bottom(),
+                        egui::Stroke::new(1.0_f32, tp.hairline_soft),
+                    );
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} · 学术主页", target.display_name))
+                                .size(TEXT_SM)
+                                .strong()
+                                .color(tp.ink),
+                        );
+                        ui.label(
+                            egui::RichText::new("Esc 快速关闭")
+                                .size(10.5)
+                                .color(tp.muted_soft),
+                        );
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                crate::theme::window_controls(ui, child, &tp);
+                            },
+                        );
+                    });
+                });
+
+                let center_wp = self.wallpaper.is_active_on(WallpaperRegion::Center);
+                egui::CentralPanel::default()
+                    .frame(
+                        egui::Frame::NONE
+                            .fill(cp.canvas)
+                            .inner_margin(egui::Margin::symmetric(22, 16)),
+                    )
+                    .show(child, |ui| {
+                        let content_rect = ui.max_rect().expand2(egui::vec2(22.0, 16.0));
+                        let mp = if center_wp {
+                            self.wallpaper.paint_on_region(
+                                child,
+                                ui.painter(),
+                                content_rect,
+                                WallpaperRegion::Center,
+                                &cp,
+                                dark,
+                            );
+                            crate::theme::apply_wallpaper_panel_visuals(ui, &cp, dark)
+                        } else {
+                            cp
+                        };
+                        self.draw_profile_content(
+                            child,
+                            ui,
+                            &mp,
+                            is_zh,
+                            target.user_id.as_deref(),
+                            Some(&target.display_name),
+                            true,
+                        );
+                    });
+            });
+            if still_open {
+                keep.push(target);
+            }
+        }
+        self.community.detached_profile_users = keep;
+    }
+
+    /// Publish Settings Modal before finalizing a blog post:
+    /// - Clean layout (NO redundant horizontal lines — Image #3)
+    /// - Pixel-aligned `推荐` tags (`row_centered`)
+    /// - Blog Categories (`普通 / 精读 / 求助 / 加急`) + Urgent Deadline (`1天 / 3天 / 7天 / 自定义 <= 15天`)
+    /// - Pool + Subfolder secondary binding (`Image #13`).
     fn community_publish_modal(&mut self, ctx: &egui::Context, p: &ThemePalette) {
         let mut open = self.community.show_publish_modal
             && !ctx.input(|i| i.key_pressed(egui::Key::Escape));
@@ -1102,20 +1475,128 @@ impl PaperApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.set_width(460.0);
+                ui.set_width(488.0);
                 ui.vertical(|ui| {
-                    ui.separator();
-                    ui.add_space(10.0);
+                    ui.add_space(6.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("话题标签");
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("博客属性");
+                            },
+                        );
+                        for (val, lbl) in [
+                            ("normal", "普通"),
+                            ("reading", "精读"),
+                            ("help", "求助"),
+                            ("urgent", "加急"),
+                        ] {
+                            if ui
+                                .selectable_label(self.community.new_post_category == val, lbl)
+                                .clicked()
+                            {
+                                self.community.new_post_category = val.to_owned();
+                            }
+                        }
+                    });
+
+                    if self.community.new_post_category == "urgent" {
+                        ui.add_space(6.0);
+                        crate::theme::row_centered(ui, 28.0, |ui| {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(64.0, 22.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new("截止时间")
+                                            .size(TEXT_SM)
+                                            .color(p.error),
+                                    );
+                                },
+                            );
+                            for (idx, lbl) in [(0u8, "1天"), (1, "3天"), (2, "7天"), (3, "自定义")] {
+                                if ui
+                                    .selectable_label(
+                                        self.community.new_post_deadline_preset == idx,
+                                        lbl,
+                                    )
+                                    .clicked()
+                                {
+                                    self.community.new_post_deadline_preset = idx;
+                                }
+                            }
+                        });
+                        if self.community.new_post_deadline_preset == 3 {
+                            ui.add_space(4.0);
+                            crate::theme::row_centered(ui, 28.0, |ui| {
+                                ui.add_space(64.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(
+                                        &mut self.community.new_post_custom_deadline_val,
+                                    )
+                                    .desired_width(72.0),
+                                );
+                                if ui
+                                    .selectable_label(
+                                        !self.community.new_post_custom_deadline_is_days,
+                                        "小时",
+                                    )
+                                    .clicked()
+                                {
+                                    self.community.new_post_custom_deadline_is_days = false;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        self.community.new_post_custom_deadline_is_days,
+                                        "天",
+                                    )
+                                    .clicked()
+                                {
+                                    self.community.new_post_custom_deadline_is_days = true;
+                                }
+                                ui.label(
+                                    egui::RichText::new("最长 15 天")
+                                        .size(TEXT_XS)
+                                        .color(p.muted_soft),
+                                );
+                            });
+                        }
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(64.0);
+                            ui.label(
+                                egui::RichText::new("发布时将广播提醒所有开启通知的用户，到期自动删除")
+                                    .size(TEXT_XS)
+                                    .color(p.muted),
+                            );
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("话题标签");
+                            },
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.new_post_tags)
-                                .desired_width(340.0),
+                                .desired_width(388.0),
                         );
                     });
                     ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(egui::RichText::new("推荐").size(TEXT_XS).color(p.muted));
+                    crate::theme::row_centered(ui, 28.0, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label(egui::RichText::new("推荐").size(TEXT_XS).color(p.muted));
+                            },
+                        );
+                        ui.spacing_mut().item_spacing.x = 5.0;
                         for tag in ["论文精读", "复现心得", "方法讨论", "工具分享", "组会笔记"] {
                             if compact_button(ui, p, &format!("#{tag}")).clicked() {
                                 if !self.community.new_post_tags.contains(tag) {
@@ -1127,9 +1608,15 @@ impl PaperApp {
                             }
                         }
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("关联文库");
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("关联文库");
+                            },
+                        );
                         let selected_label = self
                             .community
                             .new_post_pool_id
@@ -1142,13 +1629,15 @@ impl PaperApp {
                             ui,
                             p,
                             "publish_pool_bind",
-                            300.0,
+                            190.0,
                             &selected_label,
                             |ui| {
                                 if crate::theme::ctx_menu_item(ui, p, "不关联文库池", None, true)
                                     .clicked()
                                 {
                                     self.community.new_post_pool_id = None;
+                                    self.community.new_post_folder_id = None;
+                                    self.community.new_post_folder_name.clear();
                                     self.community.new_post_ref_paper_title.clear();
                                     ui.memory_mut(|m| m.close_popup());
                                 }
@@ -1159,24 +1648,90 @@ impl PaperApp {
                                     if crate::theme::ctx_menu_item(ui, p, &pl.title, None, true)
                                         .clicked()
                                     {
+                                        if self.community.new_post_pool_id.as_deref()
+                                            != Some(&pl.id)
+                                        {
+                                            self.community.new_post_folder_id = None;
+                                            self.community.new_post_folder_name.clear();
+                                        }
                                         self.community.new_post_pool_id = Some(pl.id.clone());
                                         ui.memory_mut(|m| m.close_popup());
                                     }
                                 }
                             },
                         );
+
+                        if let Some(pid) = self.community.new_post_pool_id.clone() {
+                            let folders: Vec<_> = self
+                                .community
+                                .all_pool_folders
+                                .iter()
+                                .filter(|f| f.pool_id == pid)
+                                .cloned()
+                                .collect();
+                            if !folders.is_empty() {
+                                let cur_folder_lbl = self
+                                    .community
+                                    .new_post_folder_id
+                                    .as_deref()
+                                    .and_then(|fid| folders.iter().find(|f| f.id == fid))
+                                    .map(|f| f.name.clone())
+                                    .unwrap_or_else(|| "根目录".to_owned());
+                                crate::theme::aligned_dropdown(
+                                    ui,
+                                    p,
+                                    "publish_folder_bind",
+                                    186.0,
+                                    &cur_folder_lbl,
+                                    |ui| {
+                                        if crate::theme::ctx_menu_item(ui, p, "根目录", None, true)
+                                            .clicked()
+                                        {
+                                            self.community.new_post_folder_id = None;
+                                            self.community.new_post_folder_name.clear();
+                                            ui.memory_mut(|m| m.close_popup());
+                                        }
+                                        for f in folders {
+                                            if crate::theme::ctx_menu_item(
+                                                ui, p, &f.name, None, true,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.community.new_post_folder_id =
+                                                    Some(f.id.clone());
+                                                self.community.new_post_folder_name =
+                                                    f.name.clone();
+                                                ui.memory_mut(|m| m.close_popup());
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("简介摘要");
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("简介摘要");
+                            },
+                        );
                         ui.add(
                             egui::TextEdit::singleline(&mut self.community.new_post_summary)
-                                .desired_width(340.0),
+                                .desired_width(388.0),
                         );
                     });
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     crate::theme::row_centered(ui, 28.0, |ui| {
-                        ui.label("可见范围");
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(64.0, 22.0),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.label("可见范围");
+                            },
+                        );
                         for (val, lbl) in [
                             ("public", "全网公开"),
                             ("campus", "仅本校可见"),
@@ -1190,9 +1745,7 @@ impl PaperApp {
                             }
                         }
                     });
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.add_space(10.0);
+                    ui.add_space(16.0);
                     crate::theme::row_centered(ui, 30.0, |ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let btn_lbl = if self.community.new_post_visibility == "draft" {
@@ -1242,7 +1795,29 @@ impl PaperApp {
                     .selectable_label(self.community.blog_sub_tab == sub, lbl)
                     .clicked()
                 {
+                    if sub == BlogSubTab::Compose {
+                        self.community
+                            .blog_editor_state
+                            .reset(&self.community.new_post_body);
+                    }
                     self.community.blog_sub_tab = sub;
+                }
+            }
+            if self.community.blog_sub_tab == BlogSubTab::Plaza {
+                ui.add_space(16.0);
+                for (cat, lbl) in [
+                    (BlogCategoryFilter::All, "全部"),
+                    (BlogCategoryFilter::Reading, "精读"),
+                    (BlogCategoryFilter::Help, "求助"),
+                    (BlogCategoryFilter::Urgent, "加急"),
+                    (BlogCategoryFilter::Normal, "普通"),
+                ] {
+                    if ui
+                        .selectable_label(self.community.blog_category_filter == cat, lbl)
+                        .clicked()
+                    {
+                        self.community.blog_category_filter = cat;
+                    }
                 }
             }
         });
@@ -1275,23 +1850,29 @@ impl PaperApp {
                         self.community.new_post_split_preview = false;
                     }
                     if self.community.new_post_is_markdown {
-                        ui.checkbox(&mut self.community.new_post_split_preview, "实时预览");
-                    }
-                    ui.add_space(8.0);
-                    if secondary_button(ui, p, "+ 插入附件").clicked() {
-                        if let Some(files) = rfd::FileDialog::new().pick_files() {
-                            for f in files {
-                                self.community
-                                    .new_post_attachments
-                                    .push(f.to_string_lossy().into_owned());
-                            }
-                        }
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new("实时预览").size(TEXT_SM).color(p.muted));
+                        crate::theme::toggle_switch(
+                            ui,
+                            p,
+                            &mut self.community.new_post_split_preview,
+                        );
                     }
                     if let Some(pid) = &self.community.new_post_pool_id {
                         if let Some(pl) = self.community.pools.iter().find(|x| &x.id == pid) {
+                            ui.add_space(8.0);
+                            let lbl = if self.community.new_post_folder_name.is_empty() {
+                                format!("关联：{}", trunc_chars(&pl.title, 14))
+                            } else {
+                                format!(
+                                    "关联：{} / {}",
+                                    trunc_chars(&pl.title, 12),
+                                    trunc_chars(&self.community.new_post_folder_name, 10)
+                                )
+                            };
                             crate::theme::status_pill(
                                 ui,
-                                &format!("关联：{}", trunc_chars(&pl.title, 14)),
+                                &lbl,
                                 p.primary,
                                 p.primary_tint,
                                 p.primary,
@@ -1299,68 +1880,80 @@ impl PaperApp {
                         }
                     }
                 });
-                if !self.community.new_post_attachments.is_empty() {
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        let mut remove_idx = None;
-                        for (idx, path) in self.community.new_post_attachments.iter().enumerate() {
-                            let name = Path::new(path)
-                                .file_name()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or(path);
-                            ui.label(egui::RichText::new(name).size(TEXT_XS).color(p.primary));
-                            if ui.small_button("×").clicked() {
-                                remove_idx = Some(idx);
-                            }
-                        }
-                        if let Some(i) = remove_idx {
-                            self.community.new_post_attachments.remove(i);
-                        }
-                    });
-                }
-                ui.add_space(8.0);
-                let body_h = (ui.available_height() - 48.0).max(180.0);
+                ui.add_space(6.0);
+                let total_w = ui.available_width();
+                let body_h = (ui.available_height() - 84.0).max(180.0);
+                let media_dir = self.community.data_dir.join("community_media");
                 if self.community.new_post_is_markdown && self.community.new_post_split_preview {
-                    let half_w = ((ui.available_width() - 16.0) * 0.5).max(180.0);
+                    let mut left_w = (total_w * self.community.blog_editor_ratio)
+                        .clamp(220.0, (total_w - 220.0).max(220.0));
+                    let right_w = (total_w - left_w - 16.0).max(180.0);
                     ui.horizontal_top(|ui| {
-                        ui.allocate_ui(egui::vec2(half_w, body_h), |ui| {
+                        ui.allocate_ui(egui::vec2(left_w, body_h + 36.0), |ui| {
                             ui.vertical(|ui| {
-                                ui.add_sized(
-                                    egui::vec2(half_w, body_h),
-                                    egui::TextEdit::multiline(&mut self.community.new_post_body),
+                                crate::markdown_editor::show_markdown_editor(
+                                    ctx,
+                                    ui,
+                                    p,
+                                    "blog_compose_editor",
+                                    &mut self.community.new_post_body,
+                                    &mut self.community.blog_editor_state,
+                                    &media_dir,
+                                    true,
+                                    body_h,
                                 );
                             });
                         });
-                        let (div, _) =
-                            ui.allocate_exact_size(egui::vec2(1.0, body_h), egui::Sense::hover());
-                        ui.painter().line_segment(
-                            [div.center_top(), div.center_bottom()],
-                            egui::Stroke::new(1.0_f32, p.hairline_soft),
+                        let sp = crate::theme::vertical_splitter(
+                            ui,
+                            "blog_compose_vsplit",
+                            p,
+                            &mut left_w,
+                            220.0,
+                            (total_w - 220.0).max(220.0),
+                            body_h + 36.0,
                         );
-                        ui.add_space(8.0);
-                        ui.allocate_ui(egui::vec2(half_w, body_h), |ui| {
+                        if sp.dragged() {
+                            self.community.blog_editor_ratio =
+                                (left_w / total_w.max(1.0)).clamp(0.25, 0.78);
+                        }
+                        if sp.drag_stopped() {
+                            self.community.save_layout_prefs();
+                        }
+                        ui.add_space(6.0);
+                        ui.allocate_ui(egui::vec2(right_w, body_h + 36.0), |ui| {
                             egui::ScrollArea::vertical()
                                 .id_salt("md_live_preview")
-                                .max_height(body_h)
+                                .max_height(body_h + 36.0)
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.vertical(|ui| {
-                                        crate::theme::render_markdown_notes(
+                                        let body_snap = self.community.new_post_body.clone();
+                                        crate::theme::render_markdown_rich(
+                                            ctx,
                                             ui,
                                             p,
-                                            &self.community.new_post_body,
+                                            &body_snap,
+                                            Some(&mut self.community.media_cache),
                                         );
                                     });
                                 });
                         });
                     });
                 } else {
-                    ui.add_sized(
-                        egui::vec2(ui.available_width(), body_h),
-                        egui::TextEdit::multiline(&mut self.community.new_post_body),
+                    crate::markdown_editor::show_markdown_editor(
+                        ctx,
+                        ui,
+                        p,
+                        "blog_compose_editor",
+                        &mut self.community.new_post_body,
+                        &mut self.community.blog_editor_state,
+                        &media_dir,
+                        self.community.new_post_is_markdown,
+                        body_h,
                     );
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
                 crate::theme::row_centered(ui, 30.0, |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if primary_button(ui, p, "发布…").clicked() {
@@ -1391,12 +1984,22 @@ impl PaperApp {
         // Plaza / MyPosts / Drafts list + reader
         let q = self.community.global_search.trim().to_lowercase();
         let my_uid = self.identity.user_id.clone();
+        let cat_flt = self.community.blog_category_filter;
         let posts: Vec<BlogPost> = self
             .community
             .posts
             .iter()
             .filter(|post| match self.community.blog_sub_tab {
-                BlogSubTab::Plaza => post.visibility != "draft",
+                BlogSubTab::Plaza => {
+                    post.visibility != "draft"
+                        && match cat_flt {
+                            BlogCategoryFilter::All => true,
+                            BlogCategoryFilter::Reading => post.category == "reading",
+                            BlogCategoryFilter::Help => post.category == "help",
+                            BlogCategoryFilter::Urgent => post.category == "urgent",
+                            BlogCategoryFilter::Normal => post.category == "normal",
+                        }
+                }
                 BlogSubTab::MyPosts => post.author_id == my_uid && post.visibility != "draft",
                 BlogSubTab::Drafts => post.author_id == my_uid && post.visibility == "draft",
                 BlogSubTab::Compose => false,
@@ -1406,11 +2009,11 @@ impl PaperApp {
                     || post.title.to_lowercase().contains(&q)
                     || post.tags.to_lowercase().contains(&q)
                     || post.author_name.to_lowercase().contains(&q)
+                    || post.author_university.to_lowercase().contains(&q)
             })
             .cloned()
             .collect();
 
-        // CRITICAL (Image #9 fix): strictly scope selected_post_id to the current sub-tab's filtered posts!
         let active_post = self
             .community
             .selected_post_id
@@ -1424,8 +2027,11 @@ impl PaperApp {
 
         let total_w = ui.available_width();
         let avail_h = ui.available_height();
-        let left_w = (total_w * 0.34).clamp(210.0, 300.0);
-        let right_w = (total_w - left_w - 21.0).max(280.0);
+        let left_w = self
+            .community
+            .blog_list_width
+            .clamp(185.0, (total_w * 0.5).max(220.0));
+        let right_w = (total_w - left_w - 20.0).max(240.0);
 
         ui.horizontal_top(|ui| {
             // Left: article cards
@@ -1468,11 +2074,28 @@ impl PaperApp {
                                                     .show(ui, |ui| {
                                                         ui.set_width(ui.available_width());
                                                         ui.vertical(|ui| {
-                                                            ui.label(
-                                                                egui::RichText::new(&post.title)
-                                                                    .size(TEXT_BASE)
-                                                                    .strong()
-                                                                    .color(p.ink),
+                                                            crate::theme::row_centered(
+                                                                ui,
+                                                                22.0,
+                                                                |ui| {
+                                                                    paint_blog_category_pill(
+                                                                        ui,
+                                                                        p,
+                                                                        &post.category,
+                                                                        post.expires_at.as_deref(),
+                                                                    );
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                &post.title,
+                                                                            )
+                                                                            .size(TEXT_BASE)
+                                                                            .strong()
+                                                                            .color(p.ink),
+                                                                        )
+                                                                        .truncate(),
+                                                                    );
+                                                                },
                                                             );
                                                             if !post.summary.is_empty() {
                                                                 ui.add(
@@ -1497,6 +2120,11 @@ impl PaperApp {
                                                                         )
                                                                         .size(TEXT_XS)
                                                                         .color(p.muted),
+                                                                    );
+                                                                    crate::theme::paint_role_badge(
+                                                                        ui,
+                                                                        p,
+                                                                        &post.author_role,
                                                                     );
                                                                     let (hr, _) = ui
                                                                         .allocate_exact_size(
@@ -1565,15 +2193,22 @@ impl PaperApp {
                 });
             });
 
-            let (div_rect, _) =
-                ui.allocate_exact_size(egui::vec2(1.0, avail_h), egui::Sense::hover());
-            ui.painter().line_segment(
-                [div_rect.center_top(), div_rect.center_bottom()],
-                egui::Stroke::new(1.0_f32, p.hairline_soft),
+            // Draggable vertical splitter (Image #14)
+            let sp = crate::theme::vertical_splitter(
+                ui,
+                "blog_list_vsplit",
+                p,
+                &mut self.community.blog_list_width,
+                185.0,
+                (total_w * 0.52).max(220.0),
+                avail_h,
             );
-            ui.add_space(12.0);
+            if sp.drag_stopped() {
+                self.community.save_layout_prefs();
+            }
+            ui.add_space(6.0);
 
-            // Right: Article reader + rich media comments
+            // Right: Article reader + inline images/GIFs + rich media comments
             ui.allocate_ui(egui::vec2(right_w, avail_h), |ui| {
                 ui.vertical(|ui| {
                     let Some(post) = active_post else {
@@ -1594,6 +2229,12 @@ impl PaperApp {
                             ui.vertical(|ui| {
                                 ui.set_width(ui.available_width());
                                 crate::theme::row_centered(ui, 30.0, |ui| {
+                                    paint_blog_category_pill(
+                                        ui,
+                                        p,
+                                        &post.category,
+                                        post.expires_at.as_deref(),
+                                    );
                                     ui.label(
                                         egui::RichText::new(&post.title)
                                             .size(20.0)
@@ -1645,14 +2286,23 @@ impl PaperApp {
                                                         post.title.clone();
                                                     self.community.new_post_body =
                                                         post.content_md.clone();
+                                                    self.community
+                                                        .blog_editor_state
+                                                        .reset(&post.content_md);
                                                     self.community.new_post_tags =
                                                         post.tags.clone();
                                                     self.community.new_post_summary =
                                                         post.summary.clone();
                                                     self.community.new_post_visibility =
                                                         post.visibility.clone();
+                                                    self.community.new_post_category =
+                                                        post.category.clone();
                                                     self.community.new_post_pool_id =
                                                         post.pool_id.clone();
+                                                    self.community.new_post_folder_id =
+                                                        post.folder_id.clone();
+                                                    self.community.new_post_folder_name =
+                                                        post.folder_name.clone();
                                                     self.community.new_post_ref_paper_title =
                                                         post.ref_paper_title.clone();
                                                     self.community.new_post_is_markdown =
@@ -1675,11 +2325,16 @@ impl PaperApp {
                                         )
                                         .clicked()
                                     {
-                                        self.community.viewing_user_name =
-                                            Some(post.author_name.clone());
-                                        self.community.profile_tab = ProfileTab::Overview;
-                                        self.community.tab = CommunityTab::Profile;
+                                        let my_uid = self.identity.user_id.clone();
+                                        let my_name = self.identity.user_name.clone();
+                                        self.community.open_user_profile_window(
+                                            Some(post.author_id.clone()),
+                                            &post.author_name,
+                                            &my_uid,
+                                            &my_name,
+                                        );
                                     }
+                                    crate::theme::paint_role_badge(ui, p, &post.author_role);
                                     if !post.author_university.is_empty() {
                                         let ucol = if post.author_edu_verified {
                                             p.primary
@@ -1721,12 +2376,16 @@ impl PaperApp {
                                         self.community.pools.iter().find(|pl| pl.id == ref_pid)
                                     {
                                         ui.add_space(6.0);
+                                        let path_part = if post.folder_name.is_empty() {
+                                            linked_pool.title.clone()
+                                        } else {
+                                            format!("{} / {}", linked_pool.title, post.folder_name)
+                                        };
                                         let label = if post.ref_paper_title.is_empty() {
-                                            format!("# 关联文库：{}", linked_pool.title)
+                                            format!("# 关联文库：{path_part}")
                                         } else {
                                             format!(
-                                                "# 关联文献：{} · {}",
-                                                linked_pool.title,
+                                                "# 关联文献：{path_part} · {}",
                                                 trunc_chars(&post.ref_paper_title, 28)
                                             )
                                         };
@@ -1735,6 +2394,11 @@ impl PaperApp {
                                             self.community.tab = CommunityTab::Pools;
                                             self.community.selected_pool_id =
                                                 Some(ref_pid.to_owned());
+                                            self.community
+                                                .expanded_pool_ids
+                                                .insert(ref_pid.to_owned());
+                                            self.community.selected_pool_folder_id =
+                                                post.folder_id.clone();
                                             self.community.load_pool_folders(ref_pid);
                                             self.community.load_pool_papers(ref_pid);
                                             self.community.load_pool_comments(ref_pid, &uid);
@@ -1747,7 +2411,13 @@ impl PaperApp {
                                 ui.add_space(12.0);
 
                                 if post.is_markdown {
-                                    crate::theme::render_markdown_notes(ui, p, &post.content_md);
+                                    crate::theme::render_markdown_rich(
+                                        ctx,
+                                        ui,
+                                        p,
+                                        &post.content_md,
+                                        Some(&mut self.community.media_cache),
+                                    );
                                 } else {
                                     ui.add(
                                         egui::Label::new(
@@ -1761,18 +2431,31 @@ impl PaperApp {
 
                                 if !post.attachments.trim().is_empty() {
                                     ui.add_space(10.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for att in post.attachments.lines().filter(|s| !s.is_empty())
-                                        {
-                                            let name = Path::new(att)
-                                                .file_name()
-                                                .and_then(|s| s.to_str())
-                                                .unwrap_or(att);
-                                            if compact_button(ui, p, name).clicked() {
-                                                let _ = open::that(att);
-                                            }
+                                    let mut doc_atts = Vec::new();
+                                    for att in post.attachments.lines().filter(|s| !s.is_empty()) {
+                                        if is_image_attachment(att) {
+                                            let max_w = ui.available_width().clamp(160.0, 540.0);
+                                            self.community.media_cache.paint_media(
+                                                ctx, ui, att, max_w, 340.0,
+                                            );
+                                            ui.add_space(6.0);
+                                        } else {
+                                            doc_atts.push(att.to_owned());
                                         }
-                                    });
+                                    }
+                                    if !doc_atts.is_empty() {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for att in doc_atts {
+                                                let name = Path::new(&att)
+                                                    .file_name()
+                                                    .and_then(|s| s.to_str())
+                                                    .unwrap_or(&att);
+                                                if compact_button(ui, p, name).clicked() {
+                                                    let _ = open::that(&att);
+                                                }
+                                            }
+                                        });
+                                    }
                                 }
 
                                 // Bottom icon action bar
@@ -1902,18 +2585,30 @@ impl PaperApp {
                                                                             )
                                                                             .clicked()
                                                                         {
+                                                                            let my_uid = self
+                                                                                .identity
+                                                                                .user_id
+                                                                                .clone();
+                                                                            let my_name = self
+                                                                                .identity
+                                                                                .user_name
+                                                                                .clone();
                                                                             self.community
-                                                                                .viewing_user_name =
-                                                                                Some(
-                                                                                    c.author_name
-                                                                                        .clone(),
+                                                                                .open_user_profile_window(
+                                                                                    Some(
+                                                                                        c.author_id
+                                                                                            .clone(),
+                                                                                    ),
+                                                                                    &c.author_name,
+                                                                                    &my_uid,
+                                                                                    &my_name,
                                                                                 );
-                                                                            self.community
-                                                                                .profile_tab =
-                                                                                ProfileTab::Overview;
-                                                                            self.community.tab =
-                                                                                CommunityTab::Profile;
                                                                         }
+                                                                        crate::theme::paint_role_badge(
+                                                                            ui,
+                                                                            p,
+                                                                            &c.author_role,
+                                                                        );
                                                                         if !c
                                                                             .author_university
                                                                             .is_empty()

@@ -42,6 +42,10 @@ pub(crate) enum Icon {
     Send,
     Edit,
     Link,
+    RoleTeacher,
+    RoleStudent,
+    RoleAlumni,
+    Flame,
 }
 
 /// Paint a crisp, anti-aliased Lucide-style vector icon inside `rect`.
@@ -728,6 +732,59 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
                 stroke,
             ));
             painter.line_segment([v(-0.14, 0.14), v(0.14, -0.14)], thin);
+        }
+        Icon::RoleTeacher => {
+            // Academic mortarboard / lectern badge for Teacher (老师)
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![v(0.0, -0.34), v(0.42, -0.10), v(0.0, 0.14), v(-0.42, -0.10)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![v(-0.24, 0.04), v(-0.24, 0.28), v(0.0, 0.38), v(0.24, 0.28), v(0.24, 0.04)],
+                thin,
+            ));
+            painter.line_segment([v(0.38, -0.06), v(0.38, 0.24)], thin);
+        }
+        Icon::RoleStudent => {
+            // Open notebook / scholar pen badge for Student (学生)
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::line(
+                vec![v(-0.38, -0.26), v(-0.04, -0.26), v(0.0, -0.18), v(0.04, -0.26), v(0.38, -0.26)],
+                stroke,
+            ));
+            painter.add(egui::Shape::line(
+                vec![v(-0.38, -0.26), v(-0.38, 0.28), v(-0.04, 0.28), v(0.0, 0.34), v(0.04, 0.28), v(0.38, 0.28), v(0.38, -0.26)],
+                stroke,
+            ));
+            painter.line_segment([v(0.0, -0.18), v(0.0, 0.34)], thin);
+        }
+        Icon::RoleAlumni => {
+            // Ribbon medal badge for Alumni (校友)
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.circle_stroke(v(0.0, -0.12), s * 0.24, stroke);
+            painter.add(egui::Shape::line(
+                vec![v(-0.14, 0.09), v(-0.22, 0.40), v(0.0, 0.28), v(0.22, 0.40), v(0.14, 0.09)],
+                thin,
+            ));
+        }
+        Icon::Flame => {
+            // Urgent flame badge for 加急 blogs
+            let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.add(egui::Shape::closed_line(
+                vec![
+                    v(0.04, -0.40),
+                    v(0.24, -0.14),
+                    v(0.30, 0.10),
+                    v(0.18, 0.34),
+                    v(0.0, 0.40),
+                    v(-0.22, 0.32),
+                    v(-0.30, 0.08),
+                    v(-0.14, -0.16),
+                    v(-0.06, -0.02),
+                ],
+                stroke,
+            ));
         }
     }
 }

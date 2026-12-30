@@ -14,12 +14,15 @@ mod community;
 mod database;
 mod i18n;
 mod icons;
+#[path = "ui/markdown_editor.rs"]
+mod markdown_editor;
 mod models;
 mod pdf_tools;
 mod reader;
 mod theme;
 mod updater;
 mod wallpaper;
+mod win_hooks;
 mod word_bridge;
 
 fn load_window_icon() -> Option<Arc<egui::IconData>> {

@@ -3,16 +3,38 @@ use super::*;
 impl PaperApp {
     pub(super) fn toolbar(&mut self, ctx: &egui::Context, p: ThemePalette, is_zh: bool) {
         // Top unified frameless titlebar + Antigravity-style icon toolbar (strict 28px alignment)
+        let top_wp = self
+            .wallpaper
+            .is_active_on(crate::wallpaper::WallpaperRegion::Top);
         egui::TopBottomPanel::top("toolbar")
             .exact_height(42.0)
+            .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
-                    .fill(p.sidebar)
+                    .fill(if top_wp { p.canvas } else { p.sidebar })
                     .inner_margin(egui::Margin::symmetric(12, 7)),
             )
             .show(ctx, |ui| {
                 // Register background drag/double-click BEFORE child buttons so buttons always receive clicks!
                 let bar_rect = ui.max_rect().expand2(egui::vec2(12.0, 7.0));
+                let p = if top_wp {
+                    self.wallpaper.paint_on_region(
+                        ctx,
+                        ui.painter(),
+                        bar_rect,
+                        crate::wallpaper::WallpaperRegion::Top,
+                        &p,
+                        self.dark_mode,
+                    );
+                    crate::theme::apply_wallpaper_panel_visuals(ui, &p, self.dark_mode)
+                } else {
+                    p
+                };
+                ui.painter().hline(
+                    bar_rect.x_range(),
+                    bar_rect.bottom(),
+                    egui::Stroke::new(1.0_f32, p.hairline_soft),
+                );
                 crate::theme::titlebar_drag_behavior(ctx, bar_rect, ui);
 
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {

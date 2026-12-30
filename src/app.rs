@@ -5,7 +5,7 @@ use crate::models::{Annotation, Collection, Paper, SortOrder, Tag};
 use crate::theme::{
     apply_theme_with_accent, citation_preview_box, clean_checkbox, compact_button,
     danger_button, primary_button, primary_button_state, secondary_button,
-    secondary_button_state, section_header, sidebar_footer_item, sidebar_nav_item, status_badge,
+    secondary_button_state, section_header, sidebar_nav_item, status_badge,
     AccentPreset, RADIUS_LG, RADIUS_MD, RADIUS_PILL, RADIUS_SM, TEXT_BASE, TEXT_LG, TEXT_MD,
     TEXT_SM, TEXT_XS,
 };
@@ -612,9 +612,47 @@ impl PaperApp {
         }
         if let Some(op) = self
             .get_pref("wallpaper_opacity")
-            .and_then(|s| s.parse::<f32>().ok()).filter(|o|o.is_finite())
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|o| o.is_finite())
         {
-            self.wallpaper.opacity = op.clamp(0., 1.);
+            let clamped = op.clamp(0., 1.);
+            self.wallpaper.opacity = clamped;
+            self.wallpaper.opacity_top = clamped;
+            self.wallpaper.opacity_left = clamped;
+            self.wallpaper.opacity_center = clamped;
+            self.wallpaper.opacity_right = clamped;
+        }
+        if let Some(op) = self
+            .get_pref("wallpaper_opacity_top")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|o| o.is_finite())
+        {
+            self.wallpaper.opacity_top = op.clamp(0., 1.);
+        }
+        if let Some(op) = self
+            .get_pref("wallpaper_opacity_left")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|o| o.is_finite())
+        {
+            self.wallpaper.opacity_left = op.clamp(0., 1.);
+        }
+        if let Some(op) = self
+            .get_pref("wallpaper_opacity_center")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|o| o.is_finite())
+        {
+            self.wallpaper.opacity_center = op.clamp(0., 1.);
+            self.wallpaper.opacity = self.wallpaper.opacity_center;
+        }
+        if let Some(op) = self
+            .get_pref("wallpaper_opacity_right")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|o| o.is_finite())
+        {
+            self.wallpaper.opacity_right = op.clamp(0., 1.);
+        }
+        if let Some(v) = self.get_pref("wallpaper_top") {
+            self.wallpaper.apply_top = v == "1";
         }
         if let Some(v) = self.get_pref("wallpaper_left") {
             self.wallpaper.apply_left = v == "1";
@@ -728,7 +766,27 @@ impl PaperApp {
         self.set_pref("wallpaper_path", &self.wallpaper.image_path);
         self.set_pref(
             "wallpaper_opacity",
-            &format!("{:.3}", self.wallpaper.opacity),
+            &format!("{:.3}", self.wallpaper.opacity_center),
+        );
+        self.set_pref(
+            "wallpaper_opacity_top",
+            &format!("{:.3}", self.wallpaper.opacity_top),
+        );
+        self.set_pref(
+            "wallpaper_opacity_left",
+            &format!("{:.3}", self.wallpaper.opacity_left),
+        );
+        self.set_pref(
+            "wallpaper_opacity_center",
+            &format!("{:.3}", self.wallpaper.opacity_center),
+        );
+        self.set_pref(
+            "wallpaper_opacity_right",
+            &format!("{:.3}", self.wallpaper.opacity_right),
+        );
+        self.set_pref(
+            "wallpaper_top",
+            if self.wallpaper.apply_top { "1" } else { "0" },
         );
         self.set_pref(
             "wallpaper_left",

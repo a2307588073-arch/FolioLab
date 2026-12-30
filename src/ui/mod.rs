@@ -3,6 +3,7 @@ use super::*;
 
 mod ai_tools;
 mod citation_panel;
+mod community_discussions;
 mod community_messages;
 mod community_pools;
 mod community_profile;
@@ -156,7 +157,34 @@ impl PaperApp {
                 self.set_pref("community_win_size", &format!("{},{}", sz.x, sz.y));
             }
         }
+        crate::win_hooks::sync_window_and_flush_emojis(ctx);
         crate::theme::handle_window_resize_edges(ctx);
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma)) {
+            self.show_settings_modal = !self.show_settings_modal;
+        }
+        // Keep Community Discussion Groups metadata synced with local/cloud groups
+        let group_snapshots: Vec<(String, String, String, usize)> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let members = self
+                    .lan
+                    .members
+                    .get(&g.id)
+                    .map(|m| m.len())
+                    .unwrap_or(0)
+                    .max(1);
+                let owner = if g.role == "host" {
+                    self.identity.user_id.clone()
+                } else {
+                    String::new()
+                };
+                (g.id.clone(), g.name.clone(), owner, members)
+            })
+            .collect();
+        for (gid, gname, owner, cnt) in group_snapshots {
+            self.community.sync_discussion_meta(&gid, &gname, &owner, cnt);
+        }
         let title = tr(self.language, "window_title");
         if self.applied_window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));

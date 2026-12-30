@@ -1531,21 +1531,21 @@ fn background_update_shows_sidebar_badge_instead_of_popup() {
             }
             _ => None,
         })
-        .expect("Sidebar should show quiet '有新版本' badge beside Settings");
-    let settings_pos = out
-        .shapes
-        .iter()
-        .find_map(|s| match &s.shape {
-            egui::Shape::Text(t) if t.galley.text() == "设置" => {
-                Some(t.visual_bounding_rect().center())
-            }
-            _ => None,
-        })
-        .expect("Sidebar should show Settings button");
+        .expect("Sidebar should show quiet '有新版本' badge beside Settings gear icon");
+    // Icon-only Settings gear sits on the left of the sidebar footer (no text label)
     assert!(
-        badge_pos.x > settings_pos.x && (badge_pos.y - settings_pos.y).abs() < 8.0,
-        "Update badge {badge_pos:?} should sit to the right of Settings {settings_pos:?}"
+        badge_pos.x > 36.0 && badge_pos.x < 190.0,
+        "Update badge {badge_pos:?} should sit to the right of the icon-only Settings gear"
     );
+    let gear_pos = egui::pos2(24.0, badge_pos.y);
+    for pressed in [true, false] {
+        frame(&mut app, &ctx, pointer(gear_pos, pressed));
+    }
+    assert!(
+        app.show_settings_modal,
+        "Clicking the icon-only Settings gear should open the settings modal"
+    );
+    app.show_settings_modal = false;
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(badge_pos)]);
     for pressed in [true, false] {
         frame(&mut app, &ctx, pointer(badge_pos, pressed));

@@ -32,6 +32,7 @@ impl WallpaperMode {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WallpaperRegion {
+    Top,
     Left,
     Center,
     Right,
@@ -40,8 +41,13 @@ pub(crate) enum WallpaperRegion {
 pub(crate) struct WallpaperEngine {
     pub mode: WallpaperMode,
     pub image_path: String,
-    /// Wallpaper alpha, stored as opacity for compatibility with existing preferences.
+    /// Legacy global wallpaper alpha (kept in sync with center opacity for backward compatibility).
     pub opacity: f32,
+    pub opacity_top: f32,
+    pub opacity_left: f32,
+    pub opacity_center: f32,
+    pub opacity_right: f32,
+    pub apply_top: bool,
     pub apply_left: bool,
     pub apply_center: bool,
     pub apply_right: bool,
@@ -56,6 +62,11 @@ impl Default for WallpaperEngine {
             mode: WallpaperMode::None,
             image_path: String::new(),
             opacity: 0.24,
+            opacity_top: 0.24,
+            opacity_left: 0.24,
+            opacity_center: 0.24,
+            opacity_right: 0.24,
+            apply_top: false,
             apply_left: false,
             apply_center: true,
             apply_right: false,
@@ -68,17 +79,46 @@ impl Default for WallpaperEngine {
 
 impl WallpaperEngine {
     pub fn transparency(&self) -> u8 {
-        ((1. - self.opacity) * 100.).round() as u8
+        ((1. - self.opacity_center) * 100.).round() as u8
     }
 
     pub fn set_transparency(&mut self, percent: u8) {
-        self.opacity = (100 - percent.min(100)) as f32 / 100.;
+        let v = (100 - percent.min(100)) as f32 / 100.;
+        self.opacity = v;
+        self.opacity_top = v;
+        self.opacity_left = v;
+        self.opacity_center = v;
+        self.opacity_right = v;
     }
 
-    pub fn is_active(&self) -> bool {
-        if self.opacity <= 0. {
-            return false;
+    pub fn opacity_for(&self, region: WallpaperRegion) -> f32 {
+        match region {
+            WallpaperRegion::Top => self.opacity_top,
+            WallpaperRegion::Left => self.opacity_left,
+            WallpaperRegion::Center => self.opacity_center,
+            WallpaperRegion::Right => self.opacity_right,
         }
+        .clamp(0.0, 1.0)
+    }
+
+    pub fn transparency_for(&self, region: WallpaperRegion) -> u8 {
+        ((1.0 - self.opacity_for(region)) * 100.0).round() as u8
+    }
+
+    pub fn set_transparency_for(&mut self, region: WallpaperRegion, percent: u8) {
+        let v = (100 - percent.min(100)) as f32 / 100.0;
+        match region {
+            WallpaperRegion::Top => self.opacity_top = v,
+            WallpaperRegion::Left => self.opacity_left = v,
+            WallpaperRegion::Center => {
+                self.opacity_center = v;
+                self.opacity = v;
+            }
+            WallpaperRegion::Right => self.opacity_right = v,
+        }
+    }
+
+    pub fn is_mode_enabled(&self) -> bool {
         match self.mode {
             WallpaperMode::None => false,
             WallpaperMode::Aurora | WallpaperMode::Starfield => true,
@@ -86,11 +126,23 @@ impl WallpaperEngine {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        if !self.is_mode_enabled() {
+            return false;
+        }
+        (self.apply_top && self.opacity_top > 0.0)
+            || (self.apply_left && self.opacity_left > 0.0)
+            || (self.apply_center && self.opacity_center > 0.0)
+            || (self.apply_right && self.opacity_right > 0.0)
+            || self.opacity > 0.0
+    }
+
     pub fn is_active_on(&self, region: WallpaperRegion) -> bool {
-        if !self.is_active() {
+        if !self.is_mode_enabled() || self.opacity_for(region) <= 0.0 {
             return false;
         }
         match region {
+            WallpaperRegion::Top => self.apply_top,
             WallpaperRegion::Left => self.apply_left,
             WallpaperRegion::Center => self.apply_center,
             WallpaperRegion::Right => self.apply_right,
@@ -165,25 +217,22 @@ impl WallpaperEngine {
         p: &ThemePalette,
         dark: bool,
     ) {
-        let enabled = match region {
-            WallpaperRegion::Left => self.apply_left,
-            WallpaperRegion::Center => self.apply_center,
-            WallpaperRegion::Right => self.apply_right,
-        };
-        if !enabled || !self.is_active() || panel_rect.width() < 20.0 || panel_rect.height() < 20.0
-        {
+        let enabled = self.is_active_on(region);
+        if !enabled || panel_rect.width() < 20.0 || panel_rect.height() < 12.0 {
             return;
         }
-        let active_regions = usize::from(self.apply_left)
-            + usize::from(self.apply_center)
-            + usize::from(self.apply_right);
-        let canvas_rect = if active_regions > 1 {
+        let active_regions = usize::from(self.is_active_on(WallpaperRegion::Top))
+            + usize::from(self.is_active_on(WallpaperRegion::Left))
+            + usize::from(self.is_active_on(WallpaperRegion::Center))
+            + usize::from(self.is_active_on(WallpaperRegion::Right));
+        let canvas_rect = if active_regions > 1 || region == WallpaperRegion::Top {
             ctx.screen_rect()
         } else {
             panel_rect
         };
         let clipped = painter.with_clip_rect(panel_rect);
-        self.paint_on_rect(ctx, &clipped, canvas_rect, p, dark);
+        let strength = self.opacity_for(region);
+        self.paint_on_rect_with_strength(ctx, &clipped, canvas_rect, p, dark, strength);
     }
 
     /// Paint wallpaper softly onto `rect` so text contrast remains crisp.
@@ -195,10 +244,24 @@ impl WallpaperEngine {
         p: &ThemePalette,
         dark: bool,
     ) {
-        if !self.is_active() || rect.width() < 20.0 || rect.height() < 20.0 {
+        let strength = self.opacity_center.clamp(0.0, 1.0);
+        self.paint_on_rect_with_strength(ctx, painter, rect, p, dark, strength);
+    }
+
+    fn paint_on_rect_with_strength(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        p: &ThemePalette,
+        dark: bool,
+        strength: f32,
+    ) {
+        if !self.is_mode_enabled() || strength <= 0.0 || rect.width() < 20.0 || rect.height() < 12.0
+        {
             return;
         }
-        let strength = self.opacity.clamp(0., 1.);
+        let strength = strength.clamp(0., 1.);
         match self.mode {
             WallpaperMode::None => {}
             WallpaperMode::CustomImage => {

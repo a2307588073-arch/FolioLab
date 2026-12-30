@@ -592,6 +592,9 @@ impl PaperApp {
         tx.commit().map_err(|e| e.to_string())?;
         self.identity.user_name = name.into();
         self.identity.user_color = color.into();
+        let uid = self.identity.user_id.clone();
+        let uname = self.identity.user_name.clone();
+        self.community.rename_user_records(&uid, &uname);
         if !self.cloud_auth_token.is_empty() && !self.cloud_server_addr.is_empty() {
             let server_addr = self.cloud_server_addr.clone();
             let token = self.cloud_auth_token.clone();
