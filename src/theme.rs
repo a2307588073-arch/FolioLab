@@ -441,37 +441,713 @@ pub(crate) fn render_markdown_notes(ui: &mut egui::Ui, p: &ThemePalette, markdow
     render_markdown_rich(&ctx, ui, p, markdown, None);
 }
 
-/// Extract standalone or embedded `![alt](target)` image/GIF tokens from a Markdown line.
-fn parse_markdown_image_segments(line: &str) -> Vec<Result<&str, (&str, &str)>> {
-    let mut out = Vec::new();
-    let mut rest = line;
-    while !rest.is_empty() {
-        if let Some(start) = rest.find("![") {
-            let after_bang = &rest[start + 2..];
-            if let Some(close_br) = after_bang.find("](") {
-                let after_open = &after_bang[close_br + 2..];
-                if let Some(close_par) = after_open.find(')') {
-                    if start > 0 {
-                        out.push(Ok(&rest[..start]));
+/// Strip `<!-- ... -->` HTML comments (including multi-line ones) before Markdown rendering.
+pub(crate) fn strip_html_comments(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find("<!--") {
+        out.push_str(&rest[..start]);
+        if let Some(end) = rest[start + 4..].find("-->") {
+            rest = &rest[start + 4 + end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decode common HTML named and numeric entities (`&amp;`, `&#128512;`, `&#x1F600;`, ...).
+pub(crate) fn decode_html_entities(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if let Some((ch, consumed)) = parse_html_entity(after) {
+            out.push(ch);
+            rest = &after[consumed..];
+        } else {
+            out.push('&');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn parse_html_entity(after_amp: &str) -> Option<(char, usize)> {
+    let semi = after_amp.find(';')?;
+    if semi == 0 || semi > 12 {
+        return None;
+    }
+    let body = &after_amp[..semi];
+    let ch = match body {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" | "ensp" | "emsp" | "thinsp" => ' ',
+        "middot" => '·',
+        "bull" => '•',
+        "mdash" => '—',
+        "ndash" => '–',
+        "hellip" => '…',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "times" => '×',
+        "divide" => '÷',
+        "check" => '✓',
+        "star" => '★',
+        "larr" => '←',
+        "rarr" => '→',
+        "uarr" => '↑',
+        "darr" => '↓',
+        _ if body.starts_with("#x") || body.starts_with("#X") => u32::from_str_radix(&body[2..], 16)
+            .ok()
+            .and_then(char::from_u32)?,
+        _ if body.starts_with('#') => body[1..].parse::<u32>().ok().and_then(char::from_u32)?,
+        _ => return None,
+    };
+    Some((ch, semi + 1))
+}
+
+fn html_tag_name(raw_tag: &str) -> Option<(String, bool, bool)> {
+    let trimmed = raw_tag.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let closing = trimmed.starts_with('/');
+    let body = trimmed.trim_start_matches('/').trim_start();
+    let first = body.chars().next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    let name: String = body
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let name = name.to_ascii_lowercase();
+    let self_closing = trimmed.ends_with('/') || matches!(name.as_str(), "br" | "img" | "hr" | "source");
+    Some((name, closing, self_closing))
+}
+
+/// Remove HTML tags and decode entities, keeping visible text. `<br>` becomes a newline.
+pub(crate) fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after = &rest[lt + 1..];
+        if let Some(gt) = after.find('>') {
+            let raw = &after[..gt];
+            if let Some((name, closing, _)) = html_tag_name(raw) {
+                if name == "br" && !closing {
+                    out.push('\n');
+                }
+                rest = &after[gt + 1..];
+                continue;
+            }
+        }
+        out.push('<');
+        rest = after;
+    }
+    out.push_str(rest);
+    decode_html_entities(&out)
+}
+
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    haystack.to_ascii_lowercase().find(needle)
+}
+
+fn count_ci(haystack: &str, needle: &str) -> usize {
+    haystack.to_ascii_lowercase().matches(needle).count()
+}
+
+fn html_attr(tag: &str, attr: &str) -> Option<String> {
+    let lower = tag.to_ascii_lowercase();
+    let bytes = tag.as_bytes();
+    let needle = format!("{attr}=");
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find(&needle) {
+        let idx = search_from + rel;
+        let boundary_ok = idx == 0
+            || (!bytes[idx - 1].is_ascii_alphanumeric()
+                && bytes[idx - 1] != b'-'
+                && bytes[idx - 1] != b'_');
+        if boundary_ok {
+            let mut val_start = idx + needle.len();
+            while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+                val_start += 1;
+            }
+            if val_start < bytes.len() {
+                let quote = bytes[val_start];
+                if quote == b'"' || quote == b'\'' {
+                    let rest = &tag[val_start + 1..];
+                    if let Some(end) = rest.find(quote as char) {
+                        return Some(rest[..end].trim().to_owned());
                     }
-                    let alt = &after_bang[..close_br];
-                    let target = &after_open[..close_par];
-                    out.push(Err((alt, target)));
-                    rest = &after_open[close_par + 1..];
-                    continue;
+                    return None;
+                }
+                let rest = &tag[val_start..];
+                let end = rest
+                    .find(|c: char| c.is_ascii_whitespace() || c == '>' || c == '/')
+                    .unwrap_or(rest.len());
+                if end > 0 {
+                    return Some(rest[..end].to_owned());
+                }
+                return None;
+            }
+        }
+        search_from = idx + needle.len();
+    }
+    None
+}
+
+fn parse_html_img_tag(tag: &str) -> Option<LineImage> {
+    let src = html_attr(tag, "src")?;
+    if src.trim().is_empty() {
+        return None;
+    }
+    let alt = html_attr(tag, "alt").unwrap_or_default();
+    Some(LineImage {
+        alt,
+        src: src.trim().to_owned(),
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LineImage {
+    alt: String,
+    src: String,
+}
+
+/// Extract both Markdown `![alt](src)` and HTML `<img src="...">` images in source order.
+pub(crate) fn extract_line_images(line: &str) -> Vec<LineImage> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < line.len() {
+        let rest = &line[pos..];
+        let md = rest.find("![");
+        let html = find_ci(rest, "<img");
+        let (offset, is_html) = match (md, html) {
+            (None, None) => break,
+            (Some(a), None) => (a, false),
+            (None, Some(b)) => (b, true),
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, false)
+                } else {
+                    (b, true)
                 }
             }
-            out.push(Ok(&rest[..start + 2]));
-            rest = &rest[start + 2..];
+        };
+        let start = pos + offset;
+        if is_html {
+            let after = &line[start..];
+            if let Some(gt) = after.find('>') {
+                let tag = &after[..=gt];
+                if let Some(img) = parse_html_img_tag(tag) {
+                    out.push(img);
+                }
+                pos = start + gt + 1;
+            } else {
+                pos = start + 4;
+            }
         } else {
-            out.push(Ok(rest));
-            break;
+            let after = &line[start + 2..];
+            if let Some(close_br) = after.find("](") {
+                let after_open = &after[close_br + 2..];
+                if let Some(close_par) = after_open.find(')') {
+                    let alt = after[..close_br].trim().to_owned();
+                    let target = after_open[..close_par]
+                        .trim()
+                        .trim_matches(['<', '>'])
+                        .to_owned();
+                    if !target.is_empty() {
+                        out.push(LineImage { alt, src: target });
+                    }
+                    pos = start + 2 + close_br + 2 + close_par + 1;
+                } else {
+                    pos = start + 2;
+                }
+            } else {
+                pos = start + 2;
+            }
         }
     }
     out
 }
 
-/// Rich Markdown renderer with inline static image & animated GIF rendering (local files & cached remote URLs).
+fn strip_images_from_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut pos = 0usize;
+    while pos < line.len() {
+        let rest = &line[pos..];
+        let md = rest.find("![");
+        let html = find_ci(rest, "<img");
+        let (offset, is_html) = match (md, html) {
+            (None, None) => break,
+            (Some(a), None) => (a, false),
+            (None, Some(b)) => (b, true),
+            (Some(a), Some(b)) => {
+                if a <= b {
+                    (a, false)
+                } else {
+                    (b, true)
+                }
+            }
+        };
+        let start = pos + offset;
+        out.push_str(&line[pos..start]);
+        if is_html {
+            let after = &line[start..];
+            if let Some(gt) = after.find('>') {
+                pos = start + gt + 1;
+            } else {
+                pos = line.len();
+            }
+        } else {
+            let after = &line[start + 2..];
+            if let Some(close_br) = after.find("](") {
+                let after_open = &after[close_br + 2..];
+                if let Some(close_par) = after_open.find(')') {
+                    pos = start + 2 + close_br + 2 + close_par + 1;
+                } else {
+                    out.push_str(&line[start..]);
+                    pos = line.len();
+                }
+            } else {
+                out.push_str(&line[start..]);
+                pos = line.len();
+            }
+        }
+    }
+    out.push_str(&line[pos..]);
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+struct InlineStyleFlags {
+    bold: u8,
+    italic: u8,
+    code: u8,
+    small: u8,
+}
+
+fn push_inline_text(
+    job: &mut egui::text::LayoutJob,
+    text: &str,
+    base_size: f32,
+    p: &ThemePalette,
+    style: InlineStyleFlags,
+) {
+    if text.is_empty() {
+        return;
+    }
+    let size = if style.small > 0 {
+        (base_size - 2.0).max(9.5)
+    } else if style.code > 0 {
+        (base_size - 0.8).max(10.0)
+    } else {
+        base_size
+    };
+    let font_id = if style.code > 0 {
+        egui::FontId::monospace(size)
+    } else {
+        egui::FontId::proportional(size)
+    };
+    let color = if style.code > 0 {
+        p.primary_active
+    } else if style.bold > 0 {
+        p.ink
+    } else {
+        p.body
+    };
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id,
+            color,
+            italics: style.italic > 0,
+            background: if style.code > 0 {
+                p.surface_card
+            } else {
+                egui::Color32::TRANSPARENT
+            },
+            ..Default::default()
+        },
+    );
+}
+
+fn append_inline_html(
+    job: &mut egui::text::LayoutJob,
+    line: &str,
+    base_size: f32,
+    p: &ThemePalette,
+    mut style: InlineStyleFlags,
+) {
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('<') {
+            if let Some(end) = after.find('>') {
+                let raw_tag = &after[..end];
+                if let Some((name, closing, self_closing)) = html_tag_name(raw_tag) {
+                    let bump = |flag: &mut u8| {
+                        if closing {
+                            *flag = flag.saturating_sub(1);
+                        } else if !self_closing {
+                            *flag = flag.saturating_add(1);
+                        }
+                    };
+                    match name.as_str() {
+                        "br" => {
+                            if !closing {
+                                push_inline_text(job, "\n", base_size, p, style);
+                            }
+                        }
+                        "strong" | "b" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
+                            bump(&mut style.bold)
+                        }
+                        "em" | "i" => bump(&mut style.italic),
+                        "code" => bump(&mut style.code),
+                        "sub" | "sup" | "small" => bump(&mut style.small),
+                        _ => {}
+                    }
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('&') {
+            if let Some((ch, consumed)) = parse_html_entity(after) {
+                let mut buf = [0u8; 4];
+                push_inline_text(job, ch.encode_utf8(&mut buf), base_size, p, style);
+                rest = &after[consumed..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("**") {
+            if let Some(end) = after.find("**") {
+                if end > 0 {
+                    let mut bold_style = style;
+                    bold_style.bold = bold_style.bold.saturating_add(1);
+                    append_inline_html(job, &after[..end], base_size, p, bold_style);
+                    rest = &after[end + 2..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                if end > 0 {
+                    let mut code_style = style;
+                    code_style.code = code_style.code.saturating_add(1);
+                    append_inline_html(job, &after[..end], base_size, p, code_style);
+                    rest = &after[end + 1..];
+                    continue;
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('*') {
+            if !after.starts_with('*') {
+                if let Some(end) = after.find('*') {
+                    if end > 0 {
+                        let mut italic_style = style;
+                        italic_style.italic = italic_style.italic.saturating_add(1);
+                        append_inline_html(job, &after[..end], base_size, p, italic_style);
+                        rest = &after[end + 1..];
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(after) = rest.strip_prefix('[') {
+            if let Some(close_br) = after.find("](") {
+                if let Some(close_par) = after[close_br + 2..].find(')') {
+                    let label = &after[..close_br];
+                    let start = job.sections.len();
+                    append_inline_html(job, label, base_size, p, style);
+                    for section in &mut job.sections[start..] {
+                        section.format.color = p.primary;
+                        section.format.underline = egui::Stroke::new(1.0_f32, p.primary);
+                    }
+                    rest = &after[close_br + 2 + close_par + 1..];
+                    continue;
+                }
+            }
+        }
+        let next = [
+            rest.find("**"),
+            rest.find('`'),
+            rest.find('*'),
+            rest.find('['),
+            rest.find('<'),
+            rest.find('&'),
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(rest.len());
+        let cut = if next == 0 {
+            rest.chars().next().map_or(rest.len(), char::len_utf8)
+        } else {
+            next
+        };
+        push_inline_text(job, &rest[..cut], base_size, p, style);
+        rest = &rest[cut..];
+    }
+}
+
+fn render_image_refs(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    cache: &mut Option<&mut crate::community::MediaCache>,
+    images: &[LineImage],
+    centered: bool,
+) {
+    let max_w = ui.available_width().clamp(160.0, 560.0);
+    let max_h = 340.0;
+    let mut rendered_manual = false;
+    if centered {
+        if let Some(cache_ref) = cache.as_deref_mut() {
+            let mut display: Vec<(egui::TextureId, egui::Vec2)> = Vec::new();
+            let mut all_ready = true;
+            for image in images {
+                if let Some((tex, sz)) = cache_ref.texture_and_size(ctx, &image.src) {
+                    let scale = (max_w / sz.x.max(1.0))
+                        .min(max_h / sz.y.max(1.0))
+                        .min(1.0);
+                    display.push((tex, sz * scale));
+                } else {
+                    all_ready = false;
+                    break;
+                }
+            }
+            if all_ready && !display.is_empty() {
+                let spacing = 8.0;
+                let row_w = display.iter().map(|(_, sz)| sz.x).sum::<f32>()
+                    + spacing * (display.len().saturating_sub(1) as f32);
+                let row_h = display
+                    .iter()
+                    .map(|(_, sz)| sz.y)
+                    .fold(0.0_f32, f32::max);
+                if row_w <= max_w {
+                    let (row_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(max_w, row_h), egui::Sense::hover());
+                    let mut x = row_rect.center().x - row_w * 0.5;
+                    for (index, (tex, size)) in display.iter().enumerate() {
+                        let rect = egui::Rect::from_min_size(
+                            egui::pos2(x, row_rect.center().y - size.y * 0.5),
+                            *size,
+                        );
+                        ui.painter().image(
+                            *tex,
+                            rect,
+                            egui::Rect::from_min_max(egui::pos2(0., 0.), egui::pos2(1., 1.)),
+                            egui::Color32::WHITE,
+                        );
+                        let resp = ui.interact(
+                            rect,
+                            ui.id().with(("md_img", &images[index].src, index)),
+                            egui::Sense::click(),
+                        );
+                        if resp.clicked() {
+                            cache_ref.clicked_image = Some(images[index].src.clone());
+                        }
+                        x += size.x + spacing;
+                    }
+                    rendered_manual = true;
+                }
+            }
+        }
+    }
+    if rendered_manual {
+        ui.add_space(4.0);
+        return;
+    }
+    let paint_one = |ui: &mut egui::Ui,
+                     cache: &mut Option<&mut crate::community::MediaCache>,
+                     image: &LineImage| {
+        let rendered = if let Some(cache_ref) = cache.as_deref_mut() {
+            cache_ref
+                .paint_media(ctx, ui, &image.src, max_w, max_h)
+                .is_some()
+        } else {
+            false
+        };
+        if !rendered {
+            let label = if image.alt.trim().is_empty() {
+                std::path::Path::new(&image.src)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&image.src)
+                    .to_owned()
+            } else {
+                image.alt.trim().to_owned()
+            };
+            if compact_button(ui, p, &format!("🖼 {label}"))
+                .on_hover_text(&image.src)
+                .clicked()
+            {
+                let _ = open::that(&image.src);
+            }
+        }
+    };
+    if images.len() > 1 {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for image in images {
+                paint_one(ui, cache, image);
+            }
+        });
+    } else {
+        for image in images {
+            paint_one(ui, cache, image);
+        }
+    }
+    ui.add_space(4.0);
+}
+
+fn blockquote_content(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('>')?;
+    Some(rest.strip_prefix(' ').unwrap_or(rest))
+}
+
+fn center_block_kind(line: &str) -> Option<&'static str> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("<div") && (lower.contains("align=\"center\"") || lower.contains("align='center'")) {
+        return Some("div");
+    }
+    if lower.contains("<center>") {
+        return Some("center");
+    }
+    if lower.contains("<p") && (lower.contains("align=\"center\"") || lower.contains("align='center'")) {
+        return Some("p");
+    }
+    if lower.contains("<h1") && (lower.contains("align=\"center\"") || lower.contains("align='center'")) {
+        return Some("h1");
+    }
+    if lower.contains("<h2") && (lower.contains("align=\"center\"") || lower.contains("align='center'")) {
+        return Some("h2");
+    }
+    if lower.contains("<h3") && (lower.contains("align=\"center\"") || lower.contains("align='center'")) {
+        return Some("h3");
+    }
+    None
+}
+
+fn center_block_tags(kind: &str) -> (&'static str, &'static str) {
+    match kind {
+        "div" => ("<div", "</div>"),
+        "center" => ("<center>", "</center>"),
+        "p" => ("<p", "</p>"),
+        "h1" => ("<h1", "</h1>"),
+        "h2" => ("<h2", "</h2>"),
+        "h3" => ("<h3", "</h3>"),
+        _ => ("<div", "</div>"),
+    }
+}
+
+fn html_heading_size(line: &str) -> Option<f32> {
+    let lower = line.to_ascii_lowercase();
+    if lower.contains("<h1") {
+        Some(20.0)
+    } else if lower.contains("<h2") {
+        Some(18.0)
+    } else if lower.contains("<h3") {
+        Some(16.0)
+    } else {
+        None
+    }
+}
+
+fn render_centered_markdown_line(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    line: &str,
+    cache: &mut Option<&mut crate::community::MediaCache>,
+) {
+    let images = extract_line_images(line);
+    let text_raw = strip_images_from_line(line);
+    let text = strip_html_tags(&text_raw);
+    let text = text.trim();
+    let heading = html_heading_size(line);
+    if !text.is_empty() {
+        let base_size = heading.unwrap_or(12.5);
+        ui.vertical_centered(|ui| {
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                text_raw.trim(),
+                base_size,
+                p,
+                InlineStyleFlags {
+                    bold: if heading.is_some() { 1 } else { 0 },
+                    ..Default::default()
+                },
+            );
+            ui.add(egui::Label::new(job).wrap());
+        });
+        ui.add_space(2.0);
+    }
+    if !images.is_empty() {
+        render_image_refs(ctx, ui, p, cache, &images, true);
+    }
+}
+
+fn render_quote_block(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    lines: &[&str],
+) {
+    let frame = egui::Frame::NONE
+        .fill(p.surface_card)
+        .corner_radius(egui::CornerRadius::same(RADIUS_SM))
+        .inner_margin(egui::Margin::symmetric(14, 8));
+    let resp = frame.show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let mut last_blank = true;
+        for content in lines {
+            let text = content.trim();
+            if text.is_empty() {
+                if !last_blank {
+                    ui.add_space(6.0);
+                    last_blank = true;
+                }
+                continue;
+            }
+            last_blank = false;
+            let base_size = html_heading_size(text).unwrap_or(12.5);
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                text,
+                base_size,
+                p,
+                InlineStyleFlags::default(),
+            );
+            ui.add(egui::Label::new(job).wrap());
+            ui.add_space(2.0);
+        }
+    });
+    let rect = resp.response.rect;
+    ui.painter().vline(
+        rect.left() + 1.5,
+        rect.y_range(),
+        egui::Stroke::new(3.0_f32, p.primary),
+    );
+    ui.add_space(4.0);
+}
+
+/// Rich Markdown renderer with inline static image & animated GIF rendering (local files & cached remote URLs),
+/// plus a GitHub Profile README HTML subset (`<div align="center">`, `<img>`, `<br>`, entities, merged quotes).
 pub(crate) fn render_markdown_rich(
     ctx: &egui::Context,
     ui: &mut egui::Ui,
@@ -479,109 +1155,14 @@ pub(crate) fn render_markdown_rich(
     markdown: &str,
     mut media_cache: Option<&mut crate::community::MediaCache>,
 ) {
-    let append_inline = |job: &mut egui::text::LayoutJob, line: &str, base_size: f32| {
-        let mut rest = line;
-        while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix("**") {
-                if let Some(end) = after.find("**") {
-                    job.append(
-                        &after[..end],
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::proportional(base_size),
-                            color: p.ink,
-                            ..Default::default()
-                        },
-                    );
-                    rest = &after[end + 2..];
-                    continue;
-                }
-            }
-            if let Some(after) = rest.strip_prefix('`') {
-                if let Some(end) = after.find('`') {
-                    job.append(
-                        &after[..end],
-                        0.0,
-                        egui::TextFormat {
-                            font_id: egui::FontId::monospace((base_size - 0.8).max(10.5)),
-                            color: p.primary_active,
-                            background: p.surface_card,
-                            ..Default::default()
-                        },
-                    );
-                    rest = &after[end + 1..];
-                    continue;
-                }
-            }
-            if let Some(after) = rest.strip_prefix('*') {
-                if let Some(end) = after.find('*') {
-                    if end > 0 {
-                        job.append(
-                            &after[..end],
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(base_size),
-                                color: p.body,
-                                italics: true,
-                                ..Default::default()
-                            },
-                        );
-                        rest = &after[end + 1..];
-                        continue;
-                    }
-                }
-            }
-            if let Some(after) = rest.strip_prefix('[') {
-                if let Some(close_br) = after.find("](") {
-                    if let Some(close_par) = after[close_br + 2..].find(')') {
-                        let link_label = &after[..close_br];
-                        job.append(
-                            link_label,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: egui::FontId::proportional(base_size),
-                                color: p.primary,
-                                underline: egui::Stroke::new(1.0_f32, p.primary),
-                                ..Default::default()
-                            },
-                        );
-                        rest = &after[close_br + 2 + close_par + 1..];
-                        continue;
-                    }
-                }
-            }
-            let next = [
-                rest.find("**"),
-                rest.find('`'),
-                rest.find('*'),
-                rest.find('['),
-            ]
-            .into_iter()
-            .flatten()
-            .min()
-            .unwrap_or(rest.len());
-            let cut = if next == 0 {
-                rest.chars().next().map_or(rest.len(), char::len_utf8)
-            } else {
-                next
-            };
-            job.append(
-                &rest[..cut],
-                0.0,
-                egui::TextFormat {
-                    font_id: egui::FontId::proportional(base_size),
-                    color: p.body,
-                    ..Default::default()
-                },
-            );
-            rest = &rest[cut..];
-        }
-    };
-
+    let cleaned = strip_html_comments(markdown);
+    let lines: Vec<&str> = cleaned.lines().collect();
     let mut in_code_block = false;
     let mut code_buf = String::new();
+    let mut i = 0usize;
 
-    for raw_line in markdown.lines() {
+    while i < lines.len() {
+        let raw_line = lines[i];
         let trimmed = raw_line.trim();
         if trimmed.starts_with("```") {
             if in_code_block {
@@ -608,97 +1189,153 @@ pub(crate) fn render_markdown_rich(
             } else {
                 in_code_block = true;
             }
+            i += 1;
             continue;
         }
         if in_code_block {
             code_buf.push_str(raw_line);
             code_buf.push('\n');
+            i += 1;
             continue;
         }
         let line = trimmed;
         if line.is_empty() {
             ui.add_space(5.0);
+            i += 1;
             continue;
         }
         if line == "---" || line == "***" || line == "___" {
             ui.separator();
+            i += 1;
             continue;
         }
-        if line.contains("![") {
-            let segs = parse_markdown_image_segments(line);
-            for seg in segs {
-                match seg {
-                    Ok(text) if !text.trim().is_empty() => {
-                        let mut job = egui::text::LayoutJob::default();
-                        append_inline(&mut job, text.trim(), 12.5);
-                        ui.add(egui::Label::new(job).wrap());
-                    }
-                    Ok(_) => {}
-                    Err((alt, raw_target)) => {
-                        let target = raw_target.trim().trim_matches(['<', '>']);
-                        let max_w = ui.available_width().clamp(160.0, 560.0);
-                        let rendered = if let Some(cache) = media_cache.as_deref_mut() {
-                            cache.paint_media(ctx, ui, target, max_w, 340.0).is_some()
-                        } else {
-                            false
-                        };
-                        if !rendered {
-                            let label = if alt.trim().is_empty() {
-                                std::path::Path::new(target)
-                                    .file_name()
-                                    .and_then(|s| s.to_str())
-                                    .unwrap_or(target)
-                            } else {
-                                alt.trim()
-                            };
-                            if compact_button(ui, p, &format!("🖼 {label}"))
-                                .on_hover_text(target)
-                                .clicked()
-                            {
-                                let _ = open::that(target);
-                            }
-                        }
-                        ui.add_space(4.0);
-                    }
+
+        // Merge consecutive `>` lines into one GitHub-style quote container.
+        if blockquote_content(line).is_some() {
+            let mut quote_lines: Vec<&str> = Vec::new();
+            while i < lines.len() {
+                let current = lines[i].trim();
+                if let Some(content) = blockquote_content(current) {
+                    quote_lines.push(content);
+                    i += 1;
+                } else {
+                    break;
                 }
             }
+            render_quote_block(ui, p, &quote_lines);
             continue;
         }
+
+        // Centered HTML blocks used by GitHub Profile READMEs.
+        if let Some(kind) = center_block_kind(line) {
+            let (open_tag, close_tag) = center_block_tags(kind);
+            let lower = line.to_ascii_lowercase();
+            let mut depth = count_ci(&lower, open_tag) as i32 - count_ci(&lower, close_tag) as i32;
+            if depth <= 0 {
+                render_centered_markdown_line(ctx, ui, p, line, &mut media_cache);
+                i += 1;
+                continue;
+            }
+            let mut inner: Vec<&str> = Vec::new();
+            let mut j = i + 1;
+            let mut found = false;
+            while j < lines.len() {
+                let t = lines[j];
+                let lower_t = t.trim().to_ascii_lowercase();
+                inner.push(t);
+                depth += count_ci(&lower_t, open_tag) as i32 - count_ci(&lower_t, close_tag) as i32;
+                if depth <= 0 {
+                    found = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found {
+                for inner_line in inner {
+                    let t = inner_line.trim();
+                    if t.is_empty() {
+                        ui.add_space(3.0);
+                        continue;
+                    }
+                    let images = extract_line_images(t);
+                    let visible = strip_html_tags(&strip_images_from_line(t));
+                    if visible.trim().is_empty() && images.is_empty() {
+                        continue;
+                    }
+                    render_centered_markdown_line(ctx, ui, p, t, &mut media_cache);
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+
+        let images = extract_line_images(line);
+        if !images.is_empty() {
+            let text_raw = strip_images_from_line(line);
+            if !strip_html_tags(&text_raw).trim().is_empty() {
+                let mut job = egui::text::LayoutJob::default();
+                append_inline_html(&mut job, text_raw.trim(), 12.5, p, InlineStyleFlags::default());
+                ui.add(egui::Label::new(job).wrap());
+            }
+            render_image_refs(ctx, ui, p, &mut media_cache, &images, false);
+            i += 1;
+            continue;
+        }
+
+        // Drop pure HTML wrapper / comment lines that have no visible text.
+        let visible = strip_html_tags(line);
+        if visible.trim().is_empty() {
+            i += 1;
+            continue;
+        }
+
         if let Some(h) = line.strip_prefix("#### ") {
             ui.add_space(3.0);
-            ui.label(
-                egui::RichText::new(h.trim())
-                    .size(13.0)
-                    .strong()
-                    .color(p.ink),
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                h.trim(),
+                13.0,
+                p,
+                InlineStyleFlags { bold: 1, ..Default::default() },
             );
+            ui.add(egui::Label::new(job).wrap());
             ui.add_space(1.0);
         } else if let Some(h) = line.strip_prefix("### ") {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(h.trim())
-                    .size(14.0)
-                    .strong()
-                    .color(p.ink),
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                h.trim(),
+                14.0,
+                p,
+                InlineStyleFlags { bold: 1, ..Default::default() },
             );
+            ui.add(egui::Label::new(job).wrap());
             ui.add_space(2.0);
         } else if let Some(h) = line.strip_prefix("## ") {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(h.trim())
-                    .size(15.5)
-                    .strong()
-                    .color(p.ink),
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                h.trim(),
+                15.5,
+                p,
+                InlineStyleFlags { bold: 1, ..Default::default() },
             );
+            ui.add(egui::Label::new(job).wrap());
             ui.add_space(2.0);
         } else if let Some(h) = line.strip_prefix("# ") {
             ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(h.trim())
-                    .size(17.5)
-                    .strong()
-                    .color(p.ink),
+            let mut job = egui::text::LayoutJob::default();
+            append_inline_html(
+                &mut job,
+                h.trim(),
+                17.5,
+                p,
+                InlineStyleFlags { bold: 1, ..Default::default() },
             );
+            ui.add(egui::Label::new(job).wrap());
             ui.add_space(3.0);
         } else if let Some(item) = line
             .strip_prefix("- ")
@@ -709,7 +1346,7 @@ pub(crate) fn render_markdown_rich(
                 ui.spacing_mut().item_spacing.x = 6.0;
                 ui.label(egui::RichText::new("•").size(13.0).color(p.primary));
                 let mut job = egui::text::LayoutJob::default();
-                append_inline(&mut job, item.trim(), 12.5);
+                append_inline_html(&mut job, item.trim(), 12.5, p, InlineStyleFlags::default());
                 ui.add(egui::Label::new(job).wrap());
             });
             ui.add_space(2.0);
@@ -725,26 +1362,16 @@ pub(crate) fn render_markdown_rich(
                         .color(p.primary),
                 );
                 let mut job = egui::text::LayoutJob::default();
-                append_inline(&mut job, rest.trim(), 12.5);
+                append_inline_html(&mut job, rest.trim(), 12.5, p, InlineStyleFlags::default());
                 ui.add(egui::Label::new(job).wrap());
             });
             ui.add_space(2.0);
-        } else if let Some(q) = line.strip_prefix("> ") {
-            egui::Frame::NONE
-                .fill(p.primary_tint)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(10, 6))
-                .show(ui, |ui| {
-                    let mut job = egui::text::LayoutJob::default();
-                    append_inline(&mut job, q.trim(), 12.0);
-                    ui.add(egui::Label::new(job).wrap());
-                });
-            ui.add_space(3.0);
         } else {
             let mut job = egui::text::LayoutJob::default();
-            append_inline(&mut job, line, 12.5);
+            append_inline_html(&mut job, line, 12.5, p, InlineStyleFlags::default());
             ui.add(egui::Label::new(job).wrap());
         }
+        i += 1;
     }
 }
 
@@ -2425,6 +3052,32 @@ pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(20, 18))
 }
 
+pub(crate) fn modal_window(
+    ctx: &egui::Context,
+    p: &ThemePalette,
+    title: impl Into<egui::WidgetText>,
+) -> egui::Window<'static> {
+    egui::Window::new(title)
+        .default_pos(ctx.screen_rect().center())
+        .pivot(egui::Align2::CENTER_CENTER)
+        .constrain(true)
+        .order(egui::Order::Foreground)
+        .frame(styled_dialog_frame(p))
+        .collapsible(false)
+        .resizable(false)
+}
+
+pub(crate) fn dialog_escape(ctx: &egui::Context) -> bool {
+    !crate::win_hooks::is_ime_composing()
+        && ctx.input_mut(|i| i.focused && i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+}
+
+pub(crate) fn form_enter(ui: &egui::Ui, field: &egui::Response) -> bool {
+    (field.has_focus() || field.lost_focus())
+        && !crate::win_hooks::is_ime_composing()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+}
+
 /// Clean status / verification pill badge (no neon glow, disciplined editorial contrast).
 pub(crate) fn status_pill(
     ui: &mut egui::Ui,
@@ -2472,5 +3125,73 @@ mod model_search_tests {
         assert!(matches_model_query(model, "1214"));
         assert!(matches_model_query(model, "deep 4.1 1214"));
         assert!(!matches_model_query(model, "gpt-4o"));
+    }
+}
+
+#[cfg(test)]
+mod markdown_rich_tests {
+    use super::*;
+
+    #[test]
+    fn decodes_html_entities_named_and_numeric() {
+        assert_eq!(decode_html_entities("A &amp; B &lt;x&gt;"), "A & B <x>");
+        assert_eq!(decode_html_entities("&#20013;&#x6587;"), "中文");
+        assert_eq!(decode_html_entities("a&nbsp;b &unknown;"), "a b &unknown;");
+    }
+
+    #[test]
+    fn extracts_markdown_and_html_images_in_order() {
+        let line = r##"<a href="https://x"><img src="./a.svg?v=1" alt="hero" /></a> ![badge](./b.png) <img src='https://c/d.png'>"##;
+        let imgs = extract_line_images(line);
+        assert_eq!(imgs.len(), 3);
+        assert_eq!(imgs[0].src, "./a.svg?v=1");
+        assert_eq!(imgs[0].alt, "hero");
+        assert_eq!(imgs[1].src, "./b.png");
+        assert_eq!(imgs[2].src, "https://c/d.png");
+        let stripped = strip_images_from_line(line);
+        assert!(!stripped.contains("<img"));
+        assert!(!stripped.contains("!["));
+    }
+
+    #[test]
+    fn strips_comments_html_wrappers_and_detects_centered_blocks() {
+        let md = "<!-- hidden -->\n<div align=\"center\">\n  <picture><source srcset=\"x.webp\"><img src=\"a.png\"></picture>\n  <h1>Hello &amp; <sub>Folio</sub></h1>\n</div>";
+        let cleaned = strip_html_comments(md);
+        assert!(!cleaned.contains("hidden"));
+        assert!(cleaned.contains("a.png"));
+        assert_eq!(strip_html_tags("<strong>Hi</strong> &amp; <br/>bye"), "Hi & \nbye");
+        assert_eq!(center_block_kind("<div align=\"center\">"), Some("div"));
+        assert_eq!(center_block_kind("<p align='center'>"), Some("p"));
+        assert_eq!(center_block_kind("plain text"), None);
+    }
+
+    #[test]
+    fn consecutive_quotes_group_into_one_block_with_blank_paragraphs() {
+        let lines = ["> line one", ">", "> line &amp; two", "after"];
+        let mut quoted = Vec::new();
+        let mut index = 0;
+        while index < lines.len() {
+            if let Some(content) = blockquote_content(lines[index].trim()) {
+                quoted.push(content);
+                index += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(quoted, vec!["line one", "", "line &amp; two"]);
+        let lower = lines[0].to_ascii_lowercase();
+        assert_eq!(count_ci(&lower, "<div"), 0);
+    }
+
+    #[test]
+    fn renders_github_profile_readme_html_without_panicking() {
+        let ctx = egui::Context::default();
+        let p = ThemePalette::for_mode(false);
+        let md = "<!-- comment -->\n<div align=\"center\">\n  <img src=\"missing.png\" alt=\"hero\" />\n  <h1>Hello &amp; <sub>FolioLab</sub></h1>\n  <p><strong>Bold</strong> and <em>italic</em> and <code>code</code></p>\n</div>\n\n> first line\n>\n> second line &lt;tag&gt;\n>\n> <img src=\"missing2.svg\" />\n\n- item **bold**\n1. numbered\n";
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                render_markdown_rich(ctx, ui, &p, md, None);
+            });
+        });
     }
 }

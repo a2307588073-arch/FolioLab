@@ -72,17 +72,12 @@ impl PaperApp {
             Dialog::Share { .. } => "分享到群组",
             Dialog::Purge(_) => "彻底删除群组论文",
         };
-        let mut open = !ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        let mut open = !crate::theme::dialog_escape(ctx);
         let mut done = false;
-        egui::Window::new(egui::RichText::new(title).size(15.0).strong().color(p.ink))
+        crate::theme::modal_window(ctx, p, egui::RichText::new(title).size(15.0).strong().color(p.ink))
             .open(&mut open)
             .id(egui::Id::new("group_dialog"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-            .frame(crate::theme::styled_dialog_frame(p))
-            .collapsible(false)
             .default_width(440.)
-            .resizable(false)
             .show(ctx, |ui| {
                 ui.set_width(440.);
                 ui.add_space(4.);
@@ -209,8 +204,10 @@ impl PaperApp {
                     }
                     Dialog::RenamePaper(paper,title)=>{
                         ui.label("文献标题");
-                        ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(1024));
-                        if primary_button_state(ui,p,"保存",!title.trim().is_empty() && title.trim()!=paper.title,None,None).clicked(){
+                        let input = ui.add(egui::TextEdit::singleline(title).desired_width(f32::INFINITY).char_limit(1024));
+                        let enter = crate::theme::form_enter(ui, &input);
+                        let can_save = !title.trim().is_empty() && title.trim() != paper.title;
+                        if primary_button_state(ui,p,"保存",can_save,None,None).clicked() || (enter && can_save) {
                             paper.title=title.trim().to_owned();
                             self.submit_notice(&paper.group_id,SyncPayload::PaperUpsert{paper:(**paper).clone()});
                             done=true;
@@ -238,8 +235,7 @@ impl PaperApp {
                                 .char_limit(40)
                                 .desired_width(f32::INFINITY),
                         );
-                        let enter = resp.lost_focus()
-                            && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enter = crate::theme::form_enter(ui, &resp);
                         ui.add_space(8.0);
                         ui.weak("仅影响你在该群组的在线列表、群聊和新建批注中显示的名称，不影响账号用户名和其他群组。");
                         ui.add_space(10.0);
@@ -313,11 +309,12 @@ impl PaperApp {
                         });
                         ui.add_space(8.);
                         ui.label("群组名称");
-                        ui.add(
+                        let name_input = ui.add(
                             egui::TextEdit::singleline(name)
                                 .char_limit(80)
                                 .desired_width(f32::INFINITY),
                         );
+                        let name_enter = crate::theme::form_enter(ui, &name_input);
                         if *use_cloud {
                             ui.add_space(8.);
                             ui.label("云服务器地址（公网 IP:端口，默认端口 19876）");
@@ -389,6 +386,7 @@ impl PaperApp {
                                 None,
                             )
                             .clicked()
+                                || (name_enter && !name.trim().is_empty())
                             {
                                 self.create_group(name);
                                 done = true;
@@ -403,18 +401,20 @@ impl PaperApp {
                         section_header(ui, p, "通过服务器地址与 PIN 加入（云端 / 局域网通用）");
                         ui.add_space(4.);
                         ui.label("服务器地址（公网 IP:19876、域名或局域网 IP）");
-                        ui.add(
+                        let addr_input = ui.add(
                             egui::TextEdit::singleline(addr)
                                 .desired_width(f32::INFINITY),
                         );
                         ui.add_space(4.);
                         ui.label("6 位邀请码（PIN）");
-                        ui.add(
+                        let pin_input = ui.add(
                             egui::TextEdit::singleline(pin)
                                 .password(true)
                                 .char_limit(6)
                                 .desired_width(f32::INFINITY),
                         );
+                        let join_enter = crate::theme::form_enter(ui, &addr_input)
+                            || crate::theme::form_enter(ui, &pin_input);
                         ui.weak("提示：若不写端口号将自动使用默认端口 19876。");
                         ui.add_space(10.);
                         let busy = self.lan.jobs.contains_key("join");
@@ -427,6 +427,7 @@ impl PaperApp {
                             None,
                         )
                         .clicked()
+                            || (join_enter && !busy && !addr.trim().is_empty() && pin.len() == 6)
                         {
                             if let Err(e) = self.join_group(addr, pin, previous.as_deref()) {
                                 self.set_notice(NoticeKind::Error, e);
@@ -576,8 +577,11 @@ impl PaperApp {
                     Dialog::Folder{group,id,parent,name}=>{
                         ui.label(format!("上级目录　{}",folder_label(&self.lan.folders,parent.as_deref())));
                         ui.label("文件夹名称");
-                        ui.add(egui::TextEdit::singleline(name).char_limit(100).desired_width(f32::INFINITY));
-                        if primary_button_state(ui,p,"保存",!name.trim().is_empty(),None,None).clicked(){
+                        let input = ui.add(egui::TextEdit::singleline(name).char_limit(100).desired_width(f32::INFINITY));
+                        let enter = crate::theme::form_enter(ui, &input);
+                        if primary_button_state(ui,p,"保存",!name.trim().is_empty(),None,None).clicked()
+                            || (enter && !name.trim().is_empty())
+                        {
                             let folder=GroupFolder{id:id.clone().unwrap_or_else(||Uuid::new_v4().to_string()),
                                 group_id:group.clone(),parent_id:parent.clone(),name:name.trim().to_owned(),sort_order:0,updated_at:now(),deleted_at:None};
                             if id.is_none() {

@@ -6,11 +6,26 @@
 //!   Word/Markdown cursor-aware README editor with inline image/GIF preview, and detached OS windows for other users.
 
 use super::*;
+use super::community_overlays::{full_uv, paint_initial, show_lightbox, PreviewTarget};
+use crate::community::{paint_pool_emblem, pool_card_wallpaper, LightboxTarget};
 use crate::collab::community_proto::VerificationProfile;
 use crate::community::{
     format_short_time, BlogSubTab, BookmarkFilter, CommunitySettingsTab, CommunityTab,
     MessageCategory, ProfileTab,
 };
+
+fn github_avatar_url(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    if !matches!(url.host_str(), Some("github.com" | "www.github.com")) {
+        return None;
+    }
+    let mut segments = url.path_segments()?.filter(|segment| !segment.is_empty());
+    let user = segments.next()?;
+    if segments.next().is_some() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some(format!("https://github.com/{user}.png?size=512"))
+}
 
 fn profile_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     crate::theme::row_centered(ui, 28.0, |ui| {
@@ -212,44 +227,40 @@ impl PaperApp {
                             ui.set_width(ui.available_width());
                             ui.vertical(|ui| {
                                 crate::theme::row_centered(ui, 52.0, |ui| {
-                                    let (av, _) = ui.allocate_exact_size(
-                                        egui::vec2(48.0, 48.0),
-                                        egui::Sense::hover(),
+                                    let (av, response) = ui.allocate_exact_size(
+                                        egui::vec2(48.0, 48.0), egui::Sense::click(),
                                     );
-                                    if is_self {
-                                        self.ensure_avatar_texture(ctx);
-                                    }
-                                    if is_self && self.avatar_texture.is_some() {
-                                        if let Some(tex) = &self.avatar_texture {
-                                            ui.painter().image(
-                                                tex.id(),
-                                                av,
-                                                egui::Rect::from_min_max(
-                                                    egui::pos2(0.0, 0.0),
-                                                    egui::pos2(1.0, 1.0),
-                                                ),
-                                                egui::Color32::WHITE,
-                                            );
-                                        }
+                                    let image_url = if is_self {
+                                        None
                                     } else {
-                                        ui.painter().circle_filled(
-                                            av.center(),
-                                            23.0,
-                                            parse_hex_color(&self.identity.user_color),
-                                        );
-                                        let ch = display_name
-                                            .chars()
-                                            .next()
-                                            .unwrap_or('U')
-                                            .to_uppercase()
-                                            .to_string();
-                                        ui.painter().text(
-                                            av.center(),
-                                            egui::Align2::CENTER_CENTER,
-                                            ch,
-                                            egui::FontId::proportional(19.0),
-                                            egui::Color32::WHITE,
-                                        );
+                                        github_avatar_url(&view_profile.github_url)
+                                    };
+                                    let texture = if is_self {
+                                        self.ensure_avatar_texture(ctx);
+                                        self.avatar_texture.as_ref().map(|tex| tex.id())
+                                    } else {
+                                        image_url.as_deref()
+                                            .and_then(|url| self.community.media_cache.texture_and_size(ctx, url))
+                                            .map(|(texture, _)| texture)
+                                    };
+                                    if let Some(texture) = texture {
+                                        ui.painter().add(egui::epaint::RectShape::filled(
+                                            av, egui::CornerRadius::same(24), egui::Color32::WHITE,
+                                        ).with_texture(texture, full_uv()));
+                                    } else {
+                                        paint_initial(ui, av, &display_name, &self.identity.user_color);
+                                    }
+                                    if response.on_hover_text("点击查看大图").clicked() {
+                                        show_lightbox(ctx, LightboxTarget::Avatar {
+                                            display_name: display_name.clone(),
+                                            role: view_profile.academic_role.clone(),
+                                            university: view_profile.display_university().to_owned(),
+                                            edu_verified: view_profile.edu_verified,
+                                            endorsed: view_profile.endorsed,
+                                            is_self,
+                                            color_hex: self.identity.user_color.clone(),
+                                            image_url,
+                                        });
                                     }
                                     ui.add_space(8.0);
                                     let info_w = (ui.available_width() - 280.0).max(180.0);
@@ -708,106 +719,59 @@ impl PaperApp {
             ui.weak("暂无公开文库池");
             return;
         }
-        let cols = if ui.available_width() >= 560.0 { 2 } else { 1 };
-        let gap = 10.0;
-        let card_w = ((ui.available_width() - gap * (cols as f32 - 1.0)) / cols as f32).max(200.0);
+        let gap = 8.;
+        let width = ui.available_width();
+        let cols = (((width + gap) / (224. + gap)) as usize).clamp(1, 4);
+        let card_width = ((width - gap * (cols - 1) as f32) / cols as f32).min(270.);
         for chunk in pools.chunks(cols) {
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for pool in chunk {
-                    let resp = ui
-                        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-                            egui::Frame::NONE
-                                .fill(p.surface_input)
-                                .stroke(egui::Stroke::new(1.0_f32, p.hairline_soft))
-                                .corner_radius(egui::CornerRadius::same(RADIUS_MD))
-                                .inner_margin(egui::Margin::symmetric(14, 10))
-                                .show(ui, |ui| {
-                                    ui.set_width((card_w - 28.0).max(160.0));
-                                    ui.set_min_height(64.0);
-                                    ui.vertical(|ui| {
-                                        crate::theme::row_centered(ui, 22.0, |ui| {
-                                            let (ir, _) = ui.allocate_exact_size(
-                                                egui::vec2(15.0, 15.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            paint_icon(ui.painter(), ir, Icon::Folder, p.primary);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&pool.title)
-                                                        .size(TEXT_BASE)
-                                                        .strong()
-                                                        .color(p.ink),
-                                                )
-                                                .truncate(),
-                                            );
-                                        });
-                                        if !pool.description.is_empty() {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(&pool.description)
-                                                        .size(TEXT_XS)
-                                                        .color(p.muted),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
-                                        ui.add_space(4.0);
-                                        crate::theme::row_centered(ui, 20.0, |ui| {
-                                            if pool.visibility == "campus_verified" {
-                                                crate::theme::status_pill(
-                                                    ui,
-                                                    "校内私密",
-                                                    p.warning,
-                                                    p.warning_tint,
-                                                    p.warning_tint,
-                                                );
-                                            } else {
-                                                crate::theme::status_pill(
-                                                    ui,
-                                                    "公开",
-                                                    p.primary,
-                                                    p.primary_tint,
-                                                    p.primary_tint,
-                                                );
-                                            }
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "{} 篇",
-                                                    pool.paper_count
-                                                ))
-                                                .size(TEXT_XS)
-                                                .color(p.muted),
-                                            );
-                                            if !pool.university.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(&pool.university)
-                                                        .size(TEXT_XS)
-                                                        .color(if pool.owner_edu_verified {
-                                                            p.primary
-                                                        } else {
-                                                            p.muted_soft
-                                                        }),
-                                                );
-                                            }
-                                        });
-                                    });
-                                });
-                        })
-                        .response;
-                    if resp.clicked() {
-                        let uid = self.identity.user_id.clone();
-                        self.community.profile_preview_mode = false;
-                        self.community.tab = CommunityTab::Pools;
-                        self.community.selected_pool_id = Some(pool.id.clone());
-                        self.community.expanded_pool_ids.insert(pool.id.clone());
-                        self.community.load_pool_folders(&pool.id);
-                        self.community.load_pool_papers(&pool.id);
-                        self.community.load_pool_comments(&pool.id, &uid);
-                    }
+                    ui.push_id(&pool.id, |ui| {
+                        let (rect, response) = ui.allocate_exact_size(
+                            egui::vec2(card_width, 86.), egui::Sense::click(),
+                        );
+                        ui.painter().rect(rect, RADIUS_MD, p.surface_card,
+                            egui::Stroke::new(1.0_f32, p.hairline_soft), egui::StrokeKind::Inside);
+                        let theme = self.community.theme_for_university(&pool.university).cloned();
+                        if let Some(wallpaper) = pool_card_wallpaper(
+                            ui.ctx(), rect, theme.as_ref(), &mut self.community.media_cache,
+                            p, self.dark_mode, response.hovered(),
+                        ) {
+                            ui.painter().add(wallpaper);
+                        }
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(rect.shrink(9.)), |ui| {
+                            ui.set_clip_rect(ui.clip_rect().intersect(rect.shrink(5.)));
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            crate::theme::row_centered(ui, 22., |ui| {
+                                let (icon, _) = ui.allocate_exact_size(egui::Vec2::splat(22.), egui::Sense::hover());
+                                paint_pool_emblem(ui.ctx(), ui.painter(), icon, theme.as_ref(),
+                                    &mut self.community.media_cache, p.primary);
+                                ui.add(egui::Label::new(egui::RichText::new(&pool.title)
+                                    .strong().color(p.ink)).truncate());
+                            });
+                            ui.add_sized([ui.available_width(), 17.],
+                                egui::Label::new(egui::RichText::new(&pool.description).size(TEXT_XS)
+                                    .color(p.body)).truncate());
+                            crate::theme::row_centered(ui, 20., |ui| {
+                                let access = if pool.visibility == "campus_verified" { "校内私密" } else { "公开" };
+                                let details = if pool.university.is_empty() {
+                                    format!("{access} · {} 篇", pool.paper_count)
+                                } else {
+                                    format!("{access} · {} 篇 · {}", pool.paper_count, pool.university)
+                                };
+                                ui.add(egui::Label::new(egui::RichText::new(details)
+                                    .size(TEXT_XS).color(p.muted)).truncate());
+                            });
+                        });
+                        if response.on_hover_text("单击速览 · Ctrl+左键跳转").clicked() {
+                            self.open_community_target(ui.ctx(), PreviewTarget::Pool(pool.id.clone()),
+                                ui.input(|i| i.modifiers.ctrl), "", None);
+                        }
+                    });
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(gap);
         }
     }
 
@@ -878,13 +842,9 @@ impl PaperApp {
                         });
                 })
                 .response;
-            if resp.clicked() {
-                let uid = self.identity.user_id.clone();
-                self.community.profile_preview_mode = false;
-                self.community.tab = CommunityTab::Blog;
-                self.community.blog_sub_tab = BlogSubTab::Plaza;
-                self.community.selected_post_id = Some(post.id.clone());
-                self.community.load_post_comments(&post.id, &uid);
+            if resp.on_hover_text("单击速览 · Ctrl+左键跳转").clicked() {
+                self.open_community_target(ui.ctx(), PreviewTarget::Post(post.id.clone()),
+                    ui.input(|i| i.modifiers.ctrl), "", None);
             }
             ui.add_space(6.0);
         }
@@ -1385,20 +1345,14 @@ impl PaperApp {
                         });
                 })
                 .response;
-            if resp.clicked() {
-                let uid = self.identity.user_id.clone();
-                if entry.kind == "blog" {
-                    self.community.tab = CommunityTab::Blog;
-                    self.community.blog_sub_tab = BlogSubTab::Plaza;
-                    self.community.selected_post_id = Some(entry.target_id.clone());
-                    self.community.load_post_comments(&entry.target_id, &uid);
+            if resp.on_hover_text("单击速览 · Ctrl+左键跳转").clicked() {
+                let target = if entry.kind == "blog" {
+                    PreviewTarget::Post(entry.target_id.clone())
                 } else {
-                    self.community.tab = CommunityTab::Pools;
-                    self.community.selected_pool_id = Some(entry.target_id.clone());
-                    self.community.load_pool_folders(&entry.target_id);
-                    self.community.load_pool_papers(&entry.target_id);
-                    self.community.load_pool_comments(&entry.target_id, &uid);
-                }
+                    PreviewTarget::Pool(entry.target_id.clone())
+                };
+                self.open_community_target(ui.ctx(), target, ui.input(|i| i.modifiers.ctrl),
+                    &entry.content, None);
             }
             ui.add_space(6.0);
         }

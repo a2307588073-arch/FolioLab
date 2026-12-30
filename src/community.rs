@@ -266,6 +266,9 @@ pub(crate) struct MediaCache {
     remote_tx: Option<mpsc::Sender<(String, Option<PathBuf>)>>,
     remote_rx: Option<mpsc::Receiver<(String, Option<PathBuf>)>>,
     remote_files: HashMap<String, Option<PathBuf>>,
+    /// Set whenever the user clicks an inline image/GIF/SVG rendered via `paint_media`,
+    /// so the community window can open the in-app HD Lightbox instead of launching an external app.
+    pub clicked_image: Option<String>,
 }
 
 impl MediaCache {
@@ -384,7 +387,7 @@ impl MediaCache {
                 }),
         );
         if !is_sticker && resp.clicked() {
-            let _ = open::that(path);
+            self.clicked_image = Some(path.to_owned());
         }
         Some(resp)
     }
@@ -405,15 +408,7 @@ impl MediaCache {
         if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() < 8.0 || rect.height() < 8.0 {
             return false;
         }
-        let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
-        let draw_w = tex_size.x * scale;
-        let draw_h = tex_size.y * scale;
-        let uv_w = (rect.width() / draw_w).min(1.0);
-        let uv_h = (rect.height() / draw_h).min(1.0);
-        let uv = egui::Rect::from_min_max(
-            egui::pos2((1.0 - uv_w) * 0.5, (1.0 - uv_h) * 0.5),
-            egui::pos2(1.0 - (1.0 - uv_w) * 0.5, 1.0 - (1.0 - uv_h) * 0.5),
-        );
+        let uv = cover_uv(rect.size(), tex_size);
         let tint = if dark {
             egui::Color32::from_rgba_unmultiplied(185, 182, 178, alpha)
         } else {
@@ -421,6 +416,76 @@ impl MediaCache {
         };
         painter.with_clip_rect(rect).image(tex_id, rect, uv, tint);
         true
+    }
+}
+
+fn cover_uv(dst: egui::Vec2, src: egui::Vec2) -> egui::Rect {
+    let scale = (dst.x / src.x).max(dst.y / src.y);
+    egui::Rect::from_center_size(egui::pos2(0.5, 0.5), dst / (src * scale))
+}
+
+fn copy_attachment(source: &Path, directory: &Path) -> Option<String> {
+    let ext = source.extension()?.to_str()?.to_ascii_lowercase();
+    if !matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
+        return None;
+    }
+    std::fs::create_dir_all(directory).ok()?;
+    let destination = directory.join(format!("{}.{ext}", Uuid::new_v4().simple()));
+    std::fs::copy(source, &destination).ok()?;
+    Some(destination.to_string_lossy().into_owned())
+}
+
+pub(crate) fn attachment_input(
+    ui: &mut egui::Ui,
+    editor: egui::TextEdit<'_>,
+    salt: impl std::hash::Hash,
+    directory: &Path,
+    attachments: &mut Vec<String>,
+) -> egui::Response {
+    let id = ui.make_persistent_id(salt);
+    let ctx = ui.ctx().clone();
+    let paste = crate::win_hooks::image_paste_requested(&ctx)
+        || ui.input(|i| i.events.iter().any(|event| matches!(event, egui::Event::Paste(_))));
+    if paste && ctx.memory(|memory| memory.has_focus(id)) {
+        if let Some(path) = crate::win_hooks::paste_clipboard_image_to_dir(directory) {
+            crate::win_hooks::consume_image_paste(&ctx);
+            attachments.push(path.to_string_lossy().into_owned());
+        }
+    }
+    let response = ui.add(editor.id(id));
+    if response.contains_pointer() {
+        let paths = ui.input(|input| input.raw.dropped_files.clone());
+        attachments.extend(paths.iter().filter_map(|file| copy_attachment(file.path.as_deref()?, directory)));
+    }
+    response
+}
+
+pub(crate) fn attachment_previews(
+    ui: &mut egui::Ui,
+    cache: &mut MediaCache,
+    attachments: &mut Vec<String>,
+    salt: impl std::hash::Hash,
+) {
+    if attachments.is_empty() {
+        return;
+    }
+    let ctx = ui.ctx().clone();
+    let mut remove = None;
+    egui::ScrollArea::horizontal().id_salt(salt).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            for (index, path) in attachments.iter().enumerate() {
+                if cache.paint_media(&ctx, ui, path, 128., 66.).is_none() {
+                    let name = Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or("图片");
+                    ui.weak(name);
+                }
+                if ui.small_button("×").on_hover_text("移除此附件").clicked() {
+                    remove = Some(index);
+                }
+            }
+        });
+    });
+    if let Some(index) = remove {
+        attachments.remove(index);
     }
 }
 
@@ -512,10 +577,66 @@ pub(crate) fn paint_emoji_picker(
         });
 }
 
-/// Render a university-wide pool background:
-/// - `custom_image`: aspect-preserving `object-fit: cover` campus background with frosted scrim
-/// - uploaded `emblem_path` (or legacy `image_path` in emblem mode): 1:1 aspect-preserving emblem watermark
-/// - If no custom background AND no uploaded emblem exist, renders NOTHING (no distorted placeholder emblem!).
+/// Resolve the uploaded university emblem image path (if any).
+pub(crate) fn university_emblem_path(theme: Option<&UniversityTheme>) -> Option<&str> {
+    let th = theme?;
+    if !th.emblem_path.trim().is_empty() {
+        Some(th.emblem_path.trim())
+    } else if th.mode == "emblem" && !th.image_path.trim().is_empty() {
+        Some(th.image_path.trim())
+    } else {
+        None
+    }
+}
+
+pub(crate) fn pool_card_wallpaper(
+    ctx: &egui::Context,
+    rect: egui::Rect,
+    theme: Option<&UniversityTheme>,
+    media_cache: &mut MediaCache,
+    p: &ThemePalette,
+    dark: bool,
+    active: bool,
+) -> Option<egui::Shape> {
+    let th = theme.filter(|theme| theme.mode == "custom_image")?;
+    let (texture, size) = media_cache.texture_and_size(ctx, &th.image_path)?;
+    let radius = egui::CornerRadius::same(crate::theme::RADIUS_MD);
+    let tint = egui::Color32::WHITE.gamma_multiply(if dark { 0.36 } else { 0.43 });
+    let wallpaper = egui::epaint::RectShape::filled(rect, radius, tint)
+        .with_texture(texture, cover_uv(rect.size(), size));
+    let border = egui::epaint::RectShape::stroke(
+        rect, radius,
+        egui::Stroke::new(1.0_f32, if active { p.primary } else { p.hairline_soft }),
+        egui::StrokeKind::Inside,
+    );
+    Some(egui::Shape::Vec(vec![wallpaper.into(), border.into()]))
+}
+
+pub(crate) fn paint_pool_emblem(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    theme: Option<&UniversityTheme>,
+    media_cache: &mut MediaCache,
+    color: egui::Color32,
+) {
+    if let Some((texture, size)) =
+        university_emblem_path(theme).and_then(|path| media_cache.texture_and_size(ctx, path))
+    {
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        painter.image(
+            texture,
+            egui::Rect::from_center_size(rect.center(), size * scale),
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        crate::icons::paint_icon(painter, rect, crate::icons::Icon::Folder, color);
+    }
+}
+
+/// Preview renderer for the University Theme Vote modal (matches the exact pool folder card aesthetic,
+/// with crisp emblem icon + vivid wallpaper-style campus background and ZERO white veil).
 pub(crate) fn paint_university_background(
     ctx: &egui::Context,
     painter: &egui::Painter,
@@ -523,60 +644,28 @@ pub(crate) fn paint_university_background(
     university: &str,
     theme: Option<&UniversityTheme>,
     media_cache: &mut MediaCache,
-    _p: &ThemePalette,
+    p: &ThemePalette,
     dark: bool,
 ) {
     let uni = university.trim();
-    if uni.is_empty() || rect.width() < 80.0 || rect.height() < 80.0 {
+    if uni.is_empty() || rect.width() < 40.0 || rect.height() < 40.0 {
         return;
     }
-    let Some(th) = theme else {
-        return;
-    };
-    let clipped = painter.with_clip_rect(rect);
-    if th.mode == "custom_image" && !th.image_path.trim().is_empty() {
-        let alpha = if dark { 92 } else { 78 };
-        if media_cache.paint_cover(ctx, &clipped, rect, &th.image_path, alpha, dark) {
-            let veil = if dark {
-                egui::Color32::from_rgba_unmultiplied(20, 19, 17, 138)
-            } else {
-                egui::Color32::from_rgba_unmultiplied(250, 249, 245, 168)
-            };
-            clipped.rect_filled(rect, egui::CornerRadius::ZERO, veil);
-            return;
-        }
+    painter.rect(
+        rect, crate::theme::RADIUS_MD, p.surface_card,
+        egui::Stroke::new(1.0_f32, p.hairline_soft), egui::StrokeKind::Inside,
+    );
+    if let Some(wallpaper) = pool_card_wallpaper(ctx, rect, theme, media_cache, p, dark, false) {
+        painter.add(wallpaper);
     }
-    // Uploaded university emblem (strict 1:1 aspect-preserving watermark in bottom-right corner)
-    let emblem = if !th.emblem_path.trim().is_empty() {
-        th.emblem_path.trim()
-    } else if th.mode == "emblem" && !th.image_path.trim().is_empty() {
-        th.image_path.trim()
-    } else {
-        ""
-    };
-    if !emblem.is_empty() {
-        if let Some((tex_id, sz)) = media_cache.texture_and_size(ctx, emblem) {
-            let side = (rect.width().min(rect.height()) * 0.34).clamp(96.0, 188.0);
-            let aspect = (sz.x / sz.y.max(1.0)).clamp(0.4, 2.5);
-            let (w, h) = if aspect >= 1.0 {
-                (side, side / aspect)
-            } else {
-                (side * aspect, side)
-            };
-            let dst = egui::Rect::from_min_size(
-                egui::pos2(rect.right() - w - 24.0, rect.bottom() - h - 20.0),
-                egui::vec2(w, h),
-            );
-            let tint =
-                egui::Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 48 } else { 42 });
-            clipped.image(
-                tex_id,
-                dst,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                tint,
-            );
-        }
-    }
+    let icon = egui::Rect::from_center_size(
+        egui::pos2(rect.left() + 24., rect.center().y), egui::vec2(24., 24.),
+    );
+    paint_pool_emblem(ctx, painter, icon, theme, media_cache, p.primary);
+    painter.text(
+        egui::pos2(rect.left() + 46., rect.center().y), egui::Align2::LEFT_CENTER,
+        uni, egui::FontId::proportional(14.), p.ink,
+    );
 }
 
 fn download_remote_media(url: &str, cache_dir: &Path) -> Option<PathBuf> {
@@ -591,7 +680,7 @@ fn download_remote_media(url: &str, cache_dir: &Path) -> Option<PathBuf> {
         .and_then(|u| Path::new(u).extension())
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase())
-        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp"))
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"))
         .unwrap_or_else(|| "img".to_owned());
     let dst = cache_dir.join(format!("remote_{}.{ext}", &key[..16]));
     if dst.is_file() {
@@ -750,12 +839,66 @@ fn build_color_sticker_media(ctx: &egui::Context, key: &str) -> DecodedMedia {
     }
 }
 
+fn shared_svg_fontdb() -> &'static std::sync::Arc<resvg::usvg::fontdb::Database> {
+    static DB: std::sync::OnceLock<std::sync::Arc<resvg::usvg::fontdb::Database>> =
+        std::sync::OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        std::sync::Arc::new(db)
+    })
+}
+
+/// Rasterize an SVG document (including GitHub Profile SVG banners, badges & embedded images)
+/// at crisp 2x HiDPI resolution into premultiplied RGBA pixels.
+pub(crate) fn rasterize_svg_bytes(bytes: &[u8]) -> Option<([usize; 2], Vec<u8>)> {
+    let mut opt = resvg::usvg::Options::default();
+    opt.fontdb = shared_svg_fontdb().clone();
+    let tree = resvg::usvg::Tree::from_data(bytes, &opt).ok()?;
+    let sz = tree.size();
+    let base_w = sz.width().max(1.0);
+    let base_h = sz.height().max(1.0);
+    // Target 2x HiDPI capped cleanly at 1600px on longest side
+    let max_dim = base_w.max(base_h);
+    let scale = (2.0_f32).min(1600.0 / max_dim).max(0.25);
+    let pw = (base_w * scale).round().clamp(1.0, 1600.0) as u32;
+    let ph = (base_h * scale).round().clamp(1.0, 1600.0) as u32;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(pw, ph)?;
+    let transform = resvg::tiny_skia::Transform::from_scale(pw as f32 / base_w, ph as f32 / base_h);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+    Some(([pw as usize, ph as usize], pixmap.take()))
+}
+
+fn looks_like_svg(path: &Path, bytes: &[u8]) -> bool {
+    if path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
+    {
+        return true;
+    }
+    let head_len = bytes.len().min(512);
+    if let Ok(head) = std::str::from_utf8(&bytes[..head_len]) {
+        let lower = head.to_ascii_lowercase();
+        return lower.contains("<svg") || (lower.contains("<?xml") && lower.contains("svg"));
+    }
+    false
+}
+
 fn load_media_textures(ctx: &egui::Context, path: &str) -> Option<DecodedMedia> {
     let p = Path::new(path);
     if !p.is_file() {
         return None;
     }
     let bytes = std::fs::read(p).ok()?;
+    if looks_like_svg(p, &bytes) {
+        let ([w, h], rgba) = rasterize_svg_bytes(&bytes)?;
+        let ci = egui::ColorImage::from_rgba_premultiplied([w, h], &rgba);
+        let tex = ctx.load_texture(format!("comm_svg_{path}"), ci, egui::TextureOptions::LINEAR);
+        return Some(DecodedMedia {
+            frames: vec![(tex, 0)],
+            size: egui::vec2(w as f32, h as f32),
+        });
+    }
     let is_gif = p
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("gif"));
@@ -791,6 +934,24 @@ fn load_media_textures(ctx: &egui::Context, path: &str) -> Option<DecodedMedia> 
         frames: vec![(tex, 0)],
         size: egui::vec2(w as f32, h as f32),
     })
+}
+
+/// Lightbox target for in-app HD image/GIF/SVG preview or zoomed Avatar inspection.
+#[derive(Clone, Debug)]
+pub(crate) enum LightboxTarget {
+    Image {
+        path: String,
+    },
+    Avatar {
+        display_name: String,
+        role: String,
+        university: String,
+        edu_verified: bool,
+        endorsed: bool,
+        is_self: bool,
+        color_hex: String,
+        image_url: Option<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -964,6 +1125,7 @@ pub(crate) struct CommunityState {
     pub edit_pool_desc: String,
     pub edit_pool_discipline: String,
     pub edit_pool_tags: String,
+    pub edit_pool_bind_uni: bool,
     pub editing_paper_id: Option<String>,
     pub edit_paper_title: String,
     pub edit_paper_authors: String,
@@ -998,6 +1160,7 @@ pub(crate) struct CommunityState {
     pub settings_search: String,
     pub detached_post_ids: Vec<String>,
     pub detached_profile_users: Vec<DetachedProfileTarget>,
+    pub blog_comments_collapsed: bool,
     pub nickname_draft: String,
     pub profile_preview_mode: bool,
 
@@ -1061,7 +1224,7 @@ pub(crate) struct CommunityState {
     pub show_create_pool: bool,
     pub new_pool_title: String,
     pub new_pool_desc: String,
-    pub new_pool_uni: String,
+    pub new_pool_bind_uni: bool,
     pub new_pool_dept: String,
     pub new_pool_discipline: String,
     pub new_pool_tags: String,
@@ -1106,10 +1269,6 @@ pub(crate) struct CommunityState {
     pub focus_comment_input: bool,
 
     // Inline reply in Message Center
-    pub quick_reply_id: Option<String>,
-    pub quick_reply_text: String,
-    pub quick_reply_media: Vec<String>,
-    pub quick_reply_show_emoji: bool,
 }
 
 impl CommunityState {
@@ -1183,6 +1342,7 @@ impl CommunityState {
             edit_pool_desc: String::new(),
             edit_pool_discipline: String::new(),
             edit_pool_tags: String::new(),
+            edit_pool_bind_uni: false,
             editing_paper_id: None,
             edit_paper_title: String::new(),
             edit_paper_authors: String::new(),
@@ -1214,6 +1374,7 @@ impl CommunityState {
             settings_search: String::new(),
             detached_post_ids: Vec::new(),
             detached_profile_users: Vec::new(),
+            blog_comments_collapsed: false,
             nickname_draft: String::new(),
             profile_preview_mode: false,
             rail_width: 210.0,
@@ -1261,7 +1422,7 @@ impl CommunityState {
             show_create_pool: false,
             new_pool_title: String::new(),
             new_pool_desc: String::new(),
-            new_pool_uni: String::new(),
+            new_pool_bind_uni: true,
             new_pool_dept: String::new(),
             new_pool_discipline: String::new(),
             new_pool_tags: String::new(),
@@ -1296,10 +1457,6 @@ impl CommunityState {
             reply_to_comment_id: None,
             reply_to_author: None,
             focus_comment_input: false,
-            quick_reply_id: None,
-            quick_reply_text: String::new(),
-            quick_reply_media: Vec::new(),
-            quick_reply_show_emoji: false,
         };
         state.reload_local(user_id);
         state.poll_expired_urgent_posts(user_id);
@@ -2101,26 +2258,17 @@ impl CommunityState {
     /// Copy picked image/GIF into `community_media/` so comments/DMs remain valid even if original file moves.
     pub fn pick_media_files(&self) -> Vec<String> {
         let Some(files) = rfd::FileDialog::new()
-            .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp"])
+            .add_filter("图片 / GIF", &["png", "jpg", "jpeg", "gif", "webp", "svg"])
             .pick_files()
         else {
             return Vec::new();
         };
-        let media_dir = self.data_dir.join("community_media");
-        let _ = std::fs::create_dir_all(&media_dir);
-        let mut out = Vec::new();
-        for src in files {
-            let ext = src
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("png")
-                .to_ascii_lowercase();
-            let dst = media_dir.join(format!("{}.{ext}", Uuid::new_v4().simple()));
-            if std::fs::copy(&src, &dst).is_ok() {
-                out.push(dst.to_string_lossy().into_owned());
-            }
-        }
-        out
+        let media_dir = self.media_dir();
+        files.iter().filter_map(|source| copy_attachment(source, &media_dir)).collect()
+    }
+
+    pub fn media_dir(&self) -> PathBuf {
+        self.data_dir.join("community_media")
     }
 
     pub fn reload_local(&mut self, user_id: &str) {
@@ -2646,14 +2794,18 @@ impl CommunityState {
     }
 
     pub fn load_pool_papers(&mut self, pool_id: &str) {
-        let Some(db) = &self.db else { return };
+        self.pool_papers = self.read_pool_papers(pool_id);
+    }
+
+    pub fn read_pool_papers(&self, pool_id: &str) -> Vec<PublicPoolPaper> {
+        let Some(db) = &self.db else { return Vec::new() };
         if let Ok(mut stmt) = db.prepare(
             "SELECT id, pool_id, folder_id, COALESCE(sha256, ''), COALESCE(pdf_path, ''),
                     title, authors, year, journal, doi, abstract_text, contributor_id,
                     contributor_name, COALESCE(contributor_role, ''), created_at, COALESCE(updated_at, created_at)
              FROM public_pool_papers WHERE pool_id = ?1 ORDER BY COALESCE(updated_at, created_at) DESC",
         ) {
-            self.pool_papers = stmt
+            return stmt
                 .query_map([pool_id], |r| {
                     Ok(PublicPoolPaper {
                         id: r.get(0)?,
@@ -2678,10 +2830,15 @@ impl CommunityState {
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
         }
+        Vec::new()
     }
 
     pub fn load_pool_comments(&mut self, pool_id: &str, user_id: &str) {
-        let Some(db) = &self.db else { return };
+        self.pool_comments = self.read_pool_comments(pool_id, user_id);
+    }
+
+    pub fn read_pool_comments(&self, pool_id: &str, user_id: &str) -> Vec<PoolComment> {
+        let Some(db) = &self.db else { return Vec::new() };
         if let Ok(mut stmt) = db.prepare(
             "SELECT c.id, c.pool_id, c.author_id, c.author_name, c.author_university, c.author_edu_verified,
                     COALESCE(c.author_role, ''), c.content, COALESCE(c.media_json, '[]'),
@@ -2690,7 +2847,7 @@ impl CommunityState {
                     c.created_at
              FROM pool_comments c WHERE c.pool_id = ?1 ORDER BY c.created_at ASC",
         ) {
-            self.pool_comments = stmt
+            return stmt
                 .query_map(params![pool_id, user_id], |r| {
                     let media_raw: String = r.get(8)?;
                     Ok(PoolComment {
@@ -2712,10 +2869,15 @@ impl CommunityState {
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
         }
+        Vec::new()
     }
 
     pub fn load_post_comments(&mut self, post_id: &str, user_id: &str) {
-        let Some(db) = &self.db else { return };
+        self.comments = self.read_post_comments(post_id, user_id);
+    }
+
+    pub fn read_post_comments(&self, post_id: &str, user_id: &str) -> Vec<BlogComment> {
+        let Some(db) = &self.db else { return Vec::new() };
         if let Ok(mut stmt) = db.prepare(
             "SELECT c.id, c.post_id, c.parent_comment_id, c.author_id, c.author_name, c.author_university,
                     c.author_edu_verified, c.author_endorsed, COALESCE(c.author_role, ''),
@@ -2725,7 +2887,7 @@ impl CommunityState {
                     c.created_at
              FROM blog_comments c WHERE c.post_id = ?1 ORDER BY c.created_at ASC",
         ) {
-            self.comments = stmt
+            return stmt
                 .query_map(params![post_id, user_id], |r| {
                     let media_raw: String = r.get(10)?;
                     Ok(BlogComment {
@@ -2749,6 +2911,7 @@ impl CommunityState {
                 .map(|rows| rows.flatten().collect())
                 .unwrap_or_default();
         }
+        Vec::new()
     }
 
     pub fn record_history(&mut self, kind: &str, target_id: &str, title: &str, user_id: &str) {
@@ -3073,25 +3236,10 @@ impl CommunityState {
         } else {
             "public"
         };
-        let verified_uni = if self.profile.edu_verified {
-            Some(self.profile.edu_university.as_str())
-        } else if self.profile.endorsed {
-            Some(self.profile.endorsed_university.as_str())
+        let university = if self.new_pool_campus_only || self.new_pool_bind_uni {
+            self.pool_affiliation().unwrap_or_default().to_owned()
         } else {
-            None
-        };
-        let university = if self.new_pool_campus_only {
-            self.profile.edu_university.clone()
-        } else if !self.new_pool_uni.trim().is_empty() {
-            match validate_university_name(&self.new_pool_uni, verified_uni) {
-                Ok(v) => v,
-                Err(msg) => {
-                    self.set_feedback(false, msg);
-                    return;
-                }
-            }
-        } else {
-            self.profile.display_university().to_owned()
+            String::new()
         };
         let discipline = self
             .new_pool_discipline
@@ -3108,8 +3256,8 @@ impl CommunityState {
             .collect::<Vec<_>>()
             .join(",");
         let id = Uuid::new_v4().to_string();
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let result = self.db.as_ref().ok_or_else(|| "本地数据库未就绪".to_owned()).and_then(|db| {
+            db.execute(
                 "INSERT INTO public_pools(id, title, description, university, department, discipline, tags, visibility, owner_id, owner_name, owner_edu_verified, created_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
@@ -3126,7 +3274,11 @@ impl CommunityState {
                     if self.profile.edu_verified { 1 } else { 0 },
                     now()
                 ],
-            );
+            ).map_err(|err| err.to_string())
+        });
+        if let Err(err) = result {
+            self.set_feedback(false, format!("创建文库池失败：{err}"));
+            return;
         }
         self.new_pool_title.clear();
         self.new_pool_desc.clear();
@@ -3139,21 +3291,31 @@ impl CommunityState {
         self.set_feedback(true, "已创建文库池");
     }
 
-    pub fn update_pool(&mut self, pool_id: &str, title: &str, desc: &str, tags: &str, user_id: &str) {
-        self.update_pool_with_discipline(pool_id, title, desc, &self.edit_pool_discipline.clone(), tags, user_id);
+    pub fn pool_affiliation(&self) -> Option<&str> {
+        let uni = if self.profile.edu_verified {
+            self.profile.edu_university.trim()
+        } else if self.profile.endorsed {
+            self.profile.endorsed_university.trim()
+        } else {
+            ""
+        };
+        (!uni.is_empty()).then_some(uni)
     }
 
-    pub fn update_pool_with_discipline(
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_pool_full(
         &mut self,
         pool_id: &str,
         title: &str,
         desc: &str,
         discipline: &str,
         tags: &str,
+        university_override: Option<&str>,
         user_id: &str,
     ) {
         let t = title.trim();
         if t.is_empty() {
+            self.set_feedback(false, "文库名称不能为空");
             return;
         }
         let disc: String = discipline.trim().chars().take(12).collect();
@@ -3164,11 +3326,30 @@ impl CommunityState {
             .take(3)
             .collect::<Vec<_>>()
             .join(",");
-        if let Some(db) = &self.db {
-            let _ = db.execute(
-                "UPDATE public_pools SET title=?1, description=?2, discipline=?3, tags=?4 WHERE id=?5",
-                params![t, desc.trim(), disc, clean_tags, pool_id],
-            );
+        let affiliation = university_override.map(str::trim);
+        if affiliation.is_some_and(|uni| !uni.is_empty() && self.pool_affiliation() != Some(uni)) {
+            self.set_feedback(false, "仅可关联当前已认证高校");
+            return;
+        }
+        let result = self.db.as_ref().ok_or_else(|| "本地数据库未就绪".to_owned()).and_then(|db| {
+            db.execute(
+                "UPDATE public_pools SET title=?1, description=?2, discipline=?3, tags=?4,
+                        university=COALESCE(?5, university)
+                 WHERE id=?6 AND owner_id=?7
+                   AND (visibility <> 'campus_verified' OR ?5 IS NULL OR university = ?5)",
+                params![t, desc.trim(), disc, clean_tags, affiliation, pool_id, user_id],
+            ).map_err(|err| err.to_string())
+        });
+        match result {
+            Ok(1) => {}
+            Ok(_) => {
+                self.set_feedback(false, "更新文库池失败：无权修改或文库池已不存在");
+                return;
+            }
+            Err(err) => {
+                self.set_feedback(false, format!("更新文库池失败：{err}"));
+                return;
+            }
         }
         self.editing_pool_id = None;
         self.reload_local(user_id);
@@ -3811,39 +3992,57 @@ impl CommunityState {
     }
 
     pub fn add_pool_comment(&mut self, pool_id: &str, user_id: &str, author_name: &str) {
-        let content = self.pool_comment_draft.trim().to_owned();
-        if content.is_empty() && self.pool_comment_media.is_empty() {
-            return;
+        let content = self.pool_comment_draft.clone();
+        let media = self.pool_comment_media.clone();
+        if self.submit_pool_comment(pool_id, user_id, author_name, &content, &media) {
+            self.pool_comment_draft.clear();
+            self.pool_comment_media.clear();
         }
-        let media_json = serde_json::to_string(&self.pool_comment_media).unwrap_or_else(|_| "[]".into());
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+    }
+
+    pub fn submit_pool_comment(
+        &mut self, pool_id: &str, user_id: &str, author_name: &str,
+        content: &str, media: &[String],
+    ) -> bool {
+        let content = content.trim();
+        if content.is_empty() && media.is_empty() {
+            return false;
+        }
+        let media_json = serde_json::to_string(media).unwrap_or_else(|_| "[]".into());
+        let result = self.db.as_ref().ok_or_else(|| "本地数据库未就绪".to_owned()).and_then(|db| {
+            db.execute(
                 "INSERT INTO pool_comments(id, pool_id, author_id, author_name, author_university, author_edu_verified, author_role, content, media_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10 FROM public_pools
+                 WHERE id = ?2 AND (visibility <> 'campus_verified' OR (?6 = 1 AND university = ?11))",
                 params![
-                    Uuid::new_v4().to_string(),
-                    pool_id,
-                    user_id,
-                    author_name,
-                    self.profile.display_university(),
-                    if self.profile.edu_verified { 1 } else { 0 },
-                    self.profile.academic_role,
-                    content,
-                    media_json,
-                    now()
+                    Uuid::new_v4().to_string(), pool_id, user_id, author_name,
+                    self.profile.display_university(), self.profile.edu_verified, self.profile.academic_role,
+                    content, media_json, now(), self.profile.edu_university,
                 ],
-            );
+            ).map_err(|err| err.to_string())
+        });
+        if !self.confirm_comment_insert(result) {
+            return false;
         }
-        let pool_title = self
-            .pools
-            .iter()
-            .find(|p| p.id == pool_id)
-            .map(|p| p.title.clone())
-            .unwrap_or_default();
-        self.emit_mentions(&content, author_name, "mention", &pool_title, Some(pool_id), None);
-        self.pool_comment_draft.clear();
-        self.pool_comment_media.clear();
+        let pool_title = self.pools.iter().find(|p| p.id == pool_id)
+            .map(|p| p.title.clone()).unwrap_or_default();
+        self.emit_mentions(content, author_name, "mention", &pool_title, Some(pool_id), None);
         self.reload_local(user_id);
+        true
+    }
+
+    fn confirm_comment_insert(&mut self, result: Result<usize, String>) -> bool {
+        match result {
+            Ok(1) => true,
+            Ok(_) => {
+                self.set_feedback(false, "目标不存在或无权留言");
+                false
+            }
+            Err(err) => {
+                self.set_feedback(false, format!("发送留言失败：{err}"));
+                false
+            }
+        }
     }
 
     pub fn delete_pool_comment(&mut self, comment_id: &str, user_id: &str) {
@@ -4383,29 +4582,50 @@ impl CommunityState {
     }
 
     pub fn post_comment(&mut self, post_id: &str, user_id: &str, author_name: &str) {
-        let content = self.new_comment_draft.trim().to_owned();
-        if content.is_empty() && self.new_comment_media.is_empty() {
-            return;
+        let content = self.new_comment_draft.clone();
+        let media = self.new_comment_media.clone();
+        let reply_author = self.reply_to_author.clone();
+        let parent_id = self.reply_to_comment_id.clone();
+        if self.submit_post_comment(
+            post_id, user_id, author_name, &content, &media,
+            reply_author.as_deref(), parent_id.as_deref(),
+        ) {
+            self.new_comment_draft.clear();
+            self.new_comment_media.clear();
+            self.reply_to_comment_id = None;
+            self.reply_to_author = None;
         }
-        let target_reply_author = self.reply_to_author.clone();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_post_comment(
+        &mut self, post_id: &str, user_id: &str, author_name: &str,
+        content: &str, media: &[String], target_reply_author: Option<&str>,
+        parent_id: Option<&str>,
+    ) -> bool {
+        let content = content.trim();
+        if content.is_empty() && media.is_empty() {
+            return false;
+        }
         let final_content = if let Some(target_author) = &target_reply_author {
             if !content.is_empty() && !content.starts_with(&format!("@{target_author}")) {
                 format!("@{target_author} {content}")
             } else {
-                content
+                content.to_owned()
             }
         } else {
-            content
+            content.to_owned()
         };
-        let media_json = serde_json::to_string(&self.new_comment_media).unwrap_or_else(|_| "[]".into());
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let media_json = serde_json::to_string(media).unwrap_or_else(|_| "[]".into());
+        let result = self.db.as_ref().ok_or_else(|| "本地数据库未就绪".to_owned()).and_then(|db| {
+            db.execute(
                 "INSERT INTO blog_comments(id, post_id, parent_comment_id, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, content, media_json, created_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                 SELECT ?1, id, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12 FROM blog_posts
+                 WHERE id=?2 AND visibility <> 'draft'",
                 params![
                     Uuid::new_v4().to_string(),
                     post_id,
-                    self.reply_to_comment_id,
+                    parent_id,
                     user_id,
                     author_name,
                     self.profile.display_university(),
@@ -4416,7 +4636,10 @@ impl CommunityState {
                     media_json,
                     now()
                 ],
-            );
+            ).map_err(|err| err.to_string())
+        });
+        if !self.confirm_comment_insert(result) {
+            return false;
         }
         let post_info = self
             .posts
@@ -4424,10 +4647,10 @@ impl CommunityState {
             .find(|p| p.id == post_id)
             .map(|p| (p.title.clone(), p.author_name.clone()));
         if let Some((post_title, post_author)) = post_info {
-            let reply_target = target_reply_author.unwrap_or(post_author);
+            let reply_target = target_reply_author.unwrap_or(&post_author);
             if self.msg_settings.notify_reply {
                 self.push_notification(
-                    &reply_target,
+                    reply_target,
                     author_name,
                     "reply",
                     &format!("{author_name} 回复了「{post_title}」"),
@@ -4438,11 +4661,8 @@ impl CommunityState {
             }
             self.emit_mentions(&final_content, author_name, "mention", &post_title, None, Some(post_id));
         }
-        self.new_comment_draft.clear();
-        self.new_comment_media.clear();
-        self.reply_to_comment_id = None;
-        self.reply_to_author = None;
         self.reload_local(user_id);
+        true
     }
 
     pub fn toggle_like(&mut self, post_id: &str, user_id: &str, liker_name: &str) {
@@ -5015,33 +5235,99 @@ fn paper_link_matches(link: &DiscussionPaperLink, paper: &PublicPoolPaper) -> bo
     !l_title.is_empty() && l_title == p_title
 }
 
-fn rewrite_github_relative_images(md: &str, username: &str, branch: &str) -> String {
+pub(crate) fn rewrite_github_relative_images(md: &str, username: &str, branch: &str) -> String {
     let base = format!("https://raw.githubusercontent.com/{username}/{username}/{branch}/");
-    let mut out = String::with_capacity(md.len());
+    let resolve_url = |url: &str| -> String {
+        let u = url.trim();
+        if u.starts_with("http://")
+            || u.starts_with("https://")
+            || u.starts_with("data:")
+            || u.starts_with('#')
+            || u.is_empty()
+        {
+            u.to_owned()
+        } else {
+            format!("{base}{}", u.trim_start_matches("./").trim_start_matches('/'))
+        }
+    };
+    // Pass 1: Markdown `![alt](relative_url)`
+    let mut pass1 = String::with_capacity(md.len());
     let mut rest = md;
     while let Some(pos) = rest.find("![") {
-        out.push_str(&rest[..pos]);
+        pass1.push_str(&rest[..pos]);
         let after = &rest[pos + 2..];
         if let Some(br) = after.find("](") {
             let after_open = &after[br + 2..];
             if let Some(par) = after_open.find(')') {
                 let alt = &after[..br];
                 let url = after_open[..par].trim();
-                let resolved = if url.starts_with("http://") || url.starts_with("https://") {
-                    url.to_owned()
-                } else {
-                    format!("{base}{}", url.trim_start_matches("./").trim_start_matches('/'))
-                };
-                out.push_str(&format!("![{alt}]({resolved})"));
+                let resolved = resolve_url(url);
+                pass1.push_str(&format!("![{alt}]({resolved})"));
                 rest = &after_open[par + 1..];
                 continue;
             }
         }
-        out.push_str("![");
+        pass1.push_str("![");
         rest = after;
     }
-    out.push_str(rest);
+    pass1.push_str(rest);
+
+    // Pass 2: HTML `<img ... src="./assets/hero.svg?v=..." ...>` (single or double quotes)
+    let mut out = String::with_capacity(pass1.len());
+    let mut cur = pass1.as_str();
+    while let Some(lt) = cur.find('<') {
+        out.push_str(&cur[..lt]);
+        let after_lt = &cur[lt..];
+        let Some(gt) = after_lt.find('>') else {
+            out.push_str(after_lt);
+            cur = "";
+            break;
+        };
+        let tag = &after_lt[..=gt];
+        let lower_tag = tag.to_ascii_lowercase();
+        if lower_tag.starts_with("<img") || lower_tag.starts_with("<source") {
+            let rewritten = rewrite_html_attr_url(tag, "src", &resolve_url);
+            let rewritten = rewrite_html_attr_url(&rewritten, "srcset", &resolve_url);
+            out.push_str(&rewritten);
+        } else {
+            out.push_str(tag);
+        }
+        cur = &after_lt[gt + 1..];
+    }
+    out.push_str(cur);
     out
+}
+
+fn rewrite_html_attr_url(tag: &str, attr: &str, resolve: &dyn Fn(&str) -> String) -> String {
+    let lower = tag.to_ascii_lowercase();
+    let needle_dq = format!("{attr}=\"");
+    let needle_sq = format!("{attr}='");
+    if let Some(pos) = lower.find(&needle_dq) {
+        let val_start = pos + needle_dq.len();
+        if let Some(rel_end) = tag[val_start..].find('"') {
+            let val = &tag[val_start..val_start + rel_end];
+            let new_val = resolve(val);
+            return format!(
+                "{}{}{}",
+                &tag[..val_start],
+                new_val,
+                &tag[val_start + rel_end..]
+            );
+        }
+    } else if let Some(pos) = lower.find(&needle_sq) {
+        let val_start = pos + needle_sq.len();
+        if let Some(rel_end) = tag[val_start..].find('\'') {
+            let val = &tag[val_start..val_start + rel_end];
+            let new_val = resolve(val);
+            return format!(
+                "{}{}{}",
+                &tag[..val_start],
+                new_val,
+                &tag[val_start + rel_end..]
+            );
+        }
+    }
+    tag.to_owned()
 }
 
 fn fetch_github_profile_and_readme(username: &str) -> GitHubImportResult {
@@ -5984,5 +6270,60 @@ mod tests {
         drop(st_other);
         drop(st_reopen);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn github_readme_rewrites_markdown_and_html_images_including_query_strings() {
+        let md = "![hero](./assets/hero.svg?v=2)\n<div align=\"center\">\n  <img src=\"./assets/gallery.png?v=3\" width=\"100%\" />\n  <img src='https://example.com/badge.svg' />\n  <picture><source srcset=\"./assets/g.webp\"><img src=\"./assets/g.png\"></picture>\n</div>";
+        let out = rewrite_github_relative_images(md, "shiscool", "main");
+        assert!(out.contains(
+            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/hero.svg?v=2"
+        ));
+        assert!(out.contains(
+            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/gallery.png?v=3"
+        ));
+        assert!(out.contains("https://example.com/badge.svg"));
+        assert!(out.contains(
+            "https://raw.githubusercontent.com/shiscool/shiscool/main/assets/g.png"
+        ));
+        assert!(out.contains(
+            "srcset=\"https://raw.githubusercontent.com/shiscool/shiscool/main/assets/g.webp\""
+        ));
+        assert!(!out.contains("src=\"./"));
+        assert!(!out.contains("srcset=\"./"));
+    }
+
+    #[test]
+    fn svg_rasterizes_to_hidpi_premultiplied_rgba() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#2b5b84"/></svg>"##;
+        let ([w, h], rgba) = rasterize_svg_bytes(svg).expect("svg should rasterize");
+        assert_eq!((w, h), (80, 40));
+        assert_eq!(rgba.len(), w * h * 4);
+        let opaque = rgba.chunks_exact(4).filter(|px| px[3] == 255).count();
+        assert!(opaque > 0);
+    }
+
+    #[test]
+    fn attachment_copy_only_accepts_supported_image_formats() {
+        let dir = std::env::temp_dir().join(format!("foliolab_attach_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("sample.png");
+        std::fs::write(&png, b"fake png bytes").unwrap();
+        let out_dir = dir.join("copied");
+        let copied = copy_attachment(&png, &out_dir).expect("png copied");
+        assert!(Path::new(&copied).is_file());
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, b"text").unwrap();
+        assert!(copy_attachment(&txt, &out_dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cover_uv_crops_without_distortion() {
+        let uv = cover_uv(egui::vec2(100.0, 50.0), egui::vec2(200.0, 200.0));
+        assert!((uv.width() - 1.0).abs() < 1e-4);
+        assert!((uv.height() - 0.5).abs() < 1e-4);
+        assert!((uv.center().x - 0.5).abs() < 1e-4);
+        assert!((uv.center().y - 0.5).abs() < 1e-4);
     }
 }

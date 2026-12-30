@@ -5,6 +5,7 @@ mod ai_tools;
 mod citation_panel;
 mod community_discussions;
 mod community_messages;
+mod community_overlays;
 mod community_pools;
 mod community_profile;
 mod community_window;

@@ -747,17 +747,13 @@ pub(crate) fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color:
             painter.line_segment([v(0.38, -0.06), v(0.38, 0.24)], thin);
         }
         Icon::RoleStudent => {
-            // Open notebook / scholar pen badge for Student (学生)
             let v = |x: f32, y: f32| c + Vec2::new(x * s, y * s);
+            painter.circle_stroke(v(0.0, -0.20), s * 0.15, stroke);
             painter.add(egui::Shape::line(
-                vec![v(-0.38, -0.26), v(-0.04, -0.26), v(0.0, -0.18), v(0.04, -0.26), v(0.38, -0.26)],
+                vec![v(-0.32, 0.34), v(-0.30, 0.23), v(-0.19, 0.10),
+                     v(0.0, 0.06), v(0.19, 0.10), v(0.30, 0.23), v(0.32, 0.34)],
                 stroke,
             ));
-            painter.add(egui::Shape::line(
-                vec![v(-0.38, -0.26), v(-0.38, 0.28), v(-0.04, 0.28), v(0.0, 0.34), v(0.04, 0.28), v(0.38, 0.28), v(0.38, -0.26)],
-                stroke,
-            ));
-            painter.line_segment([v(0.0, -0.18), v(0.0, 0.34)], thin);
         }
         Icon::RoleAlumni => {
             // Ribbon medal badge for Alumni (校友)
