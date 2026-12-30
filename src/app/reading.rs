@@ -278,16 +278,88 @@ impl PaperApp {
 
     pub(super) fn open_community_pdf(
         &mut self,
+        paper_id: &str,
         title: &str,
+        doi: &str,
         sha256: &str,
         pdf_path: &str,
     ) -> Result<(), String> {
-        let path = PathBuf::from(pdf_path);
+        let mut path = PathBuf::from(pdf_path);
+        let mut hash = sha256.to_owned();
+        // Legacy fallback (Image #12): if an older pool entry has empty/missing pdf_path,
+        // automatically look up the local personal library by sha256 -> doi -> title and backfill!
         if !path.is_file() {
-            return Err("该文献尚未关联本地 PDF 文件，请先上传 PDF。".into());
+            let found: Option<(String, String)> = (|| {
+                if !sha256.trim().is_empty() {
+                    if let Ok(Some(pair)) = self
+                        .db
+                        .query_row(
+                            "SELECT pdf_path, file_hash FROM papers WHERE file_hash = ?1 AND pdf_path != '' LIMIT 1",
+                            [sha256.trim()],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()
+                    {
+                        if Path::new(&pair.0).is_file() {
+                            return Some(pair);
+                        }
+                    }
+                }
+                if !doi.trim().is_empty() {
+                    if let Ok(Some(pair)) = self
+                        .db
+                        .query_row(
+                            "SELECT pdf_path, file_hash FROM papers WHERE LOWER(TRIM(doi)) = LOWER(TRIM(?1)) AND pdf_path != '' LIMIT 1",
+                            [doi.trim()],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()
+                    {
+                        if Path::new(&pair.0).is_file() {
+                            return Some(pair);
+                        }
+                    }
+                }
+                if !title.trim().is_empty() {
+                    if let Ok(Some(pair)) = self
+                        .db
+                        .query_row(
+                            "SELECT pdf_path, file_hash FROM papers WHERE LOWER(TRIM(title)) = LOWER(TRIM(?1)) AND pdf_path != '' LIMIT 1",
+                            [title.trim()],
+                            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+                        )
+                        .optional()
+                    {
+                        if Path::new(&pair.0).is_file() {
+                            return Some(pair);
+                        }
+                    }
+                }
+                None
+            })();
+            if let Some((local_pdf, local_hash)) = found {
+                let uid = self.identity.user_id.clone();
+                if let Ok((new_hash, new_path)) =
+                    self.community
+                        .backfill_pool_paper_pdf(paper_id, Path::new(&local_pdf), &uid)
+                {
+                    path = PathBuf::from(new_path);
+                    hash = if !new_hash.is_empty() {
+                        new_hash
+                    } else {
+                        local_hash
+                    };
+                } else {
+                    path = PathBuf::from(local_pdf);
+                    hash = local_hash;
+                }
+            }
         }
-        let hash = if valid_hash(sha256) {
-            sha256.to_owned()
+        if !path.is_file() {
+            return Err("未找到本地 PDF 文件：若是旧版本上传或他人共享，请重新上传或等待云端拉取。".into());
+        }
+        let hash = if valid_hash(&hash) {
+            hash
         } else {
             pdf_tools::file_hash(&path)?
         };

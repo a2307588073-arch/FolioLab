@@ -1533,7 +1533,13 @@ impl PaperApp {
         }
     }
 
-    fn settings_general(&mut self, ui: &mut egui::Ui, p: &ThemePalette, is_zh: bool, w: f32) {
+    pub(super) fn settings_general(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &ThemePalette,
+        is_zh: bool,
+        w: f32,
+    ) {
         ui.label(
             egui::RichText::new(if is_zh { "常规与外观" } else { "General" })
                 .size(TEXT_LG)

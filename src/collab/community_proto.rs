@@ -129,9 +129,27 @@ pub(crate) struct VerificationProfile {
     #[serde(default)]
     pub self_campus: String,
     #[serde(default)]
+    pub academic_role: String,
+    #[serde(default)]
+    pub lab_name: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub website_url: String,
+    #[serde(default)]
+    pub github_url: String,
+    #[serde(default)]
+    pub scholar_url: String,
+    #[serde(default)]
+    pub orcid: String,
+    #[serde(default)]
+    pub public_email: String,
+    #[serde(default)]
     pub bio: String,
     #[serde(default)]
     pub research_interests: String,
+    #[serde(default)]
+    pub profile_readme: String,
 }
 
 impl VerificationProfile {
@@ -268,6 +286,40 @@ pub(crate) struct DirectMessage {
     pub media_paths: Vec<String>,
     pub read: bool,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct UniversityTheme {
+    pub university: String,
+    /// `"emblem"` (默认校徽水印) | `"custom_image"` (高校内部投票选定背景)
+    pub mode: String,
+    #[serde(default)]
+    pub image_path: String,
+    #[serde(default)]
+    pub updated_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct ThemeVoteProposal {
+    pub id: String,
+    pub university: String,
+    pub proposer_id: String,
+    pub proposer_name: String,
+    pub target_mode: String, // "custom_image" | "emblem"
+    #[serde(default)]
+    pub image_path: String,
+    #[serde(default)]
+    pub description: String,
+    pub duration_hours: u32,
+    pub created_at: String,
+    pub expires_at: String,
+    pub status: String, // "active" | "approved" | "rejected"
+    #[serde(default)]
+    pub yes_votes: usize,
+    #[serde(default)]
+    pub no_votes: usize,
+    #[serde(default)]
+    pub my_vote: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

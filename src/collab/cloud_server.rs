@@ -958,9 +958,7 @@ fn load_verification_profile(db: &Connection, user_id: &str) -> VerificationProf
                 endorsed_by: r.get(7)?,
                 self_university: r.get(8)?,
                 self_department: r.get(9)?,
-                self_campus: String::new(),
-                bio: String::new(),
-                research_interests: String::new(),
+                ..Default::default()
             })
         },
     )

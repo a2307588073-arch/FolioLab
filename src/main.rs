@@ -58,24 +58,40 @@ fn main() -> eframe::Result<()> {
         "Local Paper Vault",
         options,
         Box::new(move |creation_context| {
-            let font_candidates = [
+            let cjk_candidates = [
                 "C:/Windows/Fonts/msyh.ttc",
                 "C:/Windows/Fonts/msyh.TTF",
                 "C:/Windows/Fonts/msyh.ttf",
                 "C:/Windows/Fonts/simhei.ttf",
             ];
-            if let Some(bytes) = font_candidates.iter().find_map(|p| fs::read(p).ok()) {
-                let mut fonts = egui::FontDefinitions::default();
+            let emoji_candidates = [
+                ("paper-vault-emoji", "C:/Windows/Fonts/seguiemj.ttf"),
+                ("paper-vault-symbol", "C:/Windows/Fonts/seguisym.ttf"),
+            ];
+            let mut fonts = egui::FontDefinitions::default();
+            let mut custom_order: Vec<String> = Vec::new();
+            if let Some(bytes) = cjk_candidates.iter().find_map(|p| fs::read(p).ok()) {
                 fonts.font_data.insert(
                     "paper-vault-cjk".to_owned(),
                     egui::FontData::from_owned(bytes).into(),
                 );
+                custom_order.push("paper-vault-cjk".to_owned());
+            }
+            for (name, path) in emoji_candidates {
+                if let Ok(bytes) = fs::read(path) {
+                    fonts.font_data.insert(
+                        name.to_owned(),
+                        egui::FontData::from_owned(bytes).into(),
+                    );
+                    custom_order.push(name.to_owned());
+                }
+            }
+            if !custom_order.is_empty() {
                 for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                    fonts
-                        .families
-                        .entry(family)
-                        .or_default()
-                        .insert(0, "paper-vault-cjk".to_owned());
+                    let list = fonts.families.entry(family).or_default();
+                    for (idx, font_name) in custom_order.iter().enumerate() {
+                        list.insert(idx, font_name.clone());
+                    }
                 }
                 creation_context.egui_ctx.set_fonts(fonts);
             }

@@ -1988,6 +1988,185 @@ pub(crate) fn row_centered<R>(
     .inner
 }
 
+/// Pixel-exact 28px dropdown button replacing `egui::ComboBox` in horizontal toolbars & filter rows.
+/// Guarantees 0px vertical offset relative to adjacent labels, pills, and buttons.
+pub(crate) fn aligned_dropdown(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: impl std::hash::Hash,
+    width: f32,
+    selected_text: &str,
+    add_items: impl FnOnce(&mut egui::Ui),
+) -> egui::Response {
+    let popup_id = ui.make_persistent_id(id_salt);
+    let is_open = ui.memory(|m| m.is_popup_open(popup_id));
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width.max(76.0), 28.0), egui::Sense::click());
+    if ui.is_rect_visible(rect) {
+        let fill = if is_open || resp.hovered() {
+            p.surface_card
+        } else {
+            p.surface_input
+        };
+        let stroke_col = if is_open {
+            p.primary
+        } else if resp.hovered() {
+            p.muted_soft
+        } else {
+            p.hairline
+        };
+        ui.painter().rect(
+            rect,
+            egui::CornerRadius::same(RADIUS_MD),
+            fill,
+            egui::Stroke::new(1.0_f32, stroke_col),
+            egui::StrokeKind::Inside,
+        );
+        let text_clip = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 9.0, rect.top()),
+            egui::pos2(rect.right() - 22.0, rect.bottom()),
+        );
+        let galley = ui.painter().layout_no_wrap(
+            selected_text.to_owned(),
+            egui::FontId::proportional(TEXT_SM),
+            p.ink,
+        );
+        ui.painter().with_clip_rect(text_clip).galley(
+            egui::pos2(rect.left() + 10.0, rect.center().y - galley.size().y * 0.5),
+            galley,
+            p.ink,
+        );
+        // Crisp centered downward chevron
+        let cx = rect.right() - 12.0;
+        let cy = rect.center().y;
+        let s = egui::Stroke::new(1.4_f32, if is_open { p.primary } else { p.muted });
+        ui.painter().line_segment([egui::pos2(cx - 3.2, cy - 1.5), egui::pos2(cx, cy + 2.0)], s);
+        ui.painter().line_segment([egui::pos2(cx, cy + 2.0), egui::pos2(cx + 3.2, cy - 1.5)], s);
+    }
+    if resp.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    egui::popup_below_widget(
+        ui,
+        popup_id,
+        &resp,
+        egui::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            apply_context_menu_style(ui, p);
+            ui.set_min_width(width.max(124.0));
+            ui.vertical(|ui| {
+                add_items(ui);
+            });
+        },
+    );
+    resp
+}
+
+/// Smart right/left-flipping context submenu that NEVER overlaps its parent menu near the right window edge.
+pub(crate) fn ctx_submenu(
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    let sub_id = ui.make_persistent_id(("ctx_sub", id_salt));
+    let active_key = egui::Id::new(("ctx_sub_active_group", ui.layer_id()));
+    let desired = egui::vec2(ui.available_width().max(176.0), 27.0);
+    let (rect, resp) = ui.allocate_exact_size(desired, egui::Sense::click());
+    let prev_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<egui::Id>>(active_key).flatten())
+        == Some(sub_id);
+
+    if resp.hovered() || resp.clicked() {
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(active_key, Some(sub_id)));
+    }
+    let mut is_open = ui
+        .ctx()
+        .data(|d| d.get_temp::<Option<egui::Id>>(active_key).flatten())
+        == Some(sub_id);
+
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() || is_open {
+            ui.painter().rect_filled(
+                rect,
+                egui::CornerRadius::same(RADIUS_SM),
+                p.primary_tint,
+            );
+        }
+        ui.painter().text(
+            egui::pos2(rect.left() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            label,
+            egui::FontId::proportional(TEXT_BASE),
+            if resp.hovered() || is_open {
+                p.ink
+            } else {
+                p.body
+            },
+        );
+        let cx = rect.right() - 10.0;
+        let cy = rect.center().y;
+        let s = egui::Stroke::new(1.3_f32, if is_open { p.primary } else { p.muted });
+        ui.painter().line_segment([egui::pos2(cx - 2.0, cy - 3.5), egui::pos2(cx + 2.0, cy)], s);
+        ui.painter().line_segment([egui::pos2(cx + 2.0, cy), egui::pos2(cx - 2.0, cy + 3.5)], s);
+    }
+
+    if is_open {
+        let screen = ui.ctx().screen_rect();
+        let parent_rect = ui.clip_rect().intersect(screen);
+        let est_w = 204.0;
+        let right_edge = rect.right().max(parent_rect.right());
+        let left_edge = rect.left().min(parent_rect.left());
+        let open_right = right_edge + 6.0 + est_w <= screen.right() - 8.0;
+        let pos_x = if open_right {
+            right_edge + 4.0
+        } else {
+            (left_edge - est_w - 4.0).max(screen.left() + 8.0)
+        };
+        let pos_y = rect.top().clamp(screen.top() + 8.0, (screen.bottom() - 160.0).max(8.0));
+
+        let mut close_all = false;
+        let area = egui::Area::new(sub_id)
+            .order(egui::Order::Tooltip)
+            .fixed_pos(egui::pos2(pos_x, pos_y))
+            .constrain(true)
+            .show(ui.ctx(), |sub_ui| {
+                egui::Frame::popup(sub_ui.style())
+                    .fill(p.canvas)
+                    .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+                    .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(sub_ui, |sub_ui| {
+                        apply_context_menu_style(sub_ui, p);
+                        sub_ui.set_min_width(190.0);
+                        sub_ui.set_max_width(240.0);
+                        sub_ui.vertical(|sub_ui| {
+                            add_contents(sub_ui);
+                        });
+                        if sub_ui.input(|i| i.pointer.any_released()) && sub_ui.rect_contains_pointer(sub_ui.max_rect()) {
+                            close_all = true;
+                        }
+                    });
+            });
+
+        // Keep open while pointer is over the trigger row, the bridge gap, or the submenu itself
+        if let Some(ptr) = ui.ctx().pointer_latest_pos() {
+            let bridge = rect.union(area.response.rect).expand(10.0);
+            if prev_open && !rect.expand(4.0).contains(ptr) && !area.response.rect.expand(6.0).contains(ptr) && !bridge.contains(ptr) {
+                is_open = false;
+            }
+        }
+        if close_all || !is_open {
+            ui.ctx().data_mut(|d| d.insert_temp::<Option<egui::Id>>(active_key, None));
+            if close_all {
+                ui.close_menu();
+            }
+        }
+    }
+}
+
 /// Editorial secondary dialog frame (Hallmark-inspired clean surface, generous padding, crisp hairline).
 pub(crate) fn styled_dialog_frame(p: &ThemePalette) -> egui::Frame {
     egui::Frame::NONE

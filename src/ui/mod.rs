@@ -138,10 +138,11 @@ impl PaperApp {
         })
         .clicked()
         {
-            self.community.open = !self.community.open;
             if self.community.open {
+                self.community.open = false;
+            } else {
                 let uid = self.identity.user_id.clone();
-                self.community.reload_local(&uid);
+                self.community.mark_opened(&uid);
             }
         }
     }

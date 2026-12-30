@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::community::{
-    format_short_time, BlogSubTab, CommunityTab, MessageCategory, EMOJI_PRESETS,
+    format_short_time, paint_emoji_picker, BlogSubTab, CommunityTab, MessageCategory,
 };
 use std::collections::BTreeMap;
 
@@ -104,16 +104,16 @@ impl PaperApp {
                         self.community_dm_panes(ctx, ui, p, body_w, avail_h)
                     }
                     MessageCategory::Replies => {
-                        self.community_notification_list(ui, p, "reply", "暂无回复消息")
+                        self.community_notification_list(ctx, ui, p, "reply", "暂无回复消息")
                     }
                     MessageCategory::Mentions => {
-                        self.community_notification_list(ui, p, "mention", "暂无 @ 我的消息")
+                        self.community_notification_list(ctx, ui, p, "mention", "暂无 @ 我的消息")
                     }
                     MessageCategory::Likes => {
-                        self.community_notification_list(ui, p, "like", "暂无收到的赞")
+                        self.community_notification_list(ctx, ui, p, "like", "暂无收到的赞")
                     }
                     MessageCategory::System => {
-                        self.community_notification_list(ui, p, "system", "暂无系统通知")
+                        self.community_notification_list(ctx, ui, p, "system", "暂无系统通知")
                     }
                     MessageCategory::Settings => self.community_message_settings_panel(ui, p),
                 });
@@ -446,14 +446,17 @@ impl PaperApp {
                         }
                     });
                     if self.community.show_dm_emoji {
-                        ui.horizontal_wrapped(|ui| {
-                            for &em in EMOJI_PRESETS {
-                                if ui.small_button(em).clicked() {
-                                    self.community.dm_input_draft.push_str(em);
-                                    self.community.show_dm_emoji = false;
-                                }
-                            }
-                        });
+                        ui.add_space(4.0);
+                        paint_emoji_picker(
+                            ctx,
+                            ui,
+                            p,
+                            &mut self.community.media_cache,
+                            &mut self.community.dm_input_draft,
+                            &mut self.community.dm_media_draft,
+                            &mut self.community.show_dm_emoji,
+                            ("dm_emoji", &peer),
+                        );
                     }
                     ui.add_space(4.0);
                     crate::theme::row_centered(ui, 30.0, |ui| {
@@ -476,6 +479,7 @@ impl PaperApp {
 
     fn community_notification_list(
         &mut self,
+        ctx: &egui::Context,
         ui: &mut egui::Ui,
         p: &ThemePalette,
         kind: &str,
@@ -561,6 +565,8 @@ impl PaperApp {
                                                     self.community.quick_reply_id =
                                                         Some(item.id.clone());
                                                     self.community.quick_reply_text.clear();
+                                                    self.community.quick_reply_media.clear();
+                                                    self.community.quick_reply_show_emoji = false;
                                                 }
                                             }
                                         } else if let Some(pool_id) = item.ref_pool_id.clone() {
@@ -572,6 +578,14 @@ impl PaperApp {
                                                 self.community.load_pool_folders(&pool_id);
                                                 self.community.load_pool_papers(&pool_id);
                                                 self.community.load_pool_comments(&pool_id, &uid);
+                                                if item.title.contains("背景") && item.title.contains("投票") {
+                                                    if let Some(pl) = self.community.pools.iter().find(|x| x.id == pool_id) {
+                                                        if !pl.university.trim().is_empty() {
+                                                            self.community.theme_vote_uni = pl.university.clone();
+                                                            self.community.show_theme_vote_modal = true;
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         if item.from_user_name != "系统"
@@ -588,6 +602,38 @@ impl PaperApp {
                                         if let Some(post_id) = item.ref_post_id.clone() {
                                             ui.add_space(6.0);
                                             crate::theme::row_centered(ui, 28.0, |ui| {
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Smile,
+                                                    if self.community.quick_reply_show_emoji {
+                                                        p.primary
+                                                    } else {
+                                                        p.muted
+                                                    },
+                                                    p.surface_card,
+                                                    None,
+                                                    26.0,
+                                                )
+                                                .on_hover_text("添加表情 / 彩色贴纸")
+                                                .clicked()
+                                                {
+                                                    self.community.quick_reply_show_emoji =
+                                                        !self.community.quick_reply_show_emoji;
+                                                }
+                                                if icon_button(
+                                                    ui,
+                                                    Icon::Image,
+                                                    p.muted,
+                                                    p.surface_card,
+                                                    None,
+                                                    26.0,
+                                                )
+                                                .on_hover_text("添加图片 / GIF")
+                                                .clicked()
+                                                {
+                                                    let picked = self.community.pick_media_files();
+                                                    self.community.quick_reply_media.extend(picked);
+                                                }
                                                 ui.add(
                                                     egui::TextEdit::singleline(
                                                         &mut self.community.quick_reply_text,
@@ -601,14 +647,55 @@ impl PaperApp {
                                                     let uname = self.identity.user_name.clone();
                                                     self.community.new_comment_draft =
                                                         self.community.quick_reply_text.clone();
+                                                    self.community.new_comment_media =
+                                                        std::mem::take(
+                                                            &mut self.community.quick_reply_media,
+                                                        );
                                                     self.community.reply_to_author =
                                                         Some(item.from_user_name.clone());
                                                     self.community
                                                         .post_comment(&post_id, &uid, &uname);
                                                     self.community.quick_reply_id = None;
                                                     self.community.quick_reply_text.clear();
+                                                    self.community.quick_reply_show_emoji = false;
                                                 }
                                             });
+                                            if !self.community.quick_reply_media.is_empty() {
+                                                ui.add_space(4.0);
+                                                crate::theme::row_centered(ui, 26.0, |ui| {
+                                                    let mut rm = None;
+                                                    for (i, mp) in self
+                                                        .community
+                                                        .quick_reply_media
+                                                        .clone()
+                                                        .iter()
+                                                        .enumerate()
+                                                    {
+                                                        self.community.media_cache.paint_media(
+                                                            ctx, ui, mp, 26.0, 24.0,
+                                                        );
+                                                        if ui.small_button("×").clicked() {
+                                                            rm = Some(i);
+                                                        }
+                                                    }
+                                                    if let Some(idx) = rm {
+                                                        self.community.quick_reply_media.remove(idx);
+                                                    }
+                                                });
+                                            }
+                                            if self.community.quick_reply_show_emoji {
+                                                ui.add_space(4.0);
+                                                paint_emoji_picker(
+                                                    ctx,
+                                                    ui,
+                                                    p,
+                                                    &mut self.community.media_cache,
+                                                    &mut self.community.quick_reply_text,
+                                                    &mut self.community.quick_reply_media,
+                                                    &mut self.community.quick_reply_show_emoji,
+                                                    ("qr_emoji", &item.id),
+                                                );
+                                            }
                                         }
                                     }
                                 });

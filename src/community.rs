@@ -4,15 +4,15 @@
 use crate::collab::community_proto::{
     match_edu_cn_university, BlogComment, BlogPost, DirectMessage, EndorseCodeRecord,
     MessageSettings, NotificationItem, PoolComment, PoolFolder, PublicPool, PublicPoolPaper,
-    VerificationProfile,
+    ThemeVoteProposal, UniversityTheme, VerificationProfile,
 };
 use crate::models::now;
-use crate::theme::AccentPreset;
+use crate::theme::{AccentPreset, ThemePalette, RADIUS_MD};
 use eframe::egui;
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{mpsc, OnceLock};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
@@ -95,9 +95,102 @@ pub(crate) fn format_short_time(iso: &str) -> String {
     }
 }
 
-pub(crate) const EMOJI_PRESETS: &[&str] = &[
-    "👍", "👏", "🔥", "🎉", "💡", "📚", "🧪", "✨", "😄", "😂", "🤔", "😮", "🙏", "❤️", "⭐", "🚀",
+/// Clean legacy journal strings that may contain trailing `;year;;doi` chunks.
+pub(crate) fn clean_pool_journal(journal: &str) -> String {
+    let trimmed = journal.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((head, rest)) = trimmed.split_once(';') {
+        if rest.contains("10.") || rest.contains(";;") {
+            return head.trim().to_owned();
+        }
+    }
+    trimmed.to_owned()
+}
+
+/// Human-friendly countdown string for timed campus theme votes.
+pub(crate) fn remaining_time_label(expires_at: &str) -> String {
+    let Ok(exp) = chrono::DateTime::parse_from_rfc3339(expires_at) else {
+        return "进行中".into();
+    };
+    let secs = (exp.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+    if secs <= 0 {
+        return "已截止".into();
+    }
+    let days = secs / 86400;
+    let hours = (secs % 86400) / 3600;
+    let mins = (secs % 3600) / 60;
+    if days > 0 {
+        format!("剩余 {days}天 {hours}小时")
+    } else if hours > 0 {
+        format!("剩余 {hours}小时 {mins}分")
+    } else {
+        format!("剩余 {}分钟", mins.max(1))
+    }
+}
+
+pub(crate) const EMOJI_CATEGORIES: &[(&str, &[&str])] = &[
+    (
+        "常用情绪",
+        &[
+            "😀", "😄", "😁", "😂", "🤣", "😊", "😉", "😍", "🥳", "🤔", "😮", "😅", "😭", "😎",
+            "🤯", "😴",
+        ],
+    ),
+    (
+        "手势互动",
+        &[
+            "👍", "👎", "👏", "🙌", "🤝", "🙏", "💪", "👌", "✌️", "🤞", "🫶", "❤️", "🔥", "✨",
+            "🎉", "💯",
+        ],
+    ),
+    (
+        "科研学术",
+        &[
+            "📚", "📖", "📝", "🧪", "🔬", "🧬", "💻", "📊", "📈", "🧠", "💡", "🎓", "🏫", "🏆",
+            "🚀", "☕",
+        ],
+    ),
+    (
+        "颜文字",
+        &[
+            "(ง •̀_•́)ง",
+            "(｡･ω･｡)",
+            "(๑•̀ㅂ•́)و✧",
+            "(´･_･`)",
+            "o(╥﹏╥)o",
+            "(￣▽￣)ノ",
+            "(✧∀✧)",
+            "φ(゜▽゜*)♪",
+        ],
+    ),
 ];
+
+/// Full-color procedural stickers (`sticker://<key>`) rendered cleanly in RGBA inside egui.
+pub(crate) const COLOR_STICKERS: &[(&str, &str)] = &[
+    ("smile", "开心"),
+    ("heart", "点赞"),
+    ("fire", "很赞"),
+    ("star", "收藏"),
+    ("thumbs", "牛"),
+    ("bulb", "灵感"),
+    ("check", "同意"),
+    ("rocket", "起飞"),
+    ("book", "读完"),
+    ("coffee", "摸鱼"),
+    ("trophy", "顶刊"),
+    ("party", "祝贺"),
+];
+
+pub(crate) struct PoolEnrichResult {
+    pub paper_id: String,
+    pub title: String,
+    pub authors: String,
+    pub year: String,
+    pub journal: String,
+    pub doi: String,
+}
 
 /// Decoded image or animated GIF frames for inline comment/DM rendering.
 pub(crate) struct DecodedMedia {
@@ -111,16 +204,17 @@ pub(crate) struct MediaCache {
 }
 
 impl MediaCache {
-    pub fn paint_media(
+    pub fn texture_and_size(
         &mut self,
         ctx: &egui::Context,
-        ui: &mut egui::Ui,
         path: &str,
-        max_w: f32,
-        max_h: f32,
-    ) -> Option<egui::Response> {
+    ) -> Option<(egui::TextureId, egui::Vec2)> {
         if !self.items.contains_key(path) {
-            let decoded = load_media_textures(ctx, path);
+            let decoded = if let Some(key) = path.strip_prefix("sticker://") {
+                Some(build_color_sticker_media(ctx, key))
+            } else {
+                load_media_textures(ctx, path)
+            };
             self.items.insert(path.to_owned(), decoded);
         }
         let media = self.items.get(path)?.as_ref()?;
@@ -130,7 +224,12 @@ impl MediaCache {
         let tex_id = if media.frames.len() == 1 {
             media.frames[0].0.id()
         } else {
-            let total_ms: u64 = media.frames.iter().map(|(_, d)| (*d).max(40)).sum::<u64>().max(100);
+            let total_ms: u64 = media
+                .frames
+                .iter()
+                .map(|(_, d)| (*d).max(40))
+                .sum::<u64>()
+                .max(100);
             let now_ms = (ctx.input(|i| i.time) * 1000.0) as u64 % total_ms;
             let mut acc = 0u64;
             let mut chosen = 0usize;
@@ -144,19 +243,396 @@ impl MediaCache {
             ctx.request_repaint_after(Duration::from_millis(60));
             media.frames[chosen].0.id()
         };
-        let scale = (max_w / media.size.x.max(1.0))
-            .min(max_h / media.size.y.max(1.0))
-            .min(1.0);
-        let disp = media.size * scale;
+        Some((tex_id, media.size))
+    }
+
+    pub fn paint_media(
+        &mut self,
+        ctx: &egui::Context,
+        ui: &mut egui::Ui,
+        path: &str,
+        max_w: f32,
+        max_h: f32,
+    ) -> Option<egui::Response> {
+        let (tex_id, size) = self.texture_and_size(ctx, path)?;
+        let is_sticker = path.starts_with("sticker://");
+        let (mw, mh) = if is_sticker {
+            (max_w.min(44.0), max_h.min(44.0))
+        } else {
+            (max_w, max_h)
+        };
+        let scale = (mw / size.x.max(1.0)).min(mh / size.y.max(1.0)).min(1.0);
+        let disp = size * scale;
         let resp = ui.add(
             egui::Image::new(egui::load::SizedTexture::new(tex_id, disp))
-                .corner_radius(egui::CornerRadius::same(6))
-                .sense(egui::Sense::click()),
+                .corner_radius(egui::CornerRadius::same(if is_sticker { 10 } else { 6 }))
+                .sense(if is_sticker {
+                    egui::Sense::hover()
+                } else {
+                    egui::Sense::click()
+                }),
         );
-        if resp.clicked() {
+        if !is_sticker && resp.clicked() {
             let _ = open::that(path);
         }
         Some(resp)
+    }
+
+    /// Paint an image onto `rect` using exact aspect-preserving `object-fit: cover` (ZERO distortion).
+    pub fn paint_cover(
+        &mut self,
+        ctx: &egui::Context,
+        painter: &egui::Painter,
+        rect: egui::Rect,
+        path: &str,
+        alpha: u8,
+        dark: bool,
+    ) -> bool {
+        let Some((tex_id, tex_size)) = self.texture_and_size(ctx, path) else {
+            return false;
+        };
+        if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() < 8.0 || rect.height() < 8.0 {
+            return false;
+        }
+        let scale = (rect.width() / tex_size.x).max(rect.height() / tex_size.y);
+        let draw_w = tex_size.x * scale;
+        let draw_h = tex_size.y * scale;
+        let uv_w = (rect.width() / draw_w).min(1.0);
+        let uv_h = (rect.height() / draw_h).min(1.0);
+        let uv = egui::Rect::from_min_max(
+            egui::pos2((1.0 - uv_w) * 0.5, (1.0 - uv_h) * 0.5),
+            egui::pos2(1.0 - (1.0 - uv_w) * 0.5, 1.0 - (1.0 - uv_h) * 0.5),
+        );
+        let tint = if dark {
+            egui::Color32::from_rgba_unmultiplied(185, 182, 178, alpha)
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha)
+        };
+        painter.with_clip_rect(rect).image(tex_id, rect, uv, tint);
+        true
+    }
+}
+
+/// Shared upgraded Emoji & Color Sticker Picker (categorized Unicode + kaomoji + full-color stickers + Win+. tip).
+pub(crate) fn paint_emoji_picker(
+    ctx: &egui::Context,
+    ui: &mut egui::Ui,
+    p: &ThemePalette,
+    media_cache: &mut MediaCache,
+    text_draft: &mut String,
+    media_draft: &mut Vec<String>,
+    open: &mut bool,
+    id_salt: impl std::hash::Hash,
+) {
+    if !*open {
+        return;
+    }
+    let tab_id = ui.make_persistent_id(("emoji_picker_tab", id_salt));
+    let mut tab: usize = ctx.data(|d| d.get_temp(tab_id).unwrap_or(0));
+    egui::Frame::NONE
+        .fill(p.sidebar)
+        .stroke(egui::Stroke::new(1.0_f32, p.hairline))
+        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_max_width(420.0);
+            ui.vertical(|ui| {
+                crate::theme::row_centered(ui, 24.0, |ui| {
+                    let labels = ["彩色贴纸", "常用情绪", "手势互动", "科研学术", "颜文字"];
+                    for (idx, lbl) in labels.iter().enumerate() {
+                        if ui.selectable_label(tab == idx, *lbl).clicked() {
+                            tab = idx;
+                            ctx.data_mut(|d| d.insert_temp(tab_id, tab));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            *open = false;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                if tab == 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                        for &(key, label) in COLOR_STICKERS {
+                            let path = format!("sticker://{key}");
+                            if let Some((tex_id, _)) = media_cache.texture_and_size(ctx, &path) {
+                                let btn = ui
+                                    .add(
+                                        egui::Button::image(egui::load::SizedTexture::new(
+                                            tex_id,
+                                            egui::vec2(30.0, 30.0),
+                                        ))
+                                        .fill(p.surface_card)
+                                        .corner_radius(egui::CornerRadius::same(8)),
+                                    )
+                                    .on_hover_text(label);
+                                if btn.clicked() {
+                                    media_draft.push(path);
+                                    *open = false;
+                                }
+                            }
+                        }
+                    });
+                } else if let Some((_, list)) = EMOJI_CATEGORIES.get(tab - 1) {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                        for &item in *list {
+                            let btn = egui::Button::new(
+                                egui::RichText::new(item).size(if tab == 4 { 12.0 } else { 15.0 }),
+                            )
+                            .fill(p.surface_card)
+                            .corner_radius(egui::CornerRadius::same(6));
+                            if ui.add(btn).clicked() {
+                                text_draft.push_str(item);
+                                *open = false;
+                            }
+                        }
+                    });
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new("提示：输入框内可直接按 Win + . 调用微软系统彩色表情面板")
+                        .size(10.5)
+                        .color(p.muted_soft),
+                );
+            });
+        });
+}
+
+/// Render a university-wide pool background (default = aspect-preserving 1:1 academic emblem watermark;
+/// custom_image = aspect-preserving `object-fit: cover` campus background with frosted scrim).
+pub(crate) fn paint_university_background(
+    ctx: &egui::Context,
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    university: &str,
+    theme: Option<&UniversityTheme>,
+    media_cache: &mut MediaCache,
+    p: &ThemePalette,
+    dark: bool,
+) {
+    let uni = university.trim();
+    if uni.is_empty() || rect.width() < 80.0 || rect.height() < 80.0 {
+        return;
+    }
+    let clipped = painter.with_clip_rect(rect);
+    if let Some(th) = theme {
+        if th.mode == "custom_image" && !th.image_path.trim().is_empty() {
+            let alpha = if dark { 95 } else { 78 };
+            if media_cache.paint_cover(ctx, &clipped, rect, &th.image_path, alpha, dark) {
+                let veil = if dark {
+                    egui::Color32::from_rgba_unmultiplied(20, 19, 17, 138)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(250, 249, 245, 168)
+                };
+                clipped.rect_filled(rect, egui::CornerRadius::ZERO, veil);
+                return;
+            }
+        }
+        // Custom emblem file (1:1 aspect-preserving watermark in bottom-right corner)
+        if !th.image_path.trim().is_empty() && th.mode == "emblem" {
+            if let Some((tex_id, sz)) = media_cache.texture_and_size(ctx, &th.image_path) {
+                let side = (rect.width().min(rect.height()) * 0.36).clamp(108.0, 200.0);
+                let aspect = (sz.x / sz.y.max(1.0)).clamp(0.5, 2.0);
+                let (w, h) = if aspect >= 1.0 {
+                    (side, side / aspect)
+                } else {
+                    (side * aspect, side)
+                };
+                let dst = egui::Rect::from_min_size(
+                    egui::pos2(rect.right() - w - 26.0, rect.bottom() - h - 22.0),
+                    egui::vec2(w, h),
+                );
+                let tint = egui::Color32::from_rgba_unmultiplied(255, 255, 255, if dark { 42 } else { 34 });
+                clipped.image(
+                    tex_id,
+                    dst,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    tint,
+                );
+                return;
+            }
+        }
+    }
+
+    // Default: refined 1:1 procedural academic double-ring university crest watermark (0 distortion!)
+    let radius = (rect.width().min(rect.height()) * 0.19).clamp(64.0, 108.0);
+    let center = egui::pos2(rect.right() - radius - 26.0, rect.bottom() - radius - 24.0);
+    let base = if dark { p.primary } else { p.primary_active };
+    let ring_col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 34 } else { 28 });
+    let soft_fill = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 14 } else { 11 });
+    let text_col = egui::Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), if dark { 52 } else { 42 });
+
+    clipped.circle_filled(center, radius, soft_fill);
+    clipped.circle_stroke(center, radius, egui::Stroke::new(2.0_f32, ring_col));
+    clipped.circle_stroke(center, radius * 0.84, egui::Stroke::new(1.1_f32, ring_col));
+    clipped.circle_stroke(center, radius * 0.56, egui::Stroke::new(1.0_f32, ring_col));
+
+    // Subtle 12 academic dial ticks between inner and middle ring
+    for i in 0..12 {
+        let ang = (i as f32) * std::f32::consts::TAU / 12.0;
+        let p1 = center + egui::vec2(ang.cos(), ang.sin()) * (radius * 0.86);
+        let p2 = center + egui::vec2(ang.cos(), ang.sin()) * (radius * 0.95);
+        clipped.line_segment([p1, p2], egui::Stroke::new(1.2_f32, ring_col));
+    }
+
+    // Center monogram (first 2 CJK chars or 3 ASCII initials)
+    let mono: String = uni.chars().take(2).collect();
+    clipped.text(
+        egui::pos2(center.x, center.y - radius * 0.08),
+        egui::Align2::CENTER_CENTER,
+        mono,
+        egui::FontId::proportional((radius * 0.42).clamp(24.0, 42.0)),
+        text_col,
+    );
+    let short_uni: String = if uni.chars().count() > 10 {
+        format!("{}…", uni.chars().take(9).collect::<String>())
+    } else {
+        uni.to_owned()
+    };
+    clipped.text(
+        egui::pos2(center.x, center.y + radius * 0.34),
+        egui::Align2::CENTER_CENTER,
+        short_uni,
+        egui::FontId::proportional((radius * 0.145).clamp(10.0, 14.0)),
+        text_col,
+    );
+}
+
+fn build_color_sticker_media(ctx: &egui::Context, key: &str) -> DecodedMedia {
+    let n = 64usize;
+    let mut pixels = vec![0u8; n * n * 4];
+    let (bg_a, bg_b, glyph): ([u8; 3], [u8; 3], &str) = match key {
+        "smile" => ([255, 214, 70], [245, 158, 11], "smile"),
+        "heart" => ([255, 107, 129], [225, 29, 72], "heart"),
+        "fire" => ([255, 169, 64], [234, 88, 12], "fire"),
+        "star" => ([253, 224, 71], [234, 179, 8], "star"),
+        "thumbs" => ([56, 189, 248], [37, 99, 235], "thumbs"),
+        "bulb" => ([250, 204, 21], [217, 119, 6], "bulb"),
+        "check" => ([74, 222, 128], [22, 163, 74], "check"),
+        "rocket" => ([129, 140, 248], [79, 70, 229], "rocket"),
+        "book" => ([45, 212, 191], [15, 118, 110], "book"),
+        "coffee" => ([217, 148, 96], [146, 64, 14], "coffee"),
+        "trophy" => ([251, 191, 36], [180, 83, 9], "trophy"),
+        _ => ([244, 114, 182], [192, 38, 211], "party"),
+    };
+
+    let c = (n as f32) * 0.5;
+    let r = (n as f32) * 0.44;
+    for y in 0..n {
+        for x in 0..n {
+            let fx = x as f32 + 0.5 - c;
+            let fy = y as f32 + 0.5 - c;
+            let dist = (fx * fx + fy * fy).sqrt();
+            let edge = (r - dist).clamp(0.0, 1.5) / 1.5;
+            if edge <= 0.0 {
+                continue;
+            }
+            let t = ((y as f32) / (n as f32)).clamp(0.0, 1.0);
+            let mut pr = bg_a[0] as f32 * (1.0 - t) + bg_b[0] as f32 * t;
+            let mut pg = bg_a[1] as f32 * (1.0 - t) + bg_b[1] as f32 * t;
+            let mut pb = bg_a[2] as f32 * (1.0 - t) + bg_b[2] as f32 * t;
+            // Subtle top highlight
+            let hi = (1.0 - ((fx + 6.0).powi(2) + (fy + 10.0).powi(2)).sqrt() / 22.0).max(0.0);
+            pr = (pr + hi * 38.0).min(255.0);
+            pg = (pg + hi * 38.0).min(255.0);
+            pb = (pb + hi * 38.0).min(255.0);
+
+            let nx = fx / r;
+            let ny = fy / r;
+            let fg_alpha: f32 = match glyph {
+                "smile" => {
+                    let eye_l = ((nx + 0.32).powi(2) + (ny + 0.16).powi(2)).sqrt();
+                    let eye_r = ((nx - 0.32).powi(2) + (ny + 0.16).powi(2)).sqrt();
+                    let mouth_r = (nx * nx + (ny - 0.06).powi(2)).sqrt();
+                    let mouth = ny > 0.10 && (mouth_r - 0.44).abs() < 0.095;
+                    if eye_l < 0.13 || eye_r < 0.13 || mouth { 0.92 } else { 0.0 }
+                }
+                "heart" => {
+                    let hx = nx * 1.35;
+                    let hy = -ny * 1.35 - 0.1;
+                    let v = (hx * hx + hy * hy - 0.55).powi(3) - hx * hx * hy.powi(3);
+                    if v < 0.0 { 0.95 } else { 0.0 }
+                }
+                "star" => {
+                    let ang = ny.atan2(nx);
+                    let rad = (nx * nx + ny * ny).sqrt();
+                    let star_r = 0.42 + 0.24 * (5.0 * ang + std::f32::consts::FRAC_PI_2).cos();
+                    if rad < star_r { 0.95 } else { 0.0 }
+                }
+                "check" => {
+                    let d1 = ((nx + 0.10) - (ny - 0.24)).abs() * 0.707;
+                    let s1 = nx >= -0.45 && nx <= -0.08 && d1 < 0.11;
+                    let d2 = ((nx + 0.10) + (ny - 0.24)).abs() * 0.707;
+                    let s2 = nx >= -0.10 && nx <= 0.48 && d2 < 0.11;
+                    if s1 || s2 { 0.96 } else { 0.0 }
+                }
+                "fire" => {
+                    let outer = (nx * 1.45).powi(2) + (ny - 0.08 + 0.28 * nx.abs()).powi(2) < 0.42;
+                    if outer { 0.92 } else { 0.0 }
+                }
+                "thumbs" => {
+                    let palm = nx > -0.35 && nx < 0.38 && ny > -0.05 && ny < 0.42;
+                    let thumb = nx > -0.12 && nx < 0.16 && ny > -0.48 && ny <= 0.02;
+                    if palm || thumb { 0.94 } else { 0.0 }
+                }
+                "bulb" => {
+                    let globe = (nx * nx + (ny + 0.14).powi(2)).sqrt() < 0.36;
+                    let base = nx.abs() < 0.18 && ny >= 0.20 && ny < 0.46;
+                    if globe || base { 0.94 } else { 0.0 }
+                }
+                "rocket" => {
+                    let body = (nx * 2.2).powi(2) + (ny + 0.04).powi(2) < 0.36;
+                    let fin = ny > 0.12 && ny < 0.42 && nx.abs() > 0.16 && nx.abs() < 0.44;
+                    if body || fin { 0.95 } else { 0.0 }
+                }
+                "book" => {
+                    let left = nx > -0.46 && nx < -0.04 && ny.abs() < 0.34;
+                    let right = nx > 0.04 && nx < 0.46 && ny.abs() < 0.34;
+                    if left || right { 0.94 } else { 0.0 }
+                }
+                "coffee" => {
+                    let cup = nx > -0.36 && nx < 0.26 && ny > -0.12 && ny < 0.40;
+                    let handle = ((nx - 0.28).powi(2) + (ny - 0.10).powi(2)).sqrt();
+                    let ring = (handle - 0.17).abs() < 0.06 && nx > 0.24;
+                    if cup || ring { 0.94 } else { 0.0 }
+                }
+                "trophy" => {
+                    let cup = nx.abs() < 0.32 && ny > -0.38 && ny < 0.10;
+                    let stem = nx.abs() < 0.09 && ny >= 0.10 && ny < 0.34;
+                    let foot = nx.abs() < 0.28 && ny >= 0.34 && ny < 0.46;
+                    if cup || stem || foot { 0.95 } else { 0.0 }
+                }
+                _ => {
+                    let cone = ny > -0.36 && ny < 0.40 && nx.abs() < (ny + 0.42) * 0.58;
+                    let dot1 = ((nx - 0.32).powi(2) + (ny + 0.28).powi(2)).sqrt() < 0.10;
+                    let dot2 = ((nx + 0.30).powi(2) + (ny + 0.22).powi(2)).sqrt() < 0.09;
+                    if cone || dot1 || dot2 { 0.95 } else { 0.0 }
+                }
+            };
+
+            let (fr, fg, fb) = if glyph == "smile" {
+                (62.0, 38.0, 12.0)
+            } else {
+                (255.0, 255.0, 255.0)
+            };
+            let rr = pr * (1.0 - fg_alpha) + fr * fg_alpha;
+            let gg = pg * (1.0 - fg_alpha) + fg * fg_alpha;
+            let bb = pb * (1.0 - fg_alpha) + fb * fg_alpha;
+            let idx = (y * n + x) * 4;
+            pixels[idx] = rr.round() as u8;
+            pixels[idx + 1] = gg.round() as u8;
+            pixels[idx + 2] = bb.round() as u8;
+            pixels[idx + 3] = (edge * 255.0).round() as u8;
+        }
+    }
+    let ci = egui::ColorImage::from_rgba_unmultiplied([n, n], &pixels);
+    let tex = ctx.load_texture(format!("sticker_{key}"), ci, egui::TextureOptions::LINEAR);
+    DecodedMedia {
+        frames: vec![(tex, 0)],
+        size: egui::vec2(n as f32, n as f32),
     }
 }
 
@@ -211,7 +687,6 @@ pub(crate) enum CommunityTab {
     Profile,
     Bookmarks,
     History,
-    Settings,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -226,6 +701,8 @@ pub(crate) enum MessageCategory {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ProfileTab {
+    Overview,
+    Pools,
     Posts,
     Bookmarks,
     Comments,
@@ -234,6 +711,7 @@ pub(crate) enum ProfileTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CommunitySettingsTab {
+    Appearance,
     Verification,
     Messages,
     Smtp,
@@ -298,10 +776,12 @@ pub(crate) struct CommunityState {
     pub endorse_codes: Vec<EndorseCodeRecord>,
     pub pools: Vec<PublicPool>,
     pub pool_folders: Vec<PoolFolder>,
+    pub expanded_pool_ids: HashSet<String>,
     pub selected_pool_id: Option<String>,
     pub selected_pool_folder_id: Option<String>,
     pub selected_pool_paper_id: Option<String>,
     pub selected_pool_paper_ids: HashSet<String>,
+    pub dragging_pool_paper_ids: Vec<String>,
     pub pool_sort: PoolSort,
     pub pool_papers: Vec<PublicPoolPaper>,
     pub pool_comments: Vec<PoolComment>,
@@ -310,6 +790,18 @@ pub(crate) struct CommunityState {
     pub show_pool_emoji: bool,
     pub pool_tag_filter: Option<String>,
     pub pool_filter: PoolFilter,
+
+    // University-wide themes & timed campus votes
+    pub university_themes: HashMap<String, UniversityTheme>,
+    pub theme_proposals: Vec<ThemeVoteProposal>,
+    pub show_theme_vote_modal: bool,
+    pub theme_vote_uni: String,
+    pub theme_vote_target_mode: String,
+    pub theme_vote_image_draft: String,
+    pub theme_vote_desc_draft: String,
+    pub theme_vote_duration_hours: u32,
+    pub enrich_rx: Option<mpsc::Receiver<(usize, usize, Vec<PoolEnrichResult>)>>,
+    pub enriching_pool_papers: bool,
 
     // Pool dialogs (subfolder, edit pool, edit paper)
     pub new_pool_folder_open: bool,
@@ -338,17 +830,25 @@ pub(crate) struct CommunityState {
     pub show_dm_emoji: bool,
     pub msg_settings: MessageSettings,
     pub history: Vec<HistoryEntry>,
-    pub blog_search: String,
     pub feedback: Option<(bool, String)>,
     pub feedback_expires_at: Option<Instant>,
 
-    // Window state
+    // Window & unified settings modal state
     pub applied_theme: Option<(bool, AccentPreset)>,
     pub last_pos: Option<egui::Pos2>,
     pub last_size: Option<egui::Vec2>,
+    pub open_initial_pos: Option<egui::Pos2>,
+    pub open_initial_size: Option<egui::Vec2>,
     pub open_frames: u8,
+    pub show_settings_modal: bool,
+    pub settings_search: String,
     pub detached_post_ids: Vec<String>,
     pub nickname_draft: String,
+    pub profile_preview_mode: bool,
+
+    // Verification lock protection (prevent accidental overwrite once verified)
+    pub verification_change_unlocked: bool,
+    pub confirm_unbind_verification: bool,
 
     // Channel 1 (.edu.cn)
     pub edu_email_draft: String,
@@ -364,12 +864,21 @@ pub(crate) struct CommunityState {
     pub endorse_max_uses_draft: u32,
     pub endorse_redeem_draft: String,
 
-    // Channel 3 (Unverified self affiliation + optional campus + bio)
+    // Channel 3 + Extended GitHub-style Profile fields
     pub self_uni_draft: String,
     pub self_dept_draft: String,
     pub self_campus_draft: String,
+    pub academic_role_draft: String,
+    pub lab_name_draft: String,
+    pub location_draft: String,
+    pub website_url_draft: String,
+    pub github_url_draft: String,
+    pub scholar_url_draft: String,
+    pub orcid_draft: String,
+    pub public_email_draft: String,
     pub bio_draft: String,
     pub interests_draft: String,
+    pub profile_readme_draft: String,
     pub show_school_popup: bool,
 
     // Create pool
@@ -407,6 +916,8 @@ pub(crate) struct CommunityState {
     // Inline reply in Message Center
     pub quick_reply_id: Option<String>,
     pub quick_reply_text: String,
+    pub quick_reply_media: Vec<String>,
+    pub quick_reply_show_emoji: bool,
 }
 
 impl CommunityState {
@@ -426,9 +937,9 @@ impl CommunityState {
             global_search: String::new(),
             blog_sub_tab: BlogSubTab::Plaza,
             msg_category: MessageCategory::DirectMessages,
-            profile_tab: ProfileTab::Posts,
+            profile_tab: ProfileTab::Overview,
             viewing_user_name: None,
-            settings_tab: CommunitySettingsTab::Verification,
+            settings_tab: CommunitySettingsTab::Appearance,
             data_dir: data_dir.to_path_buf(),
             db,
             media_cache: MediaCache::default(),
@@ -439,10 +950,12 @@ impl CommunityState {
             endorse_codes: Vec::new(),
             pools: Vec::new(),
             pool_folders: Vec::new(),
+            expanded_pool_ids: HashSet::new(),
             selected_pool_id: None,
             selected_pool_folder_id: None,
             selected_pool_paper_id: None,
             selected_pool_paper_ids: HashSet::new(),
+            dragging_pool_paper_ids: Vec::new(),
             pool_sort: PoolSort::ModifiedNewest,
             pool_papers: Vec::new(),
             pool_comments: Vec::new(),
@@ -451,6 +964,16 @@ impl CommunityState {
             show_pool_emoji: false,
             pool_tag_filter: None,
             pool_filter: PoolFilter::All,
+            university_themes: HashMap::new(),
+            theme_proposals: Vec::new(),
+            show_theme_vote_modal: false,
+            theme_vote_uni: String::new(),
+            theme_vote_target_mode: "custom_image".into(),
+            theme_vote_image_draft: String::new(),
+            theme_vote_desc_draft: String::new(),
+            theme_vote_duration_hours: 72,
+            enrich_rx: None,
+            enriching_pool_papers: false,
             new_pool_folder_open: false,
             new_pool_folder_name: String::new(),
             editing_pool_id: None,
@@ -476,15 +999,21 @@ impl CommunityState {
             show_dm_emoji: false,
             msg_settings: MessageSettings::default(),
             history: Vec::new(),
-            blog_search: String::new(),
             feedback: None,
             feedback_expires_at: None,
             applied_theme: None,
             last_pos: None,
             last_size: None,
+            open_initial_pos: None,
+            open_initial_size: None,
             open_frames: 0,
+            show_settings_modal: false,
+            settings_search: String::new(),
             detached_post_ids: Vec::new(),
             nickname_draft: String::new(),
+            profile_preview_mode: false,
+            verification_change_unlocked: false,
+            confirm_unbind_verification: false,
             edu_email_draft: String::new(),
             edu_code_draft: String::new(),
             edu_pending_code: None,
@@ -498,8 +1027,17 @@ impl CommunityState {
             self_uni_draft: String::new(),
             self_dept_draft: String::new(),
             self_campus_draft: String::new(),
+            academic_role_draft: String::new(),
+            lab_name_draft: String::new(),
+            location_draft: String::new(),
+            website_url_draft: String::new(),
+            github_url_draft: String::new(),
+            scholar_url_draft: String::new(),
+            orcid_draft: String::new(),
+            public_email_draft: String::new(),
             bio_draft: String::new(),
             interests_draft: String::new(),
+            profile_readme_draft: String::new(),
             show_school_popup: false,
             show_create_pool: false,
             new_pool_title: String::new(),
@@ -529,9 +1067,21 @@ impl CommunityState {
             focus_comment_input: false,
             quick_reply_id: None,
             quick_reply_text: String::new(),
+            quick_reply_media: Vec::new(),
+            quick_reply_show_emoji: false,
         };
         state.reload_local(user_id);
         state
+    }
+
+    /// Snapshot initial position/size ONCE when opening the community window so ViewportBuilder never jitters.
+    pub fn mark_opened(&mut self, user_id: &str) {
+        self.open = true;
+        self.open_initial_pos = self.last_pos;
+        self.open_initial_size = self.last_size;
+        self.open_frames = 0;
+        self.applied_theme = None;
+        self.reload_local(user_id);
     }
 
     pub fn set_feedback(&mut self, ok: bool, msg: impl Into<String>) {
@@ -594,7 +1144,10 @@ impl CommunityState {
             .query_row(
                 "SELECT user_id, edu_email, edu_university, edu_verified, endorsed, endorsed_university,
                         endorsed_lab, endorsed_by, self_university, self_department,
-                        COALESCE(self_campus, ''), COALESCE(bio, ''), COALESCE(research_interests, '')
+                        COALESCE(self_campus, ''), COALESCE(academic_role, ''), COALESCE(lab_name, ''),
+                        COALESCE(location, ''), COALESCE(website_url, ''), COALESCE(github_url, ''),
+                        COALESCE(scholar_url, ''), COALESCE(orcid, ''), COALESCE(public_email, ''),
+                        COALESCE(bio, ''), COALESCE(research_interests, ''), COALESCE(profile_readme, '')
                  FROM user_verification WHERE user_id = ?1",
                 [user_id],
                 |r| {
@@ -610,8 +1163,17 @@ impl CommunityState {
                         self_university: r.get(8)?,
                         self_department: r.get(9)?,
                         self_campus: r.get(10)?,
-                        bio: r.get(11)?,
-                        research_interests: r.get(12)?,
+                        academic_role: r.get(11)?,
+                        lab_name: r.get(12)?,
+                        location: r.get(13)?,
+                        website_url: r.get(14)?,
+                        github_url: r.get(15)?,
+                        scholar_url: r.get(16)?,
+                        orcid: r.get(17)?,
+                        public_email: r.get(18)?,
+                        bio: r.get(19)?,
+                        research_interests: r.get(20)?,
+                        profile_readme: r.get(21)?,
                     })
                 },
             )
@@ -630,11 +1192,38 @@ impl CommunityState {
         if self.self_campus_draft.is_empty() {
             self.self_campus_draft = self.profile.self_campus.clone();
         }
+        if self.academic_role_draft.is_empty() {
+            self.academic_role_draft = self.profile.academic_role.clone();
+        }
+        if self.lab_name_draft.is_empty() {
+            self.lab_name_draft = self.profile.lab_name.clone();
+        }
+        if self.location_draft.is_empty() {
+            self.location_draft = self.profile.location.clone();
+        }
+        if self.website_url_draft.is_empty() {
+            self.website_url_draft = self.profile.website_url.clone();
+        }
+        if self.github_url_draft.is_empty() {
+            self.github_url_draft = self.profile.github_url.clone();
+        }
+        if self.scholar_url_draft.is_empty() {
+            self.scholar_url_draft = self.profile.scholar_url.clone();
+        }
+        if self.orcid_draft.is_empty() {
+            self.orcid_draft = self.profile.orcid.clone();
+        }
+        if self.public_email_draft.is_empty() {
+            self.public_email_draft = self.profile.public_email.clone();
+        }
         if self.bio_draft.is_empty() {
             self.bio_draft = self.profile.bio.clone();
         }
         if self.interests_draft.is_empty() {
             self.interests_draft = self.profile.research_interests.clone();
+        }
+        if self.profile_readme_draft.is_empty() {
+            self.profile_readme_draft = self.profile.profile_readme.clone();
         }
 
         if let Ok(mut stmt) = db.prepare(
@@ -833,6 +1422,59 @@ impl CommunityState {
                 .unwrap_or_default();
         }
 
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT university, mode, image_path, updated_at FROM university_themes",
+        ) {
+            self.university_themes = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        UniversityTheme {
+                            university: r.get(0)?,
+                            mode: r.get(1)?,
+                            image_path: r.get(2)?,
+                            updated_at: r.get(3)?,
+                        },
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
+        if let Ok(mut stmt) = db.prepare(
+            "SELECT p.id, p.university, p.proposer_id, p.proposer_name, p.target_mode,
+                    p.image_path, p.description, p.duration_hours, p.created_at, p.expires_at, p.status,
+                    (SELECT COUNT(*) FROM university_theme_votes v WHERE v.proposal_id = p.id AND v.approve = 1),
+                    (SELECT COUNT(*) FROM university_theme_votes v WHERE v.proposal_id = p.id AND v.approve = 0),
+                    (SELECT v.approve FROM university_theme_votes v WHERE v.proposal_id = p.id AND v.user_id = ?1)
+             FROM university_theme_proposals p ORDER BY p.created_at DESC LIMIT 40",
+        ) {
+            self.theme_proposals = stmt
+                .query_map([user_id], |r| {
+                    let my_vote_raw: Option<i64> = r.get(13)?;
+                    Ok(ThemeVoteProposal {
+                        id: r.get(0)?,
+                        university: r.get(1)?,
+                        proposer_id: r.get(2)?,
+                        proposer_name: r.get(3)?,
+                        target_mode: r.get(4)?,
+                        image_path: r.get(5)?,
+                        description: r.get(6)?,
+                        duration_hours: r.get::<_, i64>(7)?.max(1) as u32,
+                        created_at: r.get(8)?,
+                        expires_at: r.get(9)?,
+                        status: r.get(10)?,
+                        yes_votes: r.get::<_, i64>(11)?.max(0) as usize,
+                        no_votes: r.get::<_, i64>(12)?.max(0) as usize,
+                        my_vote: my_vote_raw.map(|v| v != 0),
+                    })
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default();
+        }
+
         if let Some(pid) = self.selected_pool_id.clone() {
             self.load_pool_folders(&pid);
             self.load_pool_papers(&pid);
@@ -1024,7 +1666,36 @@ impl CommunityState {
         }
     }
 
+    pub fn is_verified_locked(&self) -> bool {
+        (self.profile.edu_verified || self.profile.endorsed) && !self.verification_change_unlocked
+    }
+
+    pub fn clear_verification(&mut self, user_id: &str) {
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE user_verification
+                 SET edu_email = '', edu_university = '', edu_verified = 0,
+                     endorsed = 0, endorsed_university = '', endorsed_lab = '', endorsed_by = '',
+                     updated_at = ?2
+                 WHERE user_id = ?1",
+                params![user_id, now()],
+            );
+        }
+        self.verification_change_unlocked = false;
+        self.confirm_unbind_verification = false;
+        self.edu_pending_code = None;
+        self.edu_email_draft.clear();
+        self.edu_code_draft.clear();
+        self.edu_sent_hint.clear();
+        self.reload_local(user_id);
+        self.set_feedback(true, "已解除高校认证绑定，可重新认证");
+    }
+
     pub fn verify_edu_code(&mut self, user_id: &str) {
+        if self.is_verified_locked() {
+            self.set_feedback(false, "当前已认证高校处于锁定保护状态，请先点击「更换认证」解锁");
+            return;
+        }
         let email = self.edu_email_draft.trim().to_ascii_lowercase();
         let input = self.edu_code_draft.trim();
         let Some((pending_email, pending_code, expires)) = self.edu_pending_code.clone() else {
@@ -1058,6 +1729,7 @@ impl CommunityState {
         self.edu_pending_code = None;
         self.edu_code_draft.clear();
         self.edu_sent_hint.clear();
+        self.verification_change_unlocked = false;
         self.push_notification(
             user_id,
             "系统",
@@ -1100,6 +1772,10 @@ impl CommunityState {
     }
 
     pub fn redeem_endorse_code(&mut self, user_id: &str) {
+        if self.is_verified_locked() {
+            self.set_feedback(false, "当前已认证高校处于锁定保护状态，请先点击「更换认证」解锁");
+            return;
+        }
         let code = self.endorse_redeem_draft.trim().to_ascii_uppercase();
         if code.is_empty() {
             self.set_feedback(false, "请输入校友邀请码");
@@ -1137,32 +1813,79 @@ impl CommunityState {
             params![user_id, university, creator_name, now()],
         );
         self.endorse_redeem_draft.clear();
+        self.verification_change_unlocked = false;
         self.reload_local(user_id);
         self.set_feedback(true, format!("已绑定校友高校：{university}"));
     }
 
+    pub fn sync_profile_drafts_from_loaded(&mut self) {
+        self.self_uni_draft = self.profile.self_university.clone();
+        self.self_dept_draft = self.profile.self_department.clone();
+        self.self_campus_draft = self.profile.self_campus.clone();
+        self.academic_role_draft = self.profile.academic_role.clone();
+        self.lab_name_draft = self.profile.lab_name.clone();
+        self.location_draft = self.profile.location.clone();
+        self.website_url_draft = self.profile.website_url.clone();
+        self.github_url_draft = self.profile.github_url.clone();
+        self.scholar_url_draft = self.profile.scholar_url.clone();
+        self.orcid_draft = self.profile.orcid.clone();
+        self.public_email_draft = self.profile.public_email.clone();
+        self.bio_draft = self.profile.bio.clone();
+        self.interests_draft = self.profile.research_interests.clone();
+        self.profile_readme_draft = self.profile.profile_readme.clone();
+    }
+
     pub fn save_self_affiliation(&mut self, user_id: &str) {
-        let uni = self.self_uni_draft.trim().to_owned();
+        let uni = if self.profile.edu_verified || self.profile.endorsed {
+            self.profile.self_university.clone()
+        } else {
+            self.self_uni_draft.trim().to_owned()
+        };
         let dept = self.self_dept_draft.trim().to_owned();
         let campus = self.self_campus_draft.trim().to_owned();
+        let role = self.academic_role_draft.trim().to_owned();
+        let lab = self.lab_name_draft.trim().to_owned();
+        let loc = self.location_draft.trim().to_owned();
+        let web = self.website_url_draft.trim().to_owned();
+        let gh = self.github_url_draft.trim().to_owned();
+        let scholar = self.scholar_url_draft.trim().to_owned();
+        let orcid = self.orcid_draft.trim().to_owned();
+        let pub_email = self.public_email_draft.trim().to_owned();
         let bio = self.bio_draft.trim().to_owned();
         let interests = self.interests_draft.trim().to_owned();
+        let readme = self.profile_readme_draft.clone();
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "INSERT INTO user_verification(user_id, self_university, self_department, self_campus, bio, research_interests, updated_at)
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                "INSERT INTO user_verification(
+                    user_id, self_university, self_department, self_campus, academic_role, lab_name,
+                    location, website_url, github_url, scholar_url, orcid, public_email,
+                    bio, research_interests, profile_readme, updated_at
+                 )
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(user_id) DO UPDATE SET
                    self_university = excluded.self_university,
                    self_department = excluded.self_department,
                    self_campus = excluded.self_campus,
+                   academic_role = excluded.academic_role,
+                   lab_name = excluded.lab_name,
+                   location = excluded.location,
+                   website_url = excluded.website_url,
+                   github_url = excluded.github_url,
+                   scholar_url = excluded.scholar_url,
+                   orcid = excluded.orcid,
+                   public_email = excluded.public_email,
                    bio = excluded.bio,
                    research_interests = excluded.research_interests,
+                   profile_readme = excluded.profile_readme,
                    updated_at = excluded.updated_at",
-                params![user_id, uni, dept, campus, bio, interests, now()],
+                params![
+                    user_id, uni, dept, campus, role, lab, loc, web, gh, scholar, orcid,
+                    pub_email, bio, interests, readme, now()
+                ],
             );
         }
         self.reload_local(user_id);
-        self.set_feedback(true, "已保存资料");
+        self.set_feedback(true, "已保存个人资料与主页");
     }
 
     pub fn create_pool(&mut self, user_id: &str, owner_name: &str) {
@@ -1438,15 +2161,325 @@ impl CommunityState {
         self.set_feedback(true, format!("已删除 {} 篇文献", ids.len()));
     }
 
-    pub fn move_pool_paper(&mut self, paper_id: &str, folder_id: Option<String>, user_id: &str) {
+    /// Backfill `sha256` & `pdf_path` for an older pool paper when resolved from local personal library.
+    pub fn backfill_pool_paper_pdf(
+        &mut self,
+        paper_id: &str,
+        src: &Path,
+        user_id: &str,
+    ) -> Result<(String, String), String> {
+        let (sha256, pdf_path) = self.store_community_pdf(src);
+        if pdf_path.is_empty() {
+            return Err("无法复制 PDF 到公共文库缓存目录".into());
+        }
         if let Some(db) = &self.db {
             let _ = db.execute(
-                "UPDATE public_pool_papers SET folder_id = ?1, updated_at = ?2 WHERE id = ?3",
-                params![folder_id, now(), paper_id],
+                "UPDATE public_pool_papers SET sha256 = ?1, pdf_path = ?2 WHERE id = ?3",
+                params![sha256, pdf_path, paper_id],
             );
         }
         self.reload_local(user_id);
-        self.set_feedback(true, "已移动文献");
+        Ok((sha256, pdf_path))
+    }
+
+    pub fn move_pool_papers(
+        &mut self,
+        paper_ids: &[String],
+        folder_id: Option<String>,
+        user_id: &str,
+    ) {
+        if paper_ids.is_empty() {
+            return;
+        }
+        let ts = now();
+        if let Some(db) = &self.db {
+            for id in paper_ids {
+                let _ = db.execute(
+                    "UPDATE public_pool_papers SET folder_id = ?1, updated_at = ?2 WHERE id = ?3",
+                    params![folder_id, ts, id],
+                );
+            }
+        }
+        self.reload_local(user_id);
+        if paper_ids.len() == 1 {
+            self.set_feedback(true, "已移动文献");
+        } else {
+            self.set_feedback(true, format!("已移动 {} 篇文献", paper_ids.len()));
+        }
+    }
+
+    /// Non-blocking background metadata enrichment for 1 or more pool papers.
+    pub fn start_batch_enrich_pool_papers(&mut self, papers: Vec<PublicPoolPaper>) {
+        if papers.is_empty() || self.enriching_pool_papers {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.enrich_rx = Some(rx);
+        self.enriching_pool_papers = true;
+        let total = papers.len();
+        self.set_feedback(true, format!("正在后台联网补全 {total} 篇文献元数据…"));
+        std::thread::spawn(move || {
+            let mut ok_list = Vec::new();
+            let mut failed = 0usize;
+            for paper in papers {
+                let pdf_p =
+                    (!paper.pdf_path.trim().is_empty()).then(|| PathBuf::from(&paper.pdf_path));
+                match crate::pdf_tools::fetch_online_metadata(
+                    &paper.title,
+                    &paper.doi,
+                    &paper.journal,
+                    pdf_p.as_deref(),
+                ) {
+                    Ok(meta) => {
+                        ok_list.push(PoolEnrichResult {
+                            paper_id: paper.id.clone(),
+                            title: meta
+                                .title
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(paper.title),
+                            authors: meta
+                                .authors
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(paper.authors),
+                            year: meta
+                                .year
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(paper.year),
+                            journal: meta
+                                .journal
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(paper.journal),
+                            doi: meta
+                                .doi
+                                .filter(|s| !s.trim().is_empty())
+                                .unwrap_or(paper.doi),
+                        });
+                    }
+                    Err(_) => failed += 1,
+                }
+            }
+            let _ = tx.send((ok_list.len(), failed, ok_list));
+        });
+    }
+
+    pub fn poll_pool_enrich(&mut self, user_id: &str) {
+        let Some(rx) = &self.enrich_rx else { return };
+        if let Ok((ok_cnt, fail_cnt, results)) = rx.try_recv() {
+            self.enrich_rx = None;
+            self.enriching_pool_papers = false;
+            if let Some(db) = &self.db {
+                let ts = now();
+                for r in &results {
+                    let _ = db.execute(
+                        "UPDATE public_pool_papers SET title=?1, authors=?2, year=?3, journal=?4, doi=?5, updated_at=?6 WHERE id=?7",
+                        params![r.title, r.authors, r.year, r.journal, r.doi, ts, r.paper_id],
+                    );
+                }
+            }
+            self.reload_local(user_id);
+            if fail_cnt == 0 {
+                self.set_feedback(true, format!("已联网补全 {ok_cnt} 篇文献信息"));
+            } else {
+                self.set_feedback(
+                    ok_cnt > 0,
+                    format!("补全完成：成功 {ok_cnt} 篇，失败 {fail_cnt} 篇"),
+                );
+            }
+        }
+    }
+
+    // ── University-wide Theme & Timed Campus Voting ───────────────────────────
+    pub fn theme_for_university(&self, uni: &str) -> Option<&UniversityTheme> {
+        let u = uni.trim();
+        if u.is_empty() {
+            None
+        } else {
+            self.university_themes.get(u)
+        }
+    }
+
+    pub fn can_vote_university_theme(&self, uni: &str) -> bool {
+        let u = uni.trim();
+        if u.is_empty() {
+            return false;
+        }
+        (self.profile.edu_verified && self.profile.edu_university == u)
+            || (self.profile.endorsed && self.profile.endorsed_university == u)
+    }
+
+    pub fn pick_theme_image(&self) -> Option<String> {
+        let file = rfd::FileDialog::new()
+            .add_filter("背景图片", &["png", "jpg", "jpeg", "webp"])
+            .pick_file()?;
+        let dir = self.data_dir.join("community_media").join("uni_themes");
+        let _ = std::fs::create_dir_all(&dir);
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("png")
+            .to_ascii_lowercase();
+        let dst = dir.join(format!("{}.{ext}", Uuid::new_v4().simple()));
+        std::fs::copy(&file, &dst).ok()?;
+        Some(dst.to_string_lossy().into_owned())
+    }
+
+    pub fn create_theme_proposal(
+        &mut self,
+        university: &str,
+        target_mode: &str,
+        image_path: &str,
+        description: &str,
+        duration_hours: u32,
+        user_id: &str,
+        user_name: &str,
+    ) {
+        let uni = university.trim();
+        if !self.can_vote_university_theme(uni) {
+            self.set_feedback(false, format!("仅「{uni}」已认证成员可发起本校背景投票"));
+            return;
+        }
+        if target_mode == "custom_image" && !Path::new(image_path).is_file() {
+            self.set_feedback(false, "请先选择一张有效的背景图片");
+            return;
+        }
+        let hours = duration_hours.clamp(1, 24 * 14);
+        let created = chrono::Utc::now();
+        let expires = created + chrono::Duration::hours(hours as i64);
+        let id = Uuid::new_v4().to_string();
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT INTO university_theme_proposals(id, university, proposer_id, proposer_name, target_mode, image_path, description, duration_hours, created_at, expires_at, status)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active')",
+                params![
+                    id,
+                    uni,
+                    user_id,
+                    user_name,
+                    target_mode,
+                    image_path,
+                    description.trim(),
+                    hours,
+                    created.to_rfc3339(),
+                    expires.to_rfc3339()
+                ],
+            );
+            // Proposer automatically votes Yes
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO university_theme_votes(proposal_id, user_id, approve, voted_at)
+                 VALUES(?1, ?2, 1, ?3)",
+                params![id, user_id, created.to_rfc3339()],
+            );
+        }
+        self.push_notification(
+            uni,
+            user_name,
+            "system",
+            &format!("【{uni}】发起文库背景限时投票（{hours} 小时）"),
+            if description.trim().is_empty() {
+                "本校成员发起了文库统一背景更换提案，请前往文库池参与投票。"
+            } else {
+                description.trim()
+            },
+            self.selected_pool_id.as_deref(),
+            None,
+        );
+        self.theme_vote_image_draft.clear();
+        self.theme_vote_desc_draft.clear();
+        self.reload_local(user_id);
+        self.set_feedback(true, format!("已向「{uni}」校内成员发起限时投票"));
+    }
+
+    pub fn cast_theme_vote(&mut self, proposal_id: &str, approve: bool, user_id: &str) {
+        let Some(prop) = self.theme_proposals.iter().find(|p| p.id == proposal_id).cloned() else {
+            return;
+        };
+        if prop.status != "active" {
+            self.set_feedback(false, "该投票已结束");
+            return;
+        }
+        if !self.can_vote_university_theme(&prop.university) {
+            self.set_feedback(false, format!("仅「{}」已认证成员可参与投票", prop.university));
+            return;
+        }
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "INSERT OR REPLACE INTO university_theme_votes(proposal_id, user_id, approve, voted_at)
+                 VALUES(?1, ?2, ?3, ?4)",
+                params![proposal_id, user_id, if approve { 1 } else { 0 }, now()],
+            );
+        }
+        self.reload_local(user_id);
+        self.set_feedback(true, if approve { "已投赞成票" } else { "已投反对票" });
+    }
+
+    pub fn poll_and_settle_theme_proposals(&mut self, user_id: &str) {
+        let now_utc = chrono::Utc::now();
+        let expired: Vec<String> = self
+            .theme_proposals
+            .iter()
+            .filter(|p| p.status == "active")
+            .filter(|p| {
+                chrono::DateTime::parse_from_rfc3339(&p.expires_at)
+                    .map(|dt| now_utc >= dt.with_timezone(&chrono::Utc))
+                    .unwrap_or(false)
+            })
+            .map(|p| p.id.clone())
+            .collect();
+        for id in expired {
+            self.force_settle_theme_proposal(&id, user_id);
+        }
+    }
+
+    pub fn force_settle_theme_proposal(&mut self, proposal_id: &str, user_id: &str) {
+        let Some(prop) = self
+            .theme_proposals
+            .iter()
+            .find(|p| p.id == proposal_id && p.status == "active")
+            .cloned()
+        else {
+            return;
+        };
+        let passed = prop.yes_votes > prop.no_votes;
+        let new_status = if passed { "approved" } else { "rejected" };
+        if let Some(db) = &self.db {
+            let _ = db.execute(
+                "UPDATE university_theme_proposals SET status = ?1 WHERE id = ?2",
+                params![new_status, proposal_id],
+            );
+            if passed {
+                let _ = db.execute(
+                    "INSERT INTO university_themes(university, mode, image_path, updated_at)
+                     VALUES(?1, ?2, ?3, ?4)
+                     ON CONFLICT(university) DO UPDATE SET
+                       mode = excluded.mode,
+                       image_path = excluded.image_path,
+                       updated_at = excluded.updated_at",
+                    params![prop.university, prop.target_mode, prop.image_path, now()],
+                );
+            }
+        }
+        self.push_notification(
+            &prop.university,
+            "系统",
+            "system",
+            &format!(
+                "【{}】文库背景投票已结算：{}",
+                prop.university,
+                if passed { "已通过并生效" } else { "未通过" }
+            ),
+            &format!("赞成 {} 票 / 反对 {} 票", prop.yes_votes, prop.no_votes),
+            self.selected_pool_id.as_deref(),
+            None,
+        );
+        self.reload_local(user_id);
+        self.set_feedback(
+            passed,
+            if passed {
+                format!("投票通过！已更新「{}」统一文库背景", prop.university)
+            } else {
+                "投票未通过，保持原背景".into()
+            },
+        );
     }
 
     pub fn update_pool_paper(
@@ -1476,27 +2509,6 @@ impl CommunityState {
         self.editing_paper_id = None;
         self.reload_local(user_id);
         self.set_feedback(true, "已更新文献信息");
-    }
-
-    pub fn enrich_pool_paper_online(&mut self, paper: &PublicPoolPaper, user_id: &str) {
-        let pdf_p = (!paper.pdf_path.trim().is_empty()).then(|| PathBuf::from(&paper.pdf_path));
-        match crate::pdf_tools::fetch_online_metadata(
-            &paper.title,
-            &paper.doi,
-            &paper.journal,
-            pdf_p.as_deref(),
-        ) {
-            Ok(meta) => {
-                let title = meta.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| paper.title.clone());
-                let authors = meta.authors.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| paper.authors.clone());
-                let year = meta.year.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| paper.year.clone());
-                let journal = meta.journal.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| paper.journal.clone());
-                let doi = meta.doi.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| paper.doi.clone());
-                self.update_pool_paper(&paper.id, &title, &authors, &year, &journal, &doi, user_id);
-                self.set_feedback(true, "已联网补全作者与期刊信息");
-            }
-            Err(err) => self.set_feedback(false, format!("联网补全失败：{err}")),
-        }
     }
 
     pub fn add_pool_comment(&mut self, pool_id: &str, user_id: &str, author_name: &str) {
@@ -2177,14 +3189,50 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
              title TEXT NOT NULL,
              visited_at TEXT NOT NULL,
              PRIMARY KEY (kind, target_id)
+         );
+         CREATE TABLE IF NOT EXISTS university_themes (
+             university TEXT PRIMARY KEY,
+             mode TEXT NOT NULL DEFAULT 'emblem',
+             image_path TEXT NOT NULL DEFAULT '',
+             updated_at TEXT NOT NULL DEFAULT ''
+         );
+         CREATE TABLE IF NOT EXISTS university_theme_proposals (
+             id TEXT PRIMARY KEY,
+             university TEXT NOT NULL,
+             proposer_id TEXT NOT NULL,
+             proposer_name TEXT NOT NULL,
+             target_mode TEXT NOT NULL DEFAULT 'custom_image',
+             image_path TEXT NOT NULL DEFAULT '',
+             description TEXT NOT NULL DEFAULT '',
+             duration_hours INTEGER NOT NULL DEFAULT 72,
+             created_at TEXT NOT NULL,
+             expires_at TEXT NOT NULL,
+             status TEXT NOT NULL DEFAULT 'active'
+         );
+         CREATE TABLE IF NOT EXISTS university_theme_votes (
+             proposal_id TEXT NOT NULL,
+             user_id TEXT NOT NULL,
+             approve INTEGER NOT NULL,
+             voted_at TEXT NOT NULL,
+             PRIMARY KEY (proposal_id, user_id),
+             FOREIGN KEY(proposal_id) REFERENCES university_theme_proposals(id) ON DELETE CASCADE
          );",
     )
     .map_err(|e| e.to_string())?;
     // Safe forward migrations for existing local DBs
     for sql in [
         "ALTER TABLE user_verification ADD COLUMN self_campus TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN academic_role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN lab_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN location TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN website_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN github_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN scholar_url TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN orcid TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN public_email TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE user_verification ADD COLUMN bio TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE user_verification ADD COLUMN research_interests TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE user_verification ADD COLUMN profile_readme TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pools ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE public_pool_papers ADD COLUMN folder_id TEXT",
         "ALTER TABLE public_pool_papers ADD COLUMN sha256 TEXT NOT NULL DEFAULT ''",
@@ -2271,6 +3319,31 @@ mod tests {
         st.new_post_pool_id = None;
         st.publish_post("u1", "Alice");
         assert!(st.posts[0].pool_id.is_none());
+
+        // Verification lock protection: second edu_email cannot silently overwrite while locked
+        st.edu_email_draft = "bob@pku.edu.cn".into();
+        st.send_edu_code();
+        st.edu_code_draft = st.edu_pending_code.as_ref().unwrap().1.clone();
+        st.verify_edu_code("u1");
+        assert_eq!(st.profile.edu_university, "清华大学");
+
+        // University timed theme vote + settlement
+        assert!(st.can_vote_university_theme("清华大学"));
+        assert!(!st.can_vote_university_theme("北京大学"));
+        st.create_theme_proposal("清华大学", "emblem", "", "恢复标准校徽", 24, "u1", "Alice");
+        assert_eq!(st.theme_proposals.len(), 1);
+        let prop_id = st.theme_proposals[0].id.clone();
+        st.force_settle_theme_proposal(&prop_id, "u1");
+        assert_eq!(
+            st.theme_for_university("清华大学").map(|t| t.mode.as_str()),
+            Some("emblem")
+        );
+
+        // Journal cleaner strips legacy `;year;;doi` chunks
+        assert_eq!(
+            clean_pool_journal("2025 IEEE ISCAS;2025;;10.1109/ISCAS56072.2025.11043304"),
+            "2025 IEEE ISCAS"
+        );
 
         // Direct message
         st.dm_input_draft = "你好，讨论一下这篇论文".into();
