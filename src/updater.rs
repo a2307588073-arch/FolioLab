@@ -4,8 +4,66 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::time::Duration;
 
-pub(crate) const REPO_SLUG: &str = "shiscool/FolioLab";
-pub(crate) const RELEASES_PAGE_URL: &str = "https://github.com/shiscool/FolioLab/releases";
+// Keep the REST endpoint, Atom fallback, browser and EXE links on one release channel.
+const REPO_SLUG: &str = "a2307588073-arch/FolioLab";
+
+fn latest_api_url() -> String {
+    format!("https://api.github.com/repos/{REPO_SLUG}/releases/latest")
+}
+
+fn releases_page() -> String {
+    format!("https://github.com/{REPO_SLUG}/releases")
+}
+
+fn atom_feed_url() -> String {
+    format!("{}.atom", releases_page())
+}
+
+fn release_url(tag: &str) -> String {
+    format!("{}/tag/{tag}", releases_page())
+}
+
+fn windows_asset_name(tag: &str) -> String {
+    format!("FolioLab-{tag}-windows-x64.exe")
+}
+
+fn asset_url(tag: &str, name: &str) -> String {
+    format!("{}/download/{tag}/{name}", releases_page())
+}
+
+// Use a single path segment for the version and the Windows artifact.
+fn valid_segment(value: &str) -> bool {
+    !matches!(value, "" | "." | "..")
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn windows_asset_url(release: &Value, tag: &str) -> Option<String> {
+    let expected = windows_asset_name(tag);
+    let mut fallback = None;
+    for asset in release.get("assets")?.as_array()? {
+        let Some(name) = asset.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if !valid_segment(name) || !name.to_ascii_lowercase().ends_with(".exe") {
+            continue;
+        }
+        let url = asset_url(tag, name);
+        // A response for a different repository or version must never
+        // redirect the in-app installer. GitHub handles its own CDN redirect.
+        if asset.get("browser_download_url").and_then(Value::as_str) != Some(url.as_str()) {
+            continue;
+        }
+        if name == expected {
+            return Some(url);
+        }
+        fallback.get_or_insert(url);
+    }
+    // A source archive is not installable. The UI already opens the release
+    // page if there is no Windows executable.
+    fallback
+}
 
 #[derive(Clone, Debug)]
 pub(crate) struct ReleaseInfo {
@@ -51,7 +109,7 @@ pub(crate) fn fetch_latest_release() -> Result<ReleaseInfo, String> {
 }
 
 fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
-    let url = format!("https://api.github.com/repos/{REPO_SLUG}/releases/latest");
+    let url = latest_api_url();
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(10))
@@ -67,13 +125,17 @@ fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
         .into_json()
         .map_err(|e| format!("解析发布信息失败：{e}"))?;
 
+    parse_release_from_api(&val)
+}
+
+fn parse_release_from_api(val: &Value) -> Result<ReleaseInfo, String> {
     let tag_name = val
         .get("tag_name")
         .and_then(Value::as_str)
         .unwrap_or("")
         .trim()
         .to_owned();
-    if tag_name.is_empty() {
+    if !valid_segment(&tag_name) {
         return Err("未检测到有效发行版本号。".into());
     }
     let version = tag_name.trim_start_matches(['v', 'V']).to_owned();
@@ -90,35 +152,8 @@ fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
         .unwrap_or("")
         .trim()
         .to_owned();
-    let html_url = val
-        .get("html_url")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(RELEASES_PAGE_URL)
-        .to_owned();
-    let asset_url = val
-        .get("assets")
-        .and_then(Value::as_array)
-        .and_then(|arr| {
-            arr.iter()
-                .find(|a| {
-                    a.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".exe"))
-                })
-                .or_else(|| {
-                    arr.iter().find(|a| {
-                        a.get("name")
-                            .and_then(Value::as_str)
-                            .is_some_and(|n| n.to_ascii_lowercase().ends_with(".zip"))
-                    })
-                })
-                .or_else(|| arr.first())
-                .and_then(|a| a.get("browser_download_url"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        });
+    let html_url = release_url(&tag_name);
+    let asset_url = windows_asset_url(val, &tag_name);
 
     Ok(ReleaseInfo {
         tag_name,
@@ -132,7 +167,7 @@ fn fetch_latest_release_via_api() -> Result<ReleaseInfo, String> {
 
 /// Fallback update check using GitHub's public Atom feed (no GitHub REST API rate limit).
 fn fetch_latest_release_via_atom() -> Result<ReleaseInfo, String> {
-    let url = format!("https://github.com/{REPO_SLUG}/releases.atom");
+    let url = atom_feed_url();
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(6))
         .timeout_read(Duration::from_secs(10))
@@ -196,26 +231,18 @@ fn strip_html_tags(html: &str) -> String {
 
 fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
     let entry = xml_between(xml, "<entry>", "</entry>")?;
-    let html_url = entry
-        .find("href=\"")
-        .and_then(|idx| {
-            let rest = &entry[idx + 6..];
-            rest.find('"').map(|end| rest[..end].to_owned())
-        })
-        .unwrap_or_else(|| RELEASES_PAGE_URL.to_owned());
-    let tag_name = html_url
-        .rsplit("/tag/")
-        .next()
-        .filter(|s| !s.is_empty() && !s.contains('/'))
-        .map(str::to_owned)
-        .or_else(|| {
-            xml_between(entry, "<id>", "</id>")
-                .and_then(|id| id.rsplit('/').next())
-                .map(str::to_owned)
-        })?;
-    if tag_name.is_empty() {
+    let tag = if let Some((_, rest)) = entry.split_once("href=\"") {
+        let (href, _) = rest.split_once('"')?;
+        href.strip_prefix(&format!("{}/tag/", releases_page()))?
+    } else {
+        // GitHub's entry id ends in the tag even if the link is absent.
+        xml_between(entry, "<id>", "</id>")?.rsplit_once('/')?.1
+    };
+    if !valid_segment(tag) {
         return None;
     }
+    let tag_name = tag.to_owned();
+    let html_url = release_url(tag);
     let version = tag_name.trim_start_matches(['v', 'V']).to_owned();
     let title = xml_between(entry, "<title>", "</title>")
         .map(unescape_html_entities)
@@ -225,9 +252,7 @@ fn parse_release_from_atom(xml: &str) -> Option<ReleaseInfo> {
     let notes = xml_between(entry, "<content", "</content>")
         .map(|c| strip_html_tags(&unescape_html_entities(c)))
         .unwrap_or_default();
-    let asset_url = Some(format!(
-        "https://github.com/{REPO_SLUG}/releases/download/{tag_name}/FolioLab-{tag_name}-windows-x64.exe"
-    ));
+    let asset_url = Some(asset_url(tag, &windows_asset_name(tag)));
     Some(ReleaseInfo {
         tag_name,
         version,
@@ -407,7 +432,102 @@ fn encode_utf16le_base64(input: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_newer_version, parse_release_from_atom};
+    use super::*;
+    use serde_json::json;
+
+    const PAGE: &str = "https://github.com/a2307588073-arch/FolioLab/releases/tag/v0.7.1";
+    const EXE: &str = "https://github.com/a2307588073-arch/FolioLab/releases/download/v0.7.1/FolioLab-v0.7.1-windows-x64.exe";
+
+    #[test]
+    fn both_update_checks_use_the_desktop_repository() {
+        assert_eq!(
+            latest_api_url(),
+            "https://api.github.com/repos/a2307588073-arch/FolioLab/releases/latest"
+        );
+        assert_eq!(
+            atom_feed_url(),
+            "https://github.com/a2307588073-arch/FolioLab/releases.atom"
+        );
+        assert_eq!(release_url("v0.7.1"), PAGE);
+        assert!(is_newer_version("0.7.0", "v0.7.1"));
+        assert!(!is_newer_version("0.7.1", "v0.7.1"));
+        assert!(is_newer_version("0.7.1", "v0.7.2"));
+    }
+
+    #[test]
+    fn api_and_atom_choose_identical_release_page_and_executable() {
+        let data = json!({
+            "tag_name":"v0.7.1", "name":"FolioLab v0.7.1", "body":"更新来源",
+            "html_url": PAGE,
+            "assets":[
+                {"name":"FolioLab-v0.7.1-source.zip", "browser_download_url":asset_url("v0.7.1","FolioLab-v0.7.1-source.zip")},
+                {"name":"FolioLab.exe", "browser_download_url":asset_url("v0.7.1","FolioLab.exe")},
+                {"name":"FolioLab-v0.7.1-windows-x64.exe", "browser_download_url":EXE}
+            ]
+        });
+        let api = parse_release_from_api(&data).unwrap();
+        let xml = format!(
+            r#"<feed><entry><link rel="alternate" href="{PAGE}"/><title>FolioLab v0.7.1</title><content type="html">更新来源</content></entry></feed>"#
+        );
+        let feed = parse_release_from_atom(&xml).unwrap();
+        for release in [api, feed] {
+            assert_eq!(release.tag_name, "v0.7.1");
+            assert_eq!(release.version, "0.7.1");
+            assert_eq!(release.notes, "更新来源");
+            assert_eq!(release.html_url, PAGE);
+            assert_eq!(release.asset_url.as_deref(), Some(EXE));
+        }
+    }
+
+    #[test]
+    fn stale_or_missing_assets_open_the_current_release_instead() {
+        for url in [
+            "https://github.com/another/FolioLab/releases/download/v0.7.1/FolioLab.exe",
+            "https://github.com/a2307588073-arch/FolioLab/releases/download/v0.7.0/FolioLab.exe",
+            "https://github.com/a2307588073-arch/FolioLab-copy/releases/download/v0.7.1/FolioLab.exe",
+        ] {
+            let release = parse_release_from_api(&json!({
+                "tag_name":"v0.7.1", "html_url":"https://github.com/another/FolioLab/releases/tag/v0.7.1",
+                "assets":[{"name":"FolioLab.exe","browser_download_url":url},
+                    {"name":"FolioLab-source.zip","browser_download_url":asset_url("v0.7.1","FolioLab-source.zip")}]
+            })).unwrap();
+            assert_eq!(release.html_url, PAGE);
+            assert!(release.asset_url.is_none());
+        }
+        let empty = parse_release_from_api(&json!({"tag_name":"v0.7.1"})).unwrap();
+        assert_eq!(empty.html_url, PAGE);
+        assert!(empty.asset_url.is_none());
+    }
+
+    #[test]
+    fn other_windows_exe_names_from_the_same_tag_keep_working() {
+        let url =
+            "https://github.com/a2307588073-arch/FolioLab/releases/download/v0.7.1/FolioLab.exe";
+        let release = parse_release_from_api(&json!({
+            "tag_name":"v0.7.1", "assets":[{"name":"FolioLab.exe","browser_download_url":url}]
+        }))
+        .unwrap();
+        assert_eq!(release.asset_url.as_deref(), Some(url));
+    }
+
+    #[test]
+    fn atom_id_fallback_cannot_leave_the_repository() {
+        let feed =
+            "<feed><entry><id>tag:github.com,2008:Repository/1517869429/v0.7.1</id></entry></feed>";
+        let release = parse_release_from_atom(feed).unwrap();
+        assert_eq!(release.html_url, PAGE);
+        assert_eq!(release.asset_url.as_deref(), Some(EXE));
+        let wrong = r#"<feed><entry><link href="https://github.com/another/FolioLab/releases/tag/v0.7.1"/></entry></feed>"#;
+        assert!(parse_release_from_atom(wrong).is_none());
+        for tag in ["", "..", "v0.7.1/extra", "v0.7.1?x", "v0.7.1#fragment"] {
+            assert!(parse_release_from_api(&json!({"tag_name":tag})).is_err());
+            let feed = format!(
+                r#"<feed><entry><link href="{}/tag/{tag}"/></entry></feed>"#,
+                releases_page()
+            );
+            assert!(parse_release_from_atom(&feed).is_none());
+        }
+    }
 
     #[test]
     fn compares_semver_tags_correctly() {
@@ -421,8 +541,8 @@ mod tests {
     #[test]
     fn parses_github_releases_atom_feed() {
         let xml = r#"<feed><entry>
-            <id>tag:github.com,2008:Repository/1513648258/v0.6.2</id>
-            <link rel="alternate" type="text/html" href="https://github.com/shiscool/FolioLab/releases/tag/v0.6.2"/>
+            <id>tag:github.com,2008:Repository/1517869429/v0.6.2</id>
+            <link rel="alternate" type="text/html" href="https://github.com/a2307588073-arch/FolioLab/releases/tag/v0.6.2"/>
             <title>FolioLab v0.6.2 (Windows x64)</title>
             <content type="html">&lt;h2&gt;FolioLab v0.6.2&lt;/h2&gt;&lt;p&gt;Bug fixes&lt;/p&gt;</content>
         </entry></feed>"#;

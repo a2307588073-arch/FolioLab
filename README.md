@@ -1,6 +1,6 @@
 # FolioLab
 
-**v0.7.0 · Windows x64**　基于 v0.6.7，新增 AI 原文溯源。长论文按页分段，点击回答中的引用页码即可跳回 PDF 并高亮原句或段落。详见 [使用说明与验证步骤](V0.7.0.md)。历史记录见 [v0.6.7](V0.6.7.md) 和 [v0.6.6](V0.6.6.md)。
+**v0.7.1 · Windows x64**　内置更新检查、备用订阅和下载已切换到 [a2307588073-arch/FolioLab](https://github.com/a2307588073-arch/FolioLab/releases)。从 v0.7.0 升级时，请先[手动下载一次新版](https://github.com/a2307588073-arch/FolioLab/releases/tag/v0.7.1)。详见 [v0.7.1 升级与验证说明](V0.7.1.md)。历史说明见 [v0.7.0](V0.7.0.md)、[v0.6.7](V0.6.7.md) 和 [v0.6.6](V0.6.6.md)。
 
 > 本地优先、Rust 原生构建的科研文献阅读、管理与 AI 协作工作台。  
 > A local-first, Rust-native academic paper reader, library manager, and AI research workbench.
@@ -62,11 +62,11 @@
 
 ### Windows x64 单文件运行
 
-双击 `FolioLab-v0.7.0-windows-x64.exe` 即可运行。程序内已包含 PDFium 和图标，无需手动放置 DLL。默认沿用原文库，首次用新版打开旧文库前建议备份。可通过 `LPV_DATA_DIR` 单独指定测试目录。
+双击 `FolioLab-v0.7.1-windows-x64.exe` 即可运行。程序内已包含 PDFium 和图标，无需手动放置 DLL。默认沿用原文库，首次用新版打开旧文库前建议备份。可通过 `LPV_DATA_DIR` 单独指定测试目录。
 
 ### 由本源码包构建
 
-源码包包含 `Cargo.lock`、测试 PDF、`runtime/windows-x64/pdfium.dll` 及其许可文件。使用 Windows x64 Rust MSVC 工具链和 Visual Studio C++ 构建工具。在含 `Cargo.toml` 的目录运行 `.\verify-v070.ps1`，或依次执行下列命令。
+源码包包含 `Cargo.lock`、测试 PDF、`runtime/windows-x64/pdfium.dll` 及其许可文件。使用 Windows x64 Rust MSVC 工具链和 Visual Studio C++ 构建工具。在含 `Cargo.toml` 的目录运行 `.\verify-v071.ps1`，或依次执行下列命令。
 
 ```powershell
 cargo check --all-targets --locked
@@ -75,7 +75,7 @@ cargo test --release --locked
 cargo build --release --locked
 ```
 
-默认发布文件为 `target\release\local-paper-vault.exe`。发布时可将它重命名为 `FolioLab-v0.7.0-windows-x64.exe`。从干净的 Git 仓库构建时需先准备与源码包一致的 PDFium，详见 [运行库说明](runtime/README.md)。
+默认发布文件为 `target\release\local-paper-vault.exe`。发布时可将它重命名为 `FolioLab-v0.7.1-windows-x64.exe`。从干净的 Git 仓库构建时需先准备与源码包一致的 PDFium，详见 [运行库说明](runtime/README.md)。
 
 ---
 
