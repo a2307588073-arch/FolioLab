@@ -185,6 +185,18 @@ impl PaperApp {
         for (gid, gname, owner, cnt) in group_snapshots {
             self.community.sync_discussion_meta(&gid, &gname, &owner, cnt);
         }
+        // Retry any pending cross-DB community rename & clean expired urgent posts even if Community Window is closed
+        if let Some(pending_name) = self
+            .get_pref("pending_community_rename")
+            .filter(|s| !s.trim().is_empty())
+        {
+            let uid = self.identity.user_id.clone();
+            if self.community.rename_user_records(&uid, &pending_name).is_ok() {
+                self.set_pref("pending_community_rename", "");
+            }
+        }
+        let uid_poll = self.identity.user_id.clone();
+        self.community.poll_expired_urgent_posts_throttled(&uid_poll);
         let title = tr(self.language, "window_title");
         if self.applied_window_title != title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.to_owned()));

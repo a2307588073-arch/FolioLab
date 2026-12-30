@@ -582,7 +582,11 @@ impl PaperApp {
             return Err("请输入 1 至 40 字的昵称并选择有效颜色。".into());
         }
         let tx = self.db.transaction().map_err(|e| e.to_string())?;
-        for (k, v) in [("user_name", name), ("user_color", color)] {
+        for (k, v) in [
+            ("user_name", name),
+            ("user_color", color),
+            ("pending_community_rename", name),
+        ] {
             tx.execute(
                 "INSERT OR REPLACE INTO app_prefs(key,value) VALUES(?1,?2)",
                 [k, v],
@@ -594,7 +598,15 @@ impl PaperApp {
         self.identity.user_color = color.into();
         let uid = self.identity.user_id.clone();
         let uname = self.identity.user_name.clone();
-        self.community.rename_user_records(&uid, &uname);
+        let mut community_sync_err: Option<String> = None;
+        match self.community.rename_user_records(&uid, &uname) {
+            Ok(()) => {
+                self.set_pref("pending_community_rename", "");
+            }
+            Err(err) => {
+                community_sync_err = Some(err);
+            }
+        }
         if !self.cloud_auth_token.is_empty() && !self.cloud_server_addr.is_empty() {
             let server_addr = self.cloud_server_addr.clone();
             let token = self.cloud_auth_token.clone();
@@ -605,6 +617,11 @@ impl PaperApp {
             std::thread::spawn(move || {
                 let _ = client::auth_update_profile(&server_addr, &token, &req);
             });
+        }
+        if let Some(err) = community_sync_err {
+            return Err(format!(
+                "主库昵称已保存，但社区历史记录同步失败（已记录待重试）：{err}"
+            ));
         }
         self.reconnect_membership();
         Ok(())

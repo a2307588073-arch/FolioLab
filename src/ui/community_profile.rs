@@ -914,12 +914,18 @@ impl PaperApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if primary_button(ui, p, "保存全部资料").clicked() {
                                 let nick = self.community.nickname_draft.trim().to_owned();
+                                let mut rename_err: Option<String> = None;
                                 if !nick.is_empty() && nick != self.identity.user_name {
                                     let col = self.identity.user_color.clone();
-                                    let _ = self.apply_identity(&nick, &col);
+                                    if let Err(err) = self.apply_identity(&nick, &col) {
+                                        rename_err = Some(err);
+                                    }
                                 }
                                 let uid = self.identity.user_id.clone();
                                 self.community.save_self_affiliation(&uid);
+                                if let Some(err) = rename_err {
+                                    self.community.set_feedback(false, err);
+                                }
                             }
                             if secondary_button(ui, p, "访客视角预览主页").clicked() {
                                 self.community.profile_preview_mode = true;
@@ -1083,11 +1089,13 @@ impl PaperApp {
                     });
                     ui.add_space(6.0);
 
-                    let total_w = ui.available_width();
+                    let total_w = ui.available_width().max(260.0);
                     let editor_h = 260.0;
-                    let mut left_w = (total_w * self.community.blog_editor_ratio)
-                        .clamp(200.0, (total_w - 200.0).max(200.0));
-                    let right_w = (total_w - left_w - 16.0).max(180.0);
+                    let min_pane = (total_w * 0.30).clamp(140.0, 210.0);
+                    let max_left = (total_w - min_pane - 16.0).max(min_pane);
+                    let mut left_w =
+                        (total_w * self.community.blog_editor_ratio).clamp(min_pane, max_left);
+                    let right_w = (total_w - left_w - 16.0).max(120.0);
                     let media_dir = self.community.data_dir.join("community_media");
 
                     ui.horizontal_top(|ui| {
@@ -1111,8 +1119,8 @@ impl PaperApp {
                             "readme_editor_vsplit",
                             p,
                             &mut left_w,
-                            200.0,
-                            (total_w - 200.0).max(200.0),
+                            min_pane,
+                            max_left,
                             editor_h + 36.0,
                         );
                         if sp.dragged() {

@@ -661,3 +661,118 @@ fn cloud_security_blocks_impersonation_and_rate_limit_reset() {
     );
     drop(srv);
 }
+
+#[test]
+fn qa_r2_t08_cloud_server_blog_visibility_and_v3_validation() {
+    use crate::collab::cloud_server::start_test_cloud_server;
+    use crate::collab::community_proto::{BlogPost, CreateBlogPostRequest};
+
+    let lab = Lab::new();
+    let cloud_dir = lab.root.join("cloud-blog-vis");
+    let srv = start_test_cloud_server(&cloud_dir, Some("xd".into())).unwrap();
+    let base_addr = srv.addr.clone();
+
+    let (_, alice) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "alice_blog".into(),
+            password: "password123".into(),
+            display_name: "Alice".into(),
+            user_color: "#1F6E5C".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+    let (_, bob) = auth_register(
+        &base_addr,
+        &AuthRegisterRequest {
+            username: "bob_blog".into(),
+            password: "password123".into(),
+            display_name: "Bob".into(),
+            user_color: "#2B5B84".into(),
+            existing_user_id: None,
+            claim_proofs: vec![],
+        },
+    )
+    .unwrap();
+
+    // 1. Alice creates a private draft with full V3 fields -> server preserves visibility="draft" & V3 metadata
+    let draft_req = CreateBlogPostRequest {
+        pool_id: Some("pool_1".into()),
+        folder_id: Some("f_sub".into()),
+        folder_name: "子目录1".into(),
+        ref_paper_title: "Ref Paper".into(),
+        title: "Alice Private Draft".into(),
+        summary: "Draft summary".into(),
+        visibility: Some("draft".into()),
+        category: Some("reading".into()),
+        expires_at: None,
+        content_md: "Secret notes".into(),
+        is_markdown: Some(true),
+        attachments: "qa.gif\na.pdf".into(),
+        tags: "精读".into(),
+    };
+    let created: BlogPost = ureq::post(&format!("http://{base_addr}/api/public/posts"))
+        .set("X-Auth-Token", &alice.auth_token)
+        .send_json(&draft_req)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(created.visibility, "draft");
+    assert_eq!(created.category, "reading");
+    assert_eq!(created.pool_id.as_deref(), Some("pool_1"));
+    assert_eq!(created.folder_id.as_deref(), Some("f_sub"));
+    assert_eq!(created.attachments, "qa.gif\na.pdf");
+
+    // 2. Alice sees her own draft, while Bob and unauthenticated callers MUST NOT see it!
+    let alice_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
+        .set("X-Auth-Token", &alice.auth_token)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert_eq!(alice_list.len(), 1);
+    assert_eq!(alice_list[0].visibility, "draft");
+    assert_eq!(alice_list[0].attachments, "qa.gif\na.pdf");
+
+    let bob_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
+        .set("X-Auth-Token", &bob.auth_token)
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(bob_list.is_empty(), "Bob must NEVER see Alice's private draft");
+
+    let anon_list: Vec<BlogPost> = ureq::get(&format!("http://{base_addr}/api/public/posts"))
+        .call()
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(anon_list.is_empty(), "anonymous caller must NEVER see Alice's draft");
+
+    // 3. Invalid visibility & urgent without valid <=15d deadline must return HTTP 400
+    let bad_vis = CreateBlogPostRequest {
+        visibility: Some("invalid_mode".into()),
+        ..draft_req.clone()
+    };
+    let err_vis = ureq::post(&format!("http://{base_addr}/api/public/posts"))
+        .set("X-Auth-Token", &alice.auth_token)
+        .send_json(&bad_vis)
+        .unwrap_err();
+    assert!(matches!(err_vis, ureq::Error::Status(400, _)));
+
+    let bad_urgent = CreateBlogPostRequest {
+        visibility: Some("public".into()),
+        category: Some("urgent".into()),
+        expires_at: None,
+        ..draft_req
+    };
+    let err_urgent = ureq::post(&format!("http://{base_addr}/api/public/posts"))
+        .set("X-Auth-Token", &alice.auth_token)
+        .send_json(&bad_urgent)
+        .unwrap_err();
+    assert!(matches!(err_urgent, ureq::Error::Status(400, _)));
+
+    drop(srv);
+}

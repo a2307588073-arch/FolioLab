@@ -753,15 +753,15 @@ impl PaperApp {
                             .color(p.ink),
                     );
                     ui.add_space(12.0);
-                    let mut changed = false;
-                    let mut row = |ui: &mut egui::Ui, label: &str, val: &mut bool| {
+                    let mut toggled: Vec<(&'static str, bool)> = Vec::new();
+                    let mut row = |ui: &mut egui::Ui, label: &str, key: &'static str, val: &mut bool| {
                         crate::theme::row_centered(ui, 30.0, |ui| {
                             ui.label(egui::RichText::new(label).size(TEXT_SM).color(p.body));
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     if crate::theme::toggle_switch(ui, p, val).changed() {
-                                        changed = true;
+                                        toggled.push((key, *val));
                                     }
                                 },
                             );
@@ -771,30 +771,35 @@ impl PaperApp {
                     row(
                         ui,
                         "接收「回复我的」通知",
+                        "msg_notify_reply",
                         &mut self.community.msg_settings.notify_reply,
                     );
                     row(
                         ui,
                         "接收「@ 我的」提醒",
+                        "msg_notify_mention",
                         &mut self.community.msg_settings.notify_mention,
                     );
                     row(
                         ui,
                         "接收「收到的赞」提醒",
+                        "msg_notify_like",
                         &mut self.community.msg_settings.notify_like,
                     );
                     row(
                         ui,
                         "接收「加急博客」全员广播提醒",
+                        "msg_notify_urgent_broadcast",
                         &mut self.community.msg_settings.notify_urgent_broadcast,
                     );
                     row(
                         ui,
                         "允许所有用户向我发送私信",
+                        "msg_allow_stranger_dm",
                         &mut self.community.msg_settings.allow_stranger_dm,
                     );
-                    if changed {
-                        self.community.save_message_settings();
+                    for (k, v) in toggled {
+                        self.community.save_message_setting_key(k, v);
                     }
                 });
             });

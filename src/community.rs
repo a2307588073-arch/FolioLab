@@ -139,9 +139,15 @@ pub(crate) fn format_authors_first_and_corr(authors: &str) -> String {
     }
 }
 
-/// Format RFC3339 timestamp to crisp local-friendly `YYYY-MM-DD HH:MM`.
+/// Format RFC3339 timestamp to local system time `YYYY-MM-DD HH:MM` (properly handling timezones & day boundaries).
 pub(crate) fn format_short_time(iso: &str) -> String {
     let trimmed = iso.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+        return dt
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+    }
     if trimmed.len() >= 16 {
         trimmed[..16].replace('T', " ")
     } else {
@@ -1063,6 +1069,10 @@ pub(crate) struct CommunityState {
 
     // Blog composer + publish settings modal
     pub editing_post_id: Option<String>,
+    pub editing_post_base_version: Option<i64>,
+    pub editing_post_attachments_loaded: bool,
+    pub editing_post_conflict: Option<(i64, String, String)>, // (remote_ver, remote_title, remote_body)
+    pub last_urgent_poll: Option<Instant>,
     pub new_post_title: String,
     pub new_post_tags: String,
     pub new_post_summary: String,
@@ -1253,6 +1263,10 @@ impl CommunityState {
             new_pool_tags: String::new(),
             new_pool_campus_only: false,
             editing_post_id: None,
+            editing_post_base_version: None,
+            editing_post_attachments_loaded: false,
+            editing_post_conflict: None,
+            last_urgent_poll: None,
             new_post_title: String::new(),
             new_post_tags: String::new(),
             new_post_summary: String::new(),
@@ -1283,6 +1297,7 @@ impl CommunityState {
             quick_reply_show_emoji: false,
         };
         state.reload_local(user_id);
+        state.poll_expired_urgent_posts(user_id);
         state
     }
 
@@ -1294,6 +1309,36 @@ impl CommunityState {
         self.open_frames = 0;
         self.applied_theme = None;
         self.reload_local(user_id);
+        self.poll_expired_urgent_posts(user_id);
+    }
+
+    /// Load an existing blog post into the composer with full metadata, attachments, and base version
+    /// for optimistic concurrency (fixes D02 & D09!).
+    pub fn begin_edit_post(&mut self, post: &BlogPost) {
+        self.editing_post_id = Some(post.id.clone());
+        self.editing_post_base_version = Some(post.version);
+        self.editing_post_attachments_loaded = true;
+        self.editing_post_conflict = None;
+        self.new_post_title = post.title.clone();
+        self.new_post_body = post.content_md.clone();
+        self.blog_editor_state.reset(&post.content_md);
+        self.new_post_tags = post.tags.clone();
+        self.new_post_summary = post.summary.clone();
+        self.new_post_visibility = post.visibility.clone();
+        self.new_post_category = post.category.clone();
+        self.new_post_pool_id = post.pool_id.clone();
+        self.new_post_folder_id = post.folder_id.clone();
+        self.new_post_folder_name = post.folder_name.clone();
+        self.new_post_ref_paper_title = post.ref_paper_title.clone();
+        self.new_post_is_markdown = post.is_markdown;
+        self.new_post_attachments = post
+            .attachments
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        self.blog_sub_tab = BlogSubTab::Compose;
     }
 
     pub fn set_feedback(&mut self, ok: bool, msg: impl Into<String>) {
@@ -1393,43 +1438,112 @@ impl CommunityState {
         }
     }
 
-    pub fn poll_expired_urgent_posts(&mut self, user_id: &str) {
-        let now_utc = chrono::Utc::now();
-        let expired: Vec<String> = self
-            .posts
-            .iter()
-            .filter(|p| p.category == "urgent")
-            .filter(|p| {
-                p.expires_at
-                    .as_deref()
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .is_some_and(|dt| now_utc >= dt.with_timezone(&chrono::Utc))
-            })
-            .map(|p| p.id.clone())
-            .collect();
-        if expired.is_empty() {
-            return;
-        }
-        if let Some(db) = &self.db {
-            for id in &expired {
-                let _ = db.execute("DELETE FROM blog_posts WHERE id = ?1", [id]);
-                let _ = db.execute(
-                    "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
-                    [id],
-                );
-                let _ = db.execute(
-                    "DELETE FROM community_bookmarks WHERE kind = 'blog' AND target_id = ?1",
-                    [id],
-                );
+    pub fn poll_expired_urgent_posts_throttled(&mut self, user_id: &str) {
+        if let Some(last) = self.last_urgent_poll {
+            if last.elapsed() < Duration::from_secs(10) {
+                return;
             }
         }
+        self.poll_expired_urgent_posts(user_id);
+    }
+
+    /// Atomically delete ONLY urgent posts that are STILL urgent & expired in the LIVE database
+    /// (fixes D06 stale-cache deletion of extended posts & D07 orphan notification cleanup!).
+    pub fn poll_expired_urgent_posts(&mut self, user_id: &str) {
+        self.last_urgent_poll = Some(Instant::now());
+        let now_utc = chrono::Utc::now();
+        let deleted_ids: Vec<String> = {
+            let Some(db) = &mut self.db else { return };
+            let Ok(tx) = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            else {
+                return;
+            };
+            let candidates: Vec<(String, String, i64)> = {
+                let Ok(mut stmt) = tx.prepare(
+                    "SELECT id, expires_at, COALESCE(version, 1)
+                     FROM blog_posts
+                     WHERE category = 'urgent' AND visibility != 'draft' AND expires_at IS NOT NULL",
+                ) else {
+                    return;
+                };
+                stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })
+                .ok()
+                .map(|rows| rows.flatten().collect())
+                .unwrap_or_default()
+            };
+            let expired: Vec<(String, String, i64)> = candidates
+                .into_iter()
+                .filter(|(_, exp, _)| {
+                    chrono::DateTime::parse_from_rfc3339(exp.trim())
+                        .map(|dt| now_utc >= dt.with_timezone(&chrono::Utc))
+                        .unwrap_or(false)
+                })
+                .collect();
+            if expired.is_empty() {
+                let _ = tx.commit();
+                return;
+            }
+            let mut removed = Vec::new();
+            let mut ok = true;
+            for (id, exp, ver) in &expired {
+                match tx.execute(
+                    "DELETE FROM blog_posts
+                     WHERE id = ?1 AND category = 'urgent' AND expires_at = ?2 AND COALESCE(version, 1) = ?3",
+                    params![id, exp, ver],
+                ) {
+                    Ok(1) => {
+                        if tx
+                            .execute(
+                                "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                                [id],
+                            )
+                            .is_err()
+                            || tx
+                                .execute(
+                                    "DELETE FROM community_bookmarks WHERE kind = 'blog' AND target_id = ?1",
+                                    [id],
+                                )
+                                .is_err()
+                            || tx
+                                .execute("DELETE FROM blog_bookmarks WHERE post_id = ?1", [id])
+                                .is_err()
+                        {
+                            ok = false;
+                            break;
+                        }
+                        removed.push(id.clone());
+                    }
+                    Ok(_) => {
+                        // Row was concurrently extended, converted to normal, or already deleted -> skip safely!
+                    }
+                    Err(_) => {
+                        // Trigger / write failure -> rollback whole transaction so notifications stay consistent!
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if !ok || tx.commit().is_err() {
+                return;
+            }
+            removed
+        };
+        if deleted_ids.is_empty() {
+            return;
+        }
         if let Some(sel) = &self.selected_post_id {
-            if expired.contains(sel) {
+            if deleted_ids.contains(sel) {
                 self.selected_post_id = None;
                 self.comments.clear();
             }
         }
-        self.detached_post_ids.retain(|id| !expired.contains(id));
+        self.detached_post_ids.retain(|id| !deleted_ids.contains(id));
         self.reload_local(user_id);
     }
 
@@ -1468,54 +1582,50 @@ impl CommunityState {
             .count()
     }
 
-    /// Cascade-update display name across all tables belonging to `user_id` so renaming NEVER hides own content!
-    pub fn rename_user_records(&mut self, user_id: &str, new_name: &str) {
+    /// Atomically cascade-update display name across all 7 community tables in ONE SQLite transaction
+    /// (fixes D05 partial commit — either all 7 tables update or all roll back cleanly!).
+    pub fn rename_user_records(&mut self, user_id: &str, new_name: &str) -> Result<(), String> {
         let clean = new_name.trim();
         if clean.is_empty() {
-            return;
+            return Err("昵称不能为空".into());
         }
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let res: Result<(), String> = (|| {
+            let Some(db) = &mut self.db else {
+                return Err("社区数据库未打开".into());
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("无法开启改名事务：{e}"))?;
+            let stmts = [
                 "UPDATE public_pools SET owner_name = ?1 WHERE owner_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE public_pool_papers SET contributor_name = ?1 WHERE contributor_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE pool_comments SET author_name = ?1 WHERE author_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE blog_posts SET author_name = ?1 WHERE author_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE blog_comments SET author_name = ?1 WHERE author_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE endorse_codes SET creator_name = ?1 WHERE creator_user_id = ?2",
-                params![clean, user_id],
-            );
-            let _ = db.execute(
                 "UPDATE university_theme_proposals SET proposer_name = ?1 WHERE proposer_id = ?2",
-                params![clean, user_id],
-            );
+            ];
+            for sql in stmts {
+                tx.execute(sql, params![clean, user_id])
+                    .map_err(|e| format!("同步历史昵称失败：{e}"))?;
+            }
+            tx.commit().map_err(|e| format!("提交改名事务失败：{e}"))
+        })();
+        if let Err(err) = res {
+            self.set_feedback(false, format!("昵称同步失败：{err}"));
+            return Err(err);
         }
         self.reload_local(user_id);
+        Ok(())
     }
 
-    /// Save persistent message settings (including urgent broadcast opt-out toggle).
-    pub fn save_message_settings(&mut self) {
+    /// Save one message setting key independently so concurrent toggles never clobber each other (R16).
+    pub fn save_message_setting_key(&mut self, key: &str, value: bool) {
         let Some(db) = &self.db else { return };
-        if let Ok(json) = serde_json::to_string(&self.msg_settings) {
-            let _ = db.execute(
-                "INSERT OR REPLACE INTO community_prefs(key, value) VALUES('message_settings', ?1)",
-                [json],
-            );
-        }
+        let _ = db.execute(
+            "INSERT OR REPLACE INTO community_prefs(key, value) VALUES(?1, ?2)",
+            params![key, if value { "1" } else { "0" }],
+        );
     }
 
     /// Save persistent resizable splitter widths/heights.
@@ -1744,9 +1854,34 @@ impl CommunityState {
         is_public: bool,
         user_id: &str,
     ) {
+        let _ = self.set_discussion_public_checked(
+            group_id,
+            group_name,
+            owner_id,
+            member_count,
+            is_public,
+            user_id,
+        );
+    }
+
+    /// Persist discussion group visibility with strict write verification (fixes D04 false success under lock!).
+    pub fn set_discussion_public_checked(
+        &mut self,
+        group_id: &str,
+        group_name: &str,
+        owner_id: &str,
+        member_count: usize,
+        is_public: bool,
+        user_id: &str,
+    ) -> Result<(), String> {
         let ts = now();
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let write_res = {
+            let Some(db) = &self.db else {
+                let err = "社区数据库未打开".to_owned();
+                self.set_feedback(false, &err);
+                return Err(err);
+            };
+            db.execute(
                 "INSERT INTO discussion_group_meta(group_id, group_name, is_public, owner_id, member_count, updated_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(group_id) DO UPDATE SET
@@ -1763,17 +1898,33 @@ impl CommunityState {
                     member_count as i64,
                     ts
                 ],
-            );
-        }
+            )
+            .map_err(|e| e.to_string())
+        };
+        // Always reload real persisted state so UI accurately mirrors DB even on failure!
         self.reload_local(user_id);
-        self.set_feedback(
-            true,
-            if is_public {
-                format!("讨论组「{group_name}」已设为公开，将在关联论文中显示")
-            } else {
-                format!("讨论组「{group_name}」已设为私密")
-            },
-        );
+        match write_res {
+            Ok(affected) if affected >= 1 => {
+                self.set_feedback(
+                    true,
+                    if is_public {
+                        format!("讨论组「{group_name}」已设为公开，将在关联论文中显示")
+                    } else {
+                        format!("讨论组「{group_name}」已设为私密")
+                    },
+                );
+                Ok(())
+            }
+            Ok(_) => {
+                let err = "更新讨论组公开状态失败：未影响任何记录".to_owned();
+                self.set_feedback(false, &err);
+                Err(err)
+            }
+            Err(err) => {
+                self.set_feedback(false, format!("更新讨论组公开状态失败（请重试）：{err}"));
+                Err(err)
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1791,17 +1942,22 @@ impl CommunityState {
         if title.is_empty() || group_id.trim().is_empty() {
             return;
         }
-        let key = normalize_paper_match_key(title, paper_doi, paper_sha256);
-        let already = self
-            .discussion_links
-            .iter()
-            .any(|l| l.group_id == group_id && l.paper_key == key);
+        let clean_doi = paper_doi.trim().to_ascii_lowercase();
+        let clean_sha = paper_sha256.trim().to_ascii_lowercase();
+        let key = normalize_paper_match_key(title, &clean_doi, &clean_sha);
+        let already = self.discussion_links.iter().any(|l| {
+            l.group_id == group_id
+                && (l.paper_key == key
+                    || (pool_paper_id.is_some() && l.pool_paper_id.as_deref() == pool_paper_id)
+                    || (!clean_doi.is_empty() && l.paper_doi.to_ascii_lowercase() == clean_doi)
+                    || (!clean_sha.is_empty() && l.paper_sha256.to_ascii_lowercase() == clean_sha))
+        });
         if already {
             self.set_feedback(true, "该论文已关联到此讨论组");
             return;
         }
-        if let Some(db) = &self.db {
-            let _ = db.execute(
+        let write_res = if let Some(db) = &self.db {
+            db.execute(
                 "INSERT INTO discussion_paper_links(id, group_id, paper_key, paper_title, paper_doi, paper_sha256, pool_id, pool_paper_id, created_at)
                  VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
@@ -1809,16 +1965,22 @@ impl CommunityState {
                     group_id,
                     key,
                     title,
-                    paper_doi.trim(),
-                    paper_sha256.trim(),
+                    clean_doi,
+                    clean_sha,
                     pool_id,
                     pool_paper_id,
                     now()
                 ],
-            );
-        }
+            )
+            .map_err(|e| e.to_string())
+        } else {
+            Err("社区数据库未打开".into())
+        };
         self.reload_local(user_id);
-        self.set_feedback(true, format!("已将「{title}」设为讨论论文"));
+        match write_res {
+            Ok(_) => self.set_feedback(true, format!("已将「{title}」设为讨论论文")),
+            Err(err) => self.set_feedback(false, format!("关联论文失败：{err}")),
+        }
     }
 
     pub fn unbind_paper_from_discussion(&mut self, link_id: &str, user_id: &str) {
@@ -1836,20 +1998,14 @@ impl CommunityState {
             .collect()
     }
 
-    /// Return all PUBLIC discussion groups linked to `paper` (matched by pool_paper_id, sha256, DOI, or normalized title).
+    /// Return all PUBLIC discussion groups linked to `paper`.
+    /// Strict strong-ID priority (fixes D11): if both sides have SHA-256 or DOI and they DISAGREE,
+    /// NEVER falsely match by identical title! Title fallback applies ONLY when strong IDs don't conflict.
     pub fn public_discussions_for_paper(&self, paper: &PublicPoolPaper) -> Vec<DiscussionGroupMeta> {
-        let p_key = normalize_paper_match_key(&paper.title, &paper.doi, &paper.sha256);
-        let p_title = paper.title.trim().to_ascii_lowercase();
-        let p_doi = paper.doi.trim().to_ascii_lowercase();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
         for link in &self.discussion_links {
-            let matched = link.pool_paper_id.as_deref() == Some(paper.id.as_str())
-                || (!paper.sha256.trim().is_empty() && link.paper_sha256 == paper.sha256.trim())
-                || (!p_doi.is_empty() && link.paper_doi.to_ascii_lowercase() == p_doi)
-                || link.paper_key == p_key
-                || (!p_title.is_empty() && link.paper_title.trim().to_ascii_lowercase() == p_title);
-            if !matched {
+            if !paper_link_matches(link, paper) {
                 continue;
             }
             if let Some(meta) = self.discussion_metas.get(&link.group_id) {
@@ -2031,7 +2187,7 @@ impl CommunityState {
                     COALESCE(p.category, 'normal'), p.expires_at,
                     p.content_md, COALESCE(p.is_markdown, 1), COALESCE(p.attachments, ''), p.tags,
                     p.author_id, p.author_name, p.author_university, p.author_edu_verified,
-                    p.author_endorsed, COALESCE(p.author_role, ''), p.created_at,
+                    p.author_endorsed, COALESCE(p.author_role, ''), COALESCE(p.version, 1), p.created_at,
                     (SELECT COUNT(*) FROM blog_likes l WHERE l.post_id = p.id),
                     (SELECT EXISTS(SELECT 1 FROM blog_likes l WHERE l.post_id = p.id AND l.user_id = ?1)),
                     (SELECT EXISTS(SELECT 1 FROM community_bookmarks b WHERE b.kind = 'blog' AND b.target_id = p.id AND b.user_id = ?1)),
@@ -2061,11 +2217,12 @@ impl CommunityState {
                         author_edu_verified: r.get::<_, i64>(17)? != 0,
                         author_endorsed: r.get::<_, i64>(18)? != 0,
                         author_role: r.get(19)?,
-                        created_at: r.get(20)?,
-                        likes_count: r.get::<_, i64>(21)?.max(0) as usize,
-                        liked_by_me: r.get::<_, i64>(22)? != 0,
-                        bookmarked_by_me: r.get::<_, i64>(23)? != 0,
-                        comment_count: r.get::<_, i64>(24)?.max(0) as usize,
+                        version: r.get(20)?,
+                        created_at: r.get(21)?,
+                        likes_count: r.get::<_, i64>(22)?.max(0) as usize,
+                        liked_by_me: r.get::<_, i64>(23)? != 0,
+                        bookmarked_by_me: r.get::<_, i64>(24)? != 0,
+                        comment_count: r.get::<_, i64>(25)?.max(0) as usize,
                     })
                 })
                 .ok()
@@ -2157,7 +2314,7 @@ impl CommunityState {
                 .unwrap_or_default();
         }
 
-        // Load persistent message settings & draggable splitter widths
+        // Load persistent message settings (per-key granular storage takes precedence over legacy blob — R16)
         if let Ok(Some(raw)) = db
             .query_row(
                 "SELECT value FROM community_prefs WHERE key = 'message_settings'",
@@ -2169,6 +2326,32 @@ impl CommunityState {
             if let Ok(ms) = serde_json::from_str::<MessageSettings>(&raw) {
                 self.msg_settings = ms;
             }
+        }
+        let load_bool = |key: &str| -> Option<bool> {
+            db.query_row(
+                "SELECT value FROM community_prefs WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        };
+        if let Some(v) = load_bool("msg_notify_reply") {
+            self.msg_settings.notify_reply = v;
+        }
+        if let Some(v) = load_bool("msg_notify_mention") {
+            self.msg_settings.notify_mention = v;
+        }
+        if let Some(v) = load_bool("msg_notify_like") {
+            self.msg_settings.notify_like = v;
+        }
+        if let Some(v) = load_bool("msg_notify_urgent_broadcast") {
+            self.msg_settings.notify_urgent_broadcast = v;
+        }
+        if let Some(v) = load_bool("msg_allow_stranger_dm") {
+            self.msg_settings.allow_stranger_dm = v;
         }
         let load_f32 = |key: &str, default: f32, lo: f32, hi: f32| -> f32 {
             db.query_row(
@@ -2912,8 +3095,31 @@ impl CommunityState {
     }
 
     pub fn delete_pool(&mut self, pool_id: &str, user_id: &str) {
-        if let Some(db) = &self.db {
-            let _ = db.execute("DELETE FROM public_pools WHERE id = ?1", [pool_id]);
+        let res: Result<(), String> = (|| {
+            let Some(db) = &mut self.db else {
+                return Err("本地数据库未打开".into());
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("删除文库池失败：{e}"))?;
+            tx.execute(
+                "UPDATE blog_posts SET pool_id = NULL, folder_id = NULL, folder_name = '' WHERE pool_id = ?1",
+                [pool_id],
+            )
+            .map_err(|e| format!("解绑关联博客失败：{e}"))?;
+            tx.execute("DELETE FROM pool_folders WHERE pool_id = ?1", [pool_id])
+                .map_err(|e| format!("清理子目录失败：{e}"))?;
+            tx.execute("DELETE FROM public_pool_papers WHERE pool_id = ?1", [pool_id])
+                .map_err(|e| format!("清理文库文献失败：{e}"))?;
+            tx.execute("DELETE FROM pool_comments WHERE pool_id = ?1", [pool_id])
+                .map_err(|e| format!("清理文库留言失败：{e}"))?;
+            tx.execute("DELETE FROM public_pools WHERE id = ?1", [pool_id])
+                .map_err(|e| format!("删除文库池失败：{e}"))?;
+            tx.commit().map_err(|e| format!("提交删除文库池失败：{e}"))
+        })();
+        if let Err(err) = res {
+            self.set_feedback(false, err);
+            return;
         }
         if self.selected_pool_id.as_deref() == Some(pool_id) {
             self.selected_pool_id = None;
@@ -2950,19 +3156,81 @@ impl CommunityState {
         self.set_feedback(true, format!("已新建子目录「{name}」"));
     }
 
+    /// Atomically delete `folder_id` and any descendant subfolders, migrating their papers AND
+    /// linked blog posts cleanly back to root (`folder_id = NULL`) so ZERO dangling references remain (fixes D10!).
     pub fn delete_pool_folder(&mut self, folder_id: &str, user_id: &str) {
-        if let Some(db) = &self.db {
-            let _ = db.execute(
-                "UPDATE public_pool_papers SET folder_id = NULL WHERE folder_id = ?1",
-                [folder_id],
-            );
-            let _ = db.execute("DELETE FROM pool_folders WHERE id = ?1", [folder_id]);
-        }
-        if self.selected_pool_folder_id.as_deref() == Some(folder_id) {
+        let result: Result<HashSet<String>, String> = (|| {
+            let Some(db) = &mut self.db else {
+                return Err("本地数据库未打开".into());
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("删除子目录失败：无法开启数据库事务（{e}）"))?;
+            // Gather target folder + all nested descendants from live DB
+            let all_rows: Vec<(String, Option<String>)> = tx
+                .prepare("SELECT id, parent_id FROM pool_folders")
+                .map_err(|e| format!("读取子目录结构失败：{e}"))?
+                .query_map([], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .map_err(|e| format!("查询子目录结构失败：{e}"))?
+                .flatten()
+                .collect();
+            let mut to_remove = HashSet::new();
+            to_remove.insert(folder_id.to_owned());
+            loop {
+                let before = to_remove.len();
+                for (id, parent) in &all_rows {
+                    if parent.as_deref().is_some_and(|p| to_remove.contains(p)) {
+                        to_remove.insert(id.clone());
+                    }
+                }
+                if to_remove.len() == before {
+                    break;
+                }
+            }
+            for fid in &to_remove {
+                tx.execute(
+                    "UPDATE public_pool_papers SET folder_id = NULL WHERE folder_id = ?1",
+                    [fid],
+                )
+                .map_err(|e| format!("迁移目录内文献失败，已回滚：{e}"))?;
+                tx.execute(
+                    "UPDATE blog_posts SET folder_id = NULL, folder_name = '' WHERE folder_id = ?1",
+                    [fid],
+                )
+                .map_err(|e| format!("迁移关联博客失败，已回滚：{e}"))?;
+                tx.execute("DELETE FROM pool_folders WHERE id = ?1", [fid])
+                    .map_err(|e| format!("删除子目录失败，已回滚：{e}"))?;
+            }
+            tx.commit()
+                .map_err(|e| format!("删除子目录提交失败：{e}"))?;
+            Ok(to_remove)
+        })();
+        let deleted_set = match result {
+            Ok(set) => set,
+            Err(err) => {
+                self.set_feedback(false, err);
+                return;
+            }
+        };
+        if self
+            .selected_pool_folder_id
+            .as_deref()
+            .is_some_and(|s| deleted_set.contains(s))
+        {
             self.selected_pool_folder_id = None;
         }
+        if self
+            .new_post_folder_id
+            .as_deref()
+            .is_some_and(|s| deleted_set.contains(s))
+        {
+            self.new_post_folder_id = None;
+            self.new_post_folder_name.clear();
+        }
         self.reload_local(user_id);
-        self.set_feedback(true, "已删除子目录（文献已保留在根目录）");
+        self.set_feedback(true, "已删除子目录（文献与关联博客已自动移至根目录）");
     }
 
     fn store_community_pdf(&self, src: &Path) -> (String, String) {
@@ -3548,13 +3816,27 @@ impl CommunityState {
     }
 
     pub fn publish_post(&mut self, user_id: &str, author_name: &str) {
+        let _ = self.publish_post_checked(user_id, author_name);
+    }
+
+    /// Atomic, verified blog publish/draft save (fixes D01, D02, D07, D09, D10):
+    /// - Validates folder existence & pool ownership inside transaction.
+    /// - Checks optimistic concurrency `version` on edit (never silently overwrites another writer!).
+    /// - Preserves existing `attachments` when not explicitly loaded/cleared.
+    /// - Writes blog post + urgent broadcast + @mention notifications in ONE atomic transaction.
+    /// - Verifies `rows_affected == 1` and `tx.commit().is_ok()` BEFORE clearing any edit buffers or `editing_post_id`!
+    pub fn publish_post_checked(
+        &mut self,
+        user_id: &str,
+        author_name: &str,
+    ) -> Result<String, String> {
         let title = self.new_post_title.trim().to_owned();
         let body = self.new_post_body.trim().to_owned();
         if title.is_empty() || body.is_empty() {
-            self.set_feedback(false, "请填写标题和正文");
-            return;
+            let msg = "请填写标题和正文".to_owned();
+            self.set_feedback(false, &msg);
+            return Err(msg);
         }
-        let attachments = self.new_post_attachments.join("\n");
         let pool_id = self
             .new_post_pool_id
             .clone()
@@ -3565,15 +3847,6 @@ impl CommunityState {
                 .filter(|s| !s.trim().is_empty())
         } else {
             None
-        };
-        let folder_name = if let Some(fid) = &folder_id {
-            self.all_pool_folders
-                .iter()
-                .find(|f| &f.id == fid)
-                .map(|f| f.name.clone())
-                .unwrap_or_else(|| self.new_post_folder_name.clone())
-        } else {
-            String::new()
         };
         let ref_paper = if pool_id.is_some() {
             self.new_post_ref_paper_title.trim().to_owned()
@@ -3595,144 +3868,345 @@ impl CommunityState {
                     (chrono::Utc::now() + chrono::Duration::hours(hours as i64)).to_rfc3339(),
                 ),
                 Err(msg) => {
-                    self.set_feedback(false, msg);
-                    return;
+                    self.set_feedback(false, &msg);
+                    return Err(msg);
                 }
             }
         } else {
             None
         };
         let summary = self.new_post_summary.trim().to_owned();
+        let tags_trimmed = self.new_post_tags.trim().to_owned();
+        let is_md_int = if self.new_post_is_markdown { 1 } else { 0 };
+        let draft_attachments = self.new_post_attachments.join("\n");
+        let attachments_loaded = self.editing_post_attachments_loaded;
+        let editing_id = self.editing_post_id.clone();
+        let expected_ver = self.editing_post_base_version;
+        let notify_u = self.new_post_notify_user.clone();
+        let notify_mention = self.msg_settings.notify_mention;
+        let author_uni = self.profile.display_university().to_owned();
+        let author_edu = if self.profile.edu_verified { 1 } else { 0 };
+        let author_end = if self.profile.endorsed { 1 } else { 0 };
+        let author_role = self.profile.academic_role.clone();
+        let ts = now();
 
-        let post_id = if let Some(edit_id) = self.editing_post_id.take() {
-            if let Some(db) = &self.db {
-                let _ = db.execute(
-                    "UPDATE blog_posts SET pool_id=?1, folder_id=?2, folder_name=?3, ref_paper_title=?4, title=?5, summary=?6, visibility=?7, category=?8, expires_at=?9, content_md=?10, is_markdown=?11, attachments=?12, tags=?13, author_role=?14 WHERE id=?15",
-                    params![
-                        pool_id,
-                        folder_id,
-                        folder_name,
-                        ref_paper,
-                        title,
-                        summary,
-                        vis,
-                        category,
-                        expires_at,
-                        body,
-                        if self.new_post_is_markdown { 1 } else { 0 },
-                        attachments,
-                        self.new_post_tags.trim(),
-                        self.profile.academic_role,
-                        edit_id
-                    ],
-                );
-            }
-            edit_id
-        } else {
-            let id = Uuid::new_v4().to_string();
-            if let Some(db) = &self.db {
-                let _ = db.execute(
-                    "INSERT INTO blog_posts(id, pool_id, folder_id, folder_name, ref_paper_title, title, summary, visibility, category, expires_at, content_md, is_markdown, attachments, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, created_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
-                    params![
-                        id,
-                        pool_id,
-                        folder_id,
-                        folder_name,
-                        ref_paper,
-                        title,
-                        summary,
-                        vis,
-                        category,
-                        expires_at,
-                        body,
-                        if self.new_post_is_markdown { 1 } else { 0 },
-                        attachments,
-                        self.new_post_tags.trim(),
-                        user_id,
-                        author_name,
-                        self.profile.display_university(),
-                        if self.profile.edu_verified { 1 } else { 0 },
-                        if self.profile.endorsed { 1 } else { 0 },
-                        self.profile.academic_role,
-                        now()
-                    ],
-                );
-            }
-            id
-        };
+        let mut conflict_payload: Option<(i64, String, String)> = None;
 
-        if vis != "draft" {
-            if category == "urgent" {
-                let deadline_hint = expires_at
-                    .as_deref()
-                    .map(|e| format!("截止时间：{}（到期后自动删除）", format_short_time(e)))
-                    .unwrap_or_default();
-                self.push_notification(
-                    "__ALL__",
-                    author_name,
-                    "urgent",
-                    &format!("【加急广播】{author_name} 发布了加急贴「{title}」"),
-                    &deadline_hint,
-                    pool_id.as_deref(),
-                    Some(&post_id),
-                );
-            }
-            if let Some(notify_u) = self.new_post_notify_user.take() {
-                self.push_notification(
-                    &notify_u,
-                    author_name,
-                    "mention",
-                    &format!("{author_name} 针对你的文献发表了博客"),
-                    &title,
-                    pool_id.as_deref(),
-                    Some(&post_id),
-                );
-            }
-            self.emit_mentions(&body, author_name, "mention", &title, pool_id.as_deref(), Some(&post_id));
-        }
+        let tx_result: Result<String, String> = (|| {
+            let Some(db) = &mut self.db else {
+                return Err("社区数据库未打开".into());
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("数据库正忙或被锁定：{e}"))?;
 
-        self.new_post_title.clear();
-        self.new_post_tags.clear();
-        self.new_post_summary.clear();
-        self.new_post_visibility = "public".into();
-        self.new_post_category = "normal".into();
-        self.new_post_deadline_preset = 0;
-        self.new_post_body.clear();
-        self.blog_editor_state.reset("");
-        self.new_post_attachments.clear();
-        self.new_post_pool_id = None;
-        self.new_post_folder_id = None;
-        self.new_post_folder_name.clear();
-        self.new_post_ref_paper_title.clear();
-        self.show_publish_modal = false;
-        self.selected_post_id = Some(post_id);
-        self.blog_sub_tab = if vis == "draft" {
-            BlogSubTab::Drafts
-        } else {
-            BlogSubTab::Plaza
-        };
-        self.reload_local(user_id);
-        self.set_feedback(
-            true,
-            if vis == "draft" {
-                "已存为草稿"
-            } else if category == "urgent" {
-                "已发布加急博客并全员广播"
+            // D10: Validate pool & subfolder ownership inside the live transaction
+            let resolved_folder_name = if let (Some(pid), Some(fid)) = (&pool_id, &folder_id) {
+                let row: Option<String> = tx
+                    .query_row(
+                        "SELECT name FROM pool_folders WHERE id = ?1 AND pool_id = ?2",
+                        params![fid, pid],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("校验子目录失败：{e}"))?;
+                match row {
+                    Some(name) => name,
+                    None => {
+                        return Err(
+                            "关联的子目录已被删除或不属于当前文库，请重新选择目录后再保存".into(),
+                        );
+                    }
+                }
             } else {
-                "已发布博客"
-            },
-        );
+                String::new()
+            };
+
+            let post_id = if let Some(edit_id) = &editing_id {
+                let existing: Option<(i64, String, String, String)> = tx
+                    .query_row(
+                        "SELECT COALESCE(version, 1), title, content_md, COALESCE(attachments, '')
+                         FROM blog_posts WHERE id = ?1",
+                        [edit_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()
+                    .map_err(|e| format!("读取原博客失败：{e}"))?;
+                let Some((db_ver, db_title, db_body, db_attachments)) = existing else {
+                    return Err(
+                        "原草稿或博客已被删除（未更新任何记录），已保留当前编辑内容".into(),
+                    );
+                };
+
+                // D09: Optimistic concurrency guard — NEVER silently overwrite another writer's edit!
+                let base_ver = expected_ver.or_else(|| {
+                    self.posts
+                        .iter()
+                        .find(|p| &p.id == edit_id)
+                        .map(|p| p.version)
+                });
+                if let Some(exp_v) = base_ver {
+                    if db_ver != exp_v {
+                        conflict_payload = Some((db_ver, db_title, db_body));
+                        return Err(format!(
+                            "保存冲突：该博客已被另一窗口更新至 v{db_ver}（当前基于 v{exp_v}），已保留双方内容供合并"
+                        ));
+                    }
+                }
+
+                // D02: Preserve existing attachments when caller did not explicitly load/clear attachments
+                let final_attachments = if !attachments_loaded && draft_attachments.is_empty() {
+                    db_attachments
+                } else {
+                    draft_attachments.clone()
+                };
+
+                let affected = tx
+                    .execute(
+                        "UPDATE blog_posts
+                         SET pool_id=?1, folder_id=?2, folder_name=?3, ref_paper_title=?4, title=?5,
+                             summary=?6, visibility=?7, category=?8, expires_at=?9, content_md=?10,
+                             is_markdown=?11, attachments=?12, tags=?13, author_role=?14,
+                             version = COALESCE(version, 1) + 1
+                         WHERE id=?15 AND COALESCE(version, 1) = ?16",
+                        params![
+                            pool_id,
+                            folder_id,
+                            resolved_folder_name,
+                            ref_paper,
+                            title,
+                            summary,
+                            vis,
+                            category,
+                            expires_at,
+                            body,
+                            is_md_int,
+                            final_attachments,
+                            tags_trimmed,
+                            author_role,
+                            edit_id,
+                            db_ver
+                        ],
+                    )
+                    .map_err(|e| format!("更新博客失败：{e}"))?;
+                if affected != 1 {
+                    return Err("更新博客未影响目标记录，已保留当前编辑内容".into());
+                }
+                edit_id.clone()
+            } else {
+                let id = Uuid::new_v4().to_string();
+                let affected = tx
+                    .execute(
+                        "INSERT INTO blog_posts(id, pool_id, folder_id, folder_name, ref_paper_title, title, summary, visibility, category, expires_at, content_md, is_markdown, attachments, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, version, created_at)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21)",
+                        params![
+                            id,
+                            pool_id,
+                            folder_id,
+                            resolved_folder_name,
+                            ref_paper,
+                            title,
+                            summary,
+                            vis,
+                            category,
+                            expires_at,
+                            body,
+                            is_md_int,
+                            draft_attachments,
+                            tags_trimmed,
+                            user_id,
+                            author_name,
+                            author_uni,
+                            author_edu,
+                            author_end,
+                            author_role,
+                            ts
+                        ],
+                    )
+                    .map_err(|e| format!("保存博客失败：{e}"))?;
+                if affected != 1 {
+                    return Err("写入博客失败（未写入记录），已保留当前编辑内容".into());
+                }
+                id
+            };
+
+            // D07: Sync urgent notifications atomically inside the SAME transaction (zero orphan notifications!)
+            if vis == "draft" || category != "urgent" {
+                tx.execute(
+                    "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                    [&post_id],
+                )
+                .map_err(|e| format!("清理历史加急通知失败：{e}"))?;
+            }
+            if vis != "draft" {
+                if category == "urgent" {
+                    // Idempotent: clear any prior urgent broadcast for this post before inserting
+                    tx.execute(
+                        "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                        [&post_id],
+                    )
+                    .map_err(|e| format!("同步加急通知失败：{e}"))?;
+                    let deadline_hint = expires_at
+                        .as_deref()
+                        .map(|e| format!("截止时间：{}（本地时间，到期自动删除）", format_short_time(e)))
+                        .unwrap_or_default();
+                    tx.execute(
+                        "INSERT INTO community_notifications(id, target_user_name, from_user_name, kind, title, content, ref_pool_id, ref_post_id, is_read, created_at)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            "__ALL__",
+                            author_name,
+                            "urgent",
+                            format!("【加急广播】{author_name} 发布了加急贴「{title}」"),
+                            deadline_hint,
+                            pool_id.as_deref(),
+                            Some(post_id.as_str()),
+                            ts
+                        ],
+                    )
+                    .map_err(|e| format!("写入加急广播通知失败：{e}"))?;
+                }
+                if let Some(ref target_u) = notify_u {
+                    tx.execute(
+                        "INSERT INTO community_notifications(id, target_user_name, from_user_name, kind, title, content, ref_pool_id, ref_post_id, is_read, created_at)
+                         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                        params![
+                            Uuid::new_v4().to_string(),
+                            target_u,
+                            author_name,
+                            "mention",
+                            format!("{author_name} 针对你的文献发表了博客"),
+                            title,
+                            pool_id.as_deref(),
+                            Some(post_id.as_str()),
+                            ts
+                        ],
+                    )
+                    .map_err(|e| format!("写入文献作者提醒失败：{e}"))?;
+                }
+                if notify_mention {
+                    for word in body.split_whitespace() {
+                        if let Some(rest) = word.strip_prefix('@') {
+                            let target = rest.trim_matches(|c: char| {
+                                !c.is_alphanumeric() && c != '_' && c != '-'
+                            });
+                            if !target.is_empty() {
+                                tx.execute(
+                                    "INSERT INTO community_notifications(id, target_user_name, from_user_name, kind, title, content, ref_pool_id, ref_post_id, is_read, created_at)
+                                     VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9)",
+                                    params![
+                                        Uuid::new_v4().to_string(),
+                                        target,
+                                        author_name,
+                                        "mention",
+                                        format!("{author_name} @了 {target} · {title}"),
+                                        body,
+                                        pool_id.as_deref(),
+                                        Some(post_id.as_str()),
+                                        ts
+                                    ],
+                                )
+                                .map_err(|e| format!("写入 @ 提醒失败：{e}"))?;
+                            }
+                        }
+                    }
+                }
+            }
+
+            tx.commit().map_err(|e| format!("提交博客事务失败：{e}"))?;
+            Ok(post_id)
+        })();
+
+        match tx_result {
+            Ok(post_id) => {
+                // ONLY clear composer buffers & editing_post_id AFTER transaction commit succeeds!
+                self.editing_post_id = None;
+                self.editing_post_base_version = None;
+                self.editing_post_attachments_loaded = false;
+                self.editing_post_conflict = None;
+                self.new_post_notify_user = None;
+                self.new_post_title.clear();
+                self.new_post_tags.clear();
+                self.new_post_summary.clear();
+                self.new_post_visibility = "public".into();
+                self.new_post_category = "normal".into();
+                self.new_post_deadline_preset = 0;
+                self.new_post_body.clear();
+                self.blog_editor_state.reset("");
+                self.new_post_attachments.clear();
+                self.new_post_pool_id = None;
+                self.new_post_folder_id = None;
+                self.new_post_folder_name.clear();
+                self.new_post_ref_paper_title.clear();
+                self.show_publish_modal = false;
+                self.selected_post_id = Some(post_id.clone());
+                self.blog_sub_tab = if vis == "draft" {
+                    BlogSubTab::Drafts
+                } else {
+                    BlogSubTab::Plaza
+                };
+                self.reload_local(user_id);
+                self.set_feedback(
+                    true,
+                    if vis == "draft" {
+                        "已存为草稿"
+                    } else if category == "urgent" {
+                        "已发布加急博客并写入本地全员广播提醒"
+                    } else {
+                        "已发布博客"
+                    },
+                );
+                Ok(post_id)
+            }
+            Err(err) => {
+                if let Some(conflict) = conflict_payload {
+                    self.editing_post_conflict = Some(conflict);
+                }
+                // Preserve ALL composer fields and `editing_post_id` intact for immediate retry!
+                self.set_feedback(false, &err);
+                Err(err)
+            }
+        }
     }
 
     pub fn delete_post(&mut self, post_id: &str, user_id: &str) {
-        if let Some(db) = &self.db {
-            let _ = db.execute("DELETE FROM blog_posts WHERE id = ?1", [post_id]);
+        let res: Result<(), String> = (|| {
+            let Some(db) = &mut self.db else {
+                return Err("本地数据库未打开".into());
+            };
+            let tx = db
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(|e| format!("删除博客失败：{e}"))?;
+            let affected = tx
+                .execute("DELETE FROM blog_posts WHERE id = ?1", [post_id])
+                .map_err(|e| format!("删除博客失败：{e}"))?;
+            if affected == 0 {
+                return Err("博客不存在或已被删除".into());
+            }
+            tx.execute(
+                "DELETE FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                [post_id],
+            )
+            .map_err(|e| format!("清理加急通知失败：{e}"))?;
+            tx.execute(
+                "DELETE FROM community_bookmarks WHERE kind = 'blog' AND target_id = ?1",
+                [post_id],
+            )
+            .map_err(|e| format!("清理博客收藏失败：{e}"))?;
+            tx.execute("DELETE FROM blog_bookmarks WHERE post_id = ?1", [post_id])
+                .map_err(|e| format!("清理旧收藏失败：{e}"))?;
+            tx.commit().map_err(|e| format!("提交删除博客失败：{e}"))
+        })();
+        if let Err(err) = res {
+            self.set_feedback(false, err);
+            return;
         }
         if self.selected_post_id.as_deref() == Some(post_id) {
             self.selected_post_id = None;
             self.comments.clear();
         }
+        self.detached_post_ids.retain(|id| id != post_id);
         self.reload_local(user_id);
         self.set_feedback(true, "已删除博客");
     }
@@ -4284,6 +4758,7 @@ fn init_local_community_db(db: &Connection) -> Result<(), String> {
         "ALTER TABLE blog_posts ADD COLUMN is_markdown INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE blog_posts ADD COLUMN attachments TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_posts ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
         "ALTER TABLE blog_comments ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
         "ALTER TABLE blog_comments ADD COLUMN media_json TEXT NOT NULL DEFAULT '[]'",
         "ALTER TABLE university_themes ADD COLUMN emblem_path TEXT NOT NULL DEFAULT ''",
@@ -4315,6 +4790,58 @@ fn normalize_paper_match_key(title: &str, doi: &str, sha256: &str) -> String {
         .filter(|c| c.is_alphanumeric())
         .collect();
     format!("title:{clean}")
+}
+
+/// Strict paper-discussion matcher (fixes D11):
+/// 1. If both sides carry SHA-256 -> match iff equal (never fall back to title on mismatch).
+/// 2. If both sides carry DOI -> match iff equal (case-insensitive, never fall back to title on mismatch).
+/// 3. If `pool_paper_id` matches `paper.id` -> match.
+/// 4. If both carry distinct `pool_paper_id` inside the same pool -> NO match unless SHA-256 or DOI matched above.
+/// 5. Otherwise (no strong ID conflict AND at least one side lacks strong ID) -> fallback to normalized title.
+fn paper_link_matches(link: &DiscussionPaperLink, paper: &PublicPoolPaper) -> bool {
+    let l_sha = link.paper_sha256.trim().to_ascii_lowercase();
+    let p_sha = paper.sha256.trim().to_ascii_lowercase();
+    if !l_sha.is_empty() && !p_sha.is_empty() {
+        return l_sha == p_sha;
+    }
+
+    let l_doi = link.paper_doi.trim().to_ascii_lowercase();
+    let p_doi = paper.doi.trim().to_ascii_lowercase();
+    if !l_doi.is_empty() && !p_doi.is_empty() {
+        return l_doi == p_doi;
+    }
+
+    if let Some(l_pid) = link.pool_paper_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        if l_pid == paper.id {
+            return true;
+        }
+        // Distinct paper rows in the same pool with no matching DOI/SHA -> do NOT collide by title!
+        if link.pool_id.as_deref() == Some(paper.pool_id.as_str()) {
+            return false;
+        }
+    }
+
+    // If one side has a strong DOI/SHA and the other has a DIFFERENT strong ID (e.g. pool_paper_id or DOI),
+    // do not match solely by title. Only allow title fallback when neither side has conflicting strong IDs.
+    let link_has_strong = !l_sha.is_empty() || !l_doi.is_empty();
+    let paper_has_strong = !p_sha.is_empty() || !p_doi.is_empty();
+    if link_has_strong && paper_has_strong {
+        return false;
+    }
+
+    let l_title: String = link
+        .paper_title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let p_title: String = paper
+        .title
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    !l_title.is_empty() && l_title == p_title
 }
 
 fn rewrite_github_relative_images(md: &str, username: &str, branch: &str) -> String {
@@ -4553,7 +5080,7 @@ mod tests {
         assert_eq!(st.blog_count_for_folder(&pid, &fid), 1);
         assert_eq!(st.blog_count_for_pool(&pid), 1);
 
-        st.rename_user_records("u1", "施不食油饼");
+        st.rename_user_records("u1", "施不食油饼").unwrap();
         assert_eq!(st.pools[0].owner_name, "施不食油饼");
         assert_eq!(st.posts[0].author_name, "施不食油饼");
 
@@ -4607,6 +5134,531 @@ mod tests {
         st.poll_expired_urgent_posts("u1");
         assert!(!st.posts.iter().any(|p| p.id == urgent_id));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t01_draft_save_write_lock_and_zero_row_preserves_state() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t01_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        st.db
+            .as_ref()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(50))
+            .unwrap();
+
+        st.new_post_title = "初始草稿".into();
+        st.new_post_body = "初始正文".into();
+        st.new_post_visibility = "draft".into();
+        let post_id = st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(st.posts.len(), 1);
+
+        // Open for edit, then hold a write lock on another connection
+        let post = st.posts[0].clone();
+        st.begin_edit_post(&post);
+        st.new_post_body = "新增重要链接 https://example.com".into();
+
+        let lock_conn = Connection::open(dir.join("community.sqlite3")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        let err = st.publish_post_checked("u1", "Alice").unwrap_err();
+        assert!(!err.is_empty());
+        assert!(!st.feedback.as_ref().unwrap().0, "must report failure under DB write lock");
+        assert_eq!(st.editing_post_id.as_deref(), Some(post_id.as_str()));
+        assert_eq!(st.new_post_body, "新增重要链接 https://example.com");
+
+        // Release lock -> single retry updates ONLY original row (no duplicate!)
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        let saved_id = st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(saved_id, post_id);
+        assert_eq!(st.posts.len(), 1);
+        assert_eq!(st.posts[0].content_md, "新增重要链接 https://example.com");
+        assert!(st.feedback.as_ref().unwrap().0);
+
+        // 0-row target (row deleted externally) -> must fail cleanly & keep buffer intact
+        let post = st.posts[0].clone();
+        st.begin_edit_post(&post);
+        st.new_post_body = "绝不能丢失的新内容".into();
+        lock_conn
+            .execute("DELETE FROM blog_posts WHERE id = ?1", [&post_id])
+            .unwrap();
+        assert!(st.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st.feedback.as_ref().unwrap().0);
+        assert_eq!(st.editing_post_id.as_deref(), Some(post_id.as_str()));
+        assert_eq!(st.new_post_body, "绝不能丢失的新内容");
+
+        drop(lock_conn);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t02_edit_preserves_attachments_and_explicit_clear_works() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t02_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        st.new_post_title = "带附件草稿".into();
+        st.new_post_body = "正文".into();
+        st.new_post_visibility = "draft".into();
+        st.new_post_attachments = vec!["qa.gif".into(), "a.pdf".into()];
+        let post_id = st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(st.posts[0].attachments, "qa.gif\na.pdf");
+
+        // Legacy/unloaded edit path (attachments_loaded = false, empty vec) MUST preserve DB attachments
+        st.editing_post_id = Some(post_id.clone());
+        st.editing_post_base_version = Some(st.posts[0].version);
+        st.editing_post_attachments_loaded = false;
+        st.new_post_attachments.clear();
+        st.new_post_title = "改标题不丢附件".into();
+        st.new_post_body = "正文2".into();
+        st.new_post_visibility = "draft".into();
+        st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(st.posts[0].attachments, "qa.gif\na.pdf");
+
+        // Standard UI edit path loads attachments and keeps them
+        let post = st.posts[0].clone();
+        st.begin_edit_post(&post);
+        assert_eq!(st.new_post_attachments, vec!["qa.gif", "a.pdf"]);
+        st.new_post_body = "正文3".into();
+        st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(st.posts[0].attachments, "qa.gif\na.pdf");
+
+        // Explicit clear after begin_edit_post removes attachments
+        let post = st.posts[0].clone();
+        st.begin_edit_post(&post);
+        st.new_post_attachments.clear();
+        st.publish_post_checked("u1", "Alice").unwrap();
+        assert!(st.posts[0].attachments.is_empty());
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t04_discussion_public_toggle_fails_honestly_under_lock() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t04_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        st.db
+            .as_ref()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(50))
+            .unwrap();
+
+        st.set_discussion_public_checked("g1", "讨论组A", "u1", 2, true, "u1")
+            .unwrap();
+        assert!(st.is_discussion_public("g1"));
+
+        let lock_conn = Connection::open(dir.join("community.sqlite3")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        assert!(st
+            .set_discussion_public_checked("g1", "讨论组A", "u1", 2, false, "u1")
+            .is_err());
+        assert!(!st.feedback.as_ref().unwrap().0, "must NOT falsely report success under lock");
+        assert!(
+            st.is_discussion_public("g1"),
+            "UI state must revert to real DB value (true) on write failure"
+        );
+
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        st.set_discussion_public_checked("g1", "讨论组A", "u1", 2, false, "u1")
+            .unwrap();
+        assert!(st.feedback.as_ref().unwrap().0);
+        assert!(!st.is_discussion_public("g1"));
+        let db_val: i64 = lock_conn
+            .query_row(
+                "SELECT is_public FROM discussion_group_meta WHERE group_id = 'g1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_val, 0);
+
+        drop(lock_conn);
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t05_rename_atomic_rollback_on_mid_failure() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t05_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        // Verify University so endorse_codes & theme_proposals can be created
+        st.edu_email_draft = "alice@mails.tsinghua.edu.cn".into();
+        st.send_edu_code();
+        st.edu_code_draft = st.edu_pending_code.as_ref().unwrap().1.clone();
+        st.verify_edu_code("u1");
+
+        // Seed all 7 tables for u1 with "OldName" + 1 pool for u2 with same display name "OldName"
+        st.new_pool_title = "P1".into();
+        st.create_pool("u1", "OldName");
+        let pid = st.pools[0].id.clone();
+        st.contribute_paper_to_pool(
+            &pid,
+            &crate::models::Paper {
+                title: "PaperX".into(),
+                ..Default::default()
+            },
+            "u1",
+            "OldName",
+        );
+        st.pool_comment_draft = "pool hi".into();
+        st.add_pool_comment(&pid, "u1", "OldName");
+        st.new_post_title = "BlogX".into();
+        st.new_post_body = "BodyX".into();
+        let post_id = st.publish_post_checked("u1", "OldName").unwrap();
+        st.new_comment_draft = "blog hi".into();
+        st.post_comment(&post_id, "u1", "OldName");
+        st.create_endorse_code("u1", "OldName");
+        st.create_theme_proposal("清华大学", "emblem", "", "desc", 24, "u1", "OldName");
+        st.new_pool_title = "OtherUserPool".into();
+        st.create_pool("u2", "OldName");
+
+        // Inject failure on 4th table (blog_posts) -> ALL 7 tables must roll back!
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER fail_blog_rename BEFORE UPDATE ON blog_posts
+                 BEGIN SELECT RAISE(ABORT, 'inject_rename_fail'); END;",
+            )
+            .unwrap();
+        assert!(st.rename_user_records("u1", "NewName").is_err());
+        assert!(!st.feedback.as_ref().unwrap().0);
+
+        let pool_owner: String = st
+            .db
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT owner_name FROM public_pools WHERE id = ?1",
+                [&pid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pool_owner, "OldName", "public_pools must roll back completely");
+
+        // Remove trigger -> retry updates ALL 7 tables for u1, leaving u2 untouched
+        st.db
+            .as_ref()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_blog_rename;")
+            .unwrap();
+        st.rename_user_records("u1", "NewName").unwrap();
+        let db = st.db.as_ref().unwrap();
+        for (sql, expected) in [
+            ("SELECT owner_name FROM public_pools WHERE owner_id = 'u1'", "NewName"),
+            ("SELECT contributor_name FROM public_pool_papers WHERE contributor_id = 'u1'", "NewName"),
+            ("SELECT author_name FROM pool_comments WHERE author_id = 'u1'", "NewName"),
+            ("SELECT author_name FROM blog_posts WHERE author_id = 'u1'", "NewName"),
+            ("SELECT author_name FROM blog_comments WHERE author_id = 'u1'", "NewName"),
+            ("SELECT creator_name FROM endorse_codes WHERE creator_user_id = 'u1'", "NewName"),
+            ("SELECT proposer_name FROM university_theme_proposals WHERE proposer_id = 'u1'", "NewName"),
+            ("SELECT owner_name FROM public_pools WHERE owner_id = 'u2'", "OldName"),
+        ] {
+            let val: String = db.query_row(sql, [], |r| r.get(0)).unwrap();
+            assert_eq!(val, expected, "mismatch for query: {sql}");
+        }
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t06_t07_urgent_expiry_revalidates_live_db_and_atomic_notifications() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t06_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        // Publish urgent post
+        st.new_post_title = "加急帖1".into();
+        st.new_post_body = "急需帮助".into();
+        st.new_post_category = "urgent".into();
+        st.new_post_deadline_preset = 0;
+        let urgent_id = st.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(
+            st.notifications
+                .iter()
+                .filter(|n| n.kind == "urgent" && n.ref_post_id.as_deref() == Some(urgent_id.as_str()))
+                .count(),
+            1
+        );
+
+        // Set expired in DB & reload so st.posts caches the expired timestamp
+        let past = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        let conn2 = Connection::open(dir.join("community.sqlite3")).unwrap();
+        conn2
+            .execute(
+                "UPDATE blog_posts SET expires_at = ?1 WHERE id = ?2",
+                params![past, urgent_id],
+            )
+            .unwrap();
+        st.reload_local("u1");
+
+        // T06: Another connection extends deadline BEFORE st polls -> st MUST NOT delete the extended post!
+        let future = "2099-01-01T00:00:00Z";
+        conn2
+            .execute(
+                "UPDATE blog_posts SET expires_at = ?1, version = COALESCE(version, 1) + 1 WHERE id = ?2",
+                params![future, urgent_id],
+            )
+            .unwrap();
+        st.poll_expired_urgent_posts("u1");
+        let count_after: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM blog_posts WHERE id = ?1",
+                [&urgent_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count_after, 1, "stale instance must never delete an extended urgent post");
+
+        // T07a: Block DELETE FROM blog_posts -> urgent notification MUST NOT be deleted
+        conn2
+            .execute(
+                "UPDATE blog_posts SET expires_at = ?1 WHERE id = ?2",
+                params![past, urgent_id],
+            )
+            .unwrap();
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER fail_urgent_del BEFORE DELETE ON blog_posts
+                 BEGIN SELECT RAISE(ABORT, 'block_del'); END;",
+            )
+            .unwrap();
+        st.poll_expired_urgent_posts("u1");
+        let notif_cnt: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM community_notifications WHERE ref_post_id = ?1 AND kind = 'urgent'",
+                [&urgent_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(notif_cnt, 1, "notification must stay if post delete rolled back");
+
+        // Drop trigger + simulate cold-start open_store -> expired urgent post AND notification both auto-cleaned!
+        conn2
+            .execute_batch("DROP TRIGGER fail_urgent_del;")
+            .unwrap();
+        drop(st);
+        let mut st_cold = CommunityState::open_store(&dir, "u1");
+        assert!(!st_cold.posts.iter().any(|p| p.id == urgent_id));
+        assert!(!st_cold
+            .notifications
+            .iter()
+            .any(|n| n.kind == "urgent" && n.ref_post_id.as_deref() == Some(urgent_id.as_str())));
+
+        // T07b: Block INSERT INTO blog_posts -> publishing urgent post creates ZERO orphan notifications
+        conn2
+            .execute_batch(
+                "CREATE TRIGGER fail_urgent_ins BEFORE INSERT ON blog_posts
+                 BEGIN SELECT RAISE(ABORT, 'block_ins'); END;",
+            )
+            .unwrap();
+        st_cold.new_post_title = "孤儿检测".into();
+        st_cold.new_post_body = "不应生成孤儿通知".into();
+        st_cold.new_post_category = "urgent".into();
+        st_cold.new_post_deadline_preset = 0;
+        assert!(st_cold.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st_cold.feedback.as_ref().unwrap().0);
+        let orphan_cnt: i64 = conn2
+            .query_row(
+                "SELECT COUNT(*) FROM community_notifications WHERE kind = 'urgent'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_cnt, 0, "failed publish must create zero orphan urgent notifications");
+
+        drop(conn2);
+        drop(st_cold);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t09_optimistic_concurrency_detects_conflict_and_preserves_both() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t09_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st_a = CommunityState::open_store(&dir, "u1");
+        st_a.new_post_title = "协作草稿".into();
+        st_a.new_post_body = "v1内容".into();
+        st_a.new_post_visibility = "draft".into();
+        let post_id = st_a.publish_post_checked("u1", "Alice").unwrap();
+
+        let mut st_b = CommunityState::open_store(&dir, "u1");
+        let p_a = st_a.posts[0].clone();
+        let p_b = st_b.posts[0].clone();
+        st_a.begin_edit_post(&p_a);
+        st_b.begin_edit_post(&p_b);
+
+        // Instance A saves first -> succeeds (v2)
+        st_a.new_post_body = "实例A保存的正文".into();
+        st_a.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(st_a.posts[0].version, 2);
+
+        // Instance B saves stale v1 -> conflict detected, DB keeps A, B retains B + conflict payload
+        st_b.new_post_body = "实例B编辑的正文".into();
+        assert!(st_b.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st_b.feedback.as_ref().unwrap().0);
+        assert_eq!(st_b.new_post_body, "实例B编辑的正文");
+        let (r_ver, _, r_body) = st_b.editing_post_conflict.clone().expect("conflict payload");
+        assert_eq!(r_ver, 2);
+        assert_eq!(r_body, "实例A保存的正文");
+
+        // Resolve conflict by merging both & bumping base version to 2 -> updates to v3 without duplicating!
+        st_b.new_post_body = format!("{r_body}\n{}", st_b.new_post_body);
+        st_b.editing_post_base_version = Some(r_ver);
+        st_b.editing_post_conflict = None;
+        let saved_id = st_b.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(saved_id, post_id);
+        assert_eq!(st_b.posts.len(), 1);
+        assert_eq!(st_b.posts[0].version, 3);
+        assert!(st_b.posts[0].content_md.contains("实例A保存的正文"));
+        assert!(st_b.posts[0].content_md.contains("实例B编辑的正文"));
+
+        drop(st_a);
+        drop(st_b);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t10_delete_folder_migrates_blogs_and_rejects_stale_folder_save() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t10_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        st.new_pool_title = "目录迁移池".into();
+        st.create_pool("u1", "Alice");
+        let pid = st.pools[0].id.clone();
+        st.create_pool_folder(&pid, None, "父目录", "u1");
+        let parent_id = st.pool_folders[0].id.clone();
+        st.create_pool_folder(&pid, Some(parent_id.clone()), "子目录", "u1");
+        let child_id = st
+            .pool_folders
+            .iter()
+            .find(|f| f.name == "子目录")
+            .unwrap()
+            .id
+            .clone();
+
+        // Publish 1 public blog + 1 draft blog linked to child folder
+        for (title, vis) in [("公开子目录帖", "public"), ("草稿子目录帖", "draft")] {
+            st.new_post_title = title.into();
+            st.new_post_body = "正文".into();
+            st.new_post_visibility = vis.into();
+            st.new_post_pool_id = Some(pid.clone());
+            st.new_post_folder_id = Some(child_id.clone());
+            st.publish_post_checked("u1", "Alice").unwrap();
+        }
+        assert_eq!(st.blog_count_for_folder(&pid, &parent_id), 1);
+
+        // Delete parent folder -> recursive cleanup migrates BOTH blogs to root with ZERO dangling folder_id
+        st.delete_pool_folder(&parent_id, "u1");
+        assert!(st.pool_folders.is_empty());
+        assert!(st.posts.iter().all(|p| p.folder_id.is_none() && p.folder_name.is_empty()));
+        assert_eq!(st.blog_count_for_pool(&pid), 1);
+
+        // Attempting to publish with stale deleted folder_id -> rejected cleanly, draft kept!
+        st.new_post_title = "过期目录帖".into();
+        st.new_post_body = "正文保留".into();
+        st.new_post_pool_id = Some(pid.clone());
+        st.new_post_folder_id = Some(child_id.clone());
+        assert!(st.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st.feedback.as_ref().unwrap().0);
+        assert_eq!(st.new_post_body, "正文保留");
+
+        drop(st);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r2_t11_t13_r16_strict_paper_matching_local_time_and_independent_settings() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_t11_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+
+        // T11: Two same-title papers with DIFFERENT DOIs must NEVER collide
+        st.new_pool_title = "DOI校验池".into();
+        st.create_pool("u1", "Alice");
+        let pid = st.pools[0].id.clone();
+        st.contribute_paper_to_pool(
+            &pid,
+            &crate::models::Paper {
+                title: "Same Paper Title".into(),
+                doi: "10.1000/PAPER.A".into(),
+                ..Default::default()
+            },
+            "u1",
+            "Alice",
+        );
+        st.contribute_paper_to_pool(
+            &pid,
+            &crate::models::Paper {
+                title: "Same Paper Title".into(),
+                doi: "10.1000/PAPER.B".into(),
+                ..Default::default()
+            },
+            "u1",
+            "Alice",
+        );
+        let paper_a = st
+            .pool_papers
+            .iter()
+            .find(|p| p.doi == "10.1000/PAPER.A")
+            .unwrap()
+            .clone();
+        let paper_b = st
+            .pool_papers
+            .iter()
+            .find(|p| p.doi == "10.1000/PAPER.B")
+            .unwrap()
+            .clone();
+        st.set_discussion_public_checked("g_a", "A组", "u1", 2, true, "u1")
+            .unwrap();
+        st.bind_paper_to_discussion(
+            "g_a",
+            &paper_a.title,
+            "10.1000/paper.a", // lowercase to test case-insensitive DOI match
+            "",
+            Some(&pid),
+            Some(&paper_a.id),
+            "u1",
+        );
+        assert_eq!(st.public_discussions_for_paper(&paper_a).len(), 1);
+        assert!(
+            st.public_discussions_for_paper(&paper_b).is_empty(),
+            "same-title paper with different DOI must NOT inherit another paper's discussion group"
+        );
+
+        // T13: Local timezone conversion (never raw UTC slice)
+        let utc_iso = "2026-12-30T17:34:00Z";
+        let expected_local = chrono::DateTime::parse_from_rfc3339(utc_iso)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string();
+        assert_eq!(format_short_time(utc_iso), expected_local);
+
+        // R16: Concurrent per-key message settings never clobber each other
+        let mut st2 = CommunityState::open_store(&dir, "u1");
+        st.msg_settings.notify_reply = false;
+        st.save_message_setting_key("msg_notify_reply", false);
+        st2.msg_settings.notify_urgent_broadcast = false;
+        st2.save_message_setting_key("msg_notify_urgent_broadcast", false);
+
+        let st3 = CommunityState::open_store(&dir, "u1");
+        assert!(!st3.msg_settings.notify_reply);
+        assert!(!st3.msg_settings.notify_urgent_broadcast);
+        assert!(st3.msg_settings.notify_mention);
+
+        drop(st);
+        drop(st2);
+        drop(st3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

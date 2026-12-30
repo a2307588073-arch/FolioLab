@@ -1826,15 +1826,105 @@ impl PaperApp {
         ui.add_space(10.0);
 
         if self.community.blog_sub_tab == BlogSubTab::Compose {
+            // Anchor bottom action bar FIRST so Cancel/Draft/Publish are NEVER pushed off-screen or clipped at 860px/1180px (fixes D12!)
+            egui::TopBottomPanel::bottom("blog_compose_action_bar")
+                .show_separator_line(false)
+                .exact_height(40.0)
+                .frame(
+                    egui::Frame::NONE
+                        .fill(egui::Color32::TRANSPARENT)
+                        .inner_margin(egui::Margin {
+                            left: 0,
+                            right: 0,
+                            top: 8,
+                            bottom: 2,
+                        }),
+                )
+                .show_inside(ui, |ui| {
+                    crate::theme::row_centered(ui, 30.0, |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if primary_button(ui, p, "发布…").clicked() {
+                                if self.community.new_post_title.trim().is_empty()
+                                    || self.community.new_post_body.trim().is_empty()
+                                {
+                                    self.community.set_feedback(false, "请先填写标题和正文");
+                                } else {
+                                    self.community.show_publish_modal = true;
+                                }
+                            }
+                            if secondary_button(ui, p, "存草稿").clicked() {
+                                self.community.new_post_visibility = "draft".into();
+                                let uid = self.identity.user_id.clone();
+                                let uname = self.identity.user_name.clone();
+                                self.community.publish_post(&uid, &uname);
+                            }
+                            if secondary_button(ui, p, "取消").clicked() {
+                                self.community.editing_post_id = None;
+                                self.community.editing_post_base_version = None;
+                                self.community.editing_post_attachments_loaded = false;
+                                self.community.editing_post_conflict = None;
+                                self.community.blog_sub_tab = BlogSubTab::Plaza;
+                            }
+                        });
+                    });
+                });
+
             ui.vertical(|ui| {
+                // D09: Conflict resolution banner preserving both remote & local versions
+                if let Some((r_ver, r_title, r_body)) =
+                    self.community.editing_post_conflict.clone()
+                {
+                    egui::Frame::NONE
+                        .fill(p.error_tint)
+                        .stroke(egui::Stroke::new(1.0_f32, p.error))
+                        .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.vertical(|ui| {
+                                crate::theme::row_centered(ui, 24.0, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "检测到保存冲突：另一窗口已更新至 v{r_ver}（「{r_title}」），当前内容已完整保留"
+                                        ))
+                                        .size(TEXT_SM)
+                                        .color(p.error),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if compact_button(ui, p, "以当前版本覆盖").clicked() {
+                                                self.community.editing_post_base_version =
+                                                    Some(r_ver);
+                                                self.community.editing_post_conflict = None;
+                                            }
+                                            if compact_button(ui, p, "合并远程内容到末尾").clicked()
+                                            {
+                                                self.community.new_post_body.push_str(&format!(
+                                                    "\n\n---\n### 另一窗口版本 (v{r_ver})\n{r_body}"
+                                                ));
+                                                self.community
+                                                    .blog_editor_state
+                                                    .reset(&self.community.new_post_body);
+                                                self.community.editing_post_base_version =
+                                                    Some(r_ver);
+                                                self.community.editing_post_conflict = None;
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
                 crate::theme::row_centered(ui, 28.0, |ui| {
                     ui.label("标题");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.community.new_post_title)
-                            .desired_width((ui.available_width() - 60.0).max(200.0)),
+                            .desired_width((ui.available_width() - 56.0).max(160.0)),
                     );
                 });
-                ui.add_space(8.0);
+                ui.add_space(6.0);
                 crate::theme::row_centered(ui, 28.0, |ui| {
                     if ui
                         .selectable_label(self.community.new_post_is_markdown, "Markdown")
@@ -1880,14 +1970,40 @@ impl PaperApp {
                         }
                     }
                 });
+
+                // D02: Display existing attachments cleanly so editing preserves them and allows explicit removal
+                if !self.community.new_post_attachments.is_empty() {
+                    ui.add_space(4.0);
+                    let mut remove_idx = None;
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new("已附带：").size(TEXT_XS).color(p.muted));
+                        for (idx, path) in self.community.new_post_attachments.iter().enumerate() {
+                            let name = Path::new(path)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(path);
+                            ui.label(egui::RichText::new(name).size(TEXT_XS).color(p.primary));
+                            if ui.small_button("×").on_hover_text("移除附件").clicked() {
+                                remove_idx = Some(idx);
+                            }
+                        }
+                    });
+                    if let Some(i) = remove_idx {
+                        self.community.new_post_attachments.remove(i);
+                        self.community.editing_post_attachments_loaded = true;
+                    }
+                }
+
                 ui.add_space(6.0);
-                let total_w = ui.available_width();
-                let body_h = (ui.available_height() - 84.0).max(180.0);
+                let total_w = ui.available_width().max(260.0);
+                let body_h = (ui.available_height() - 40.0).max(160.0);
                 let media_dir = self.community.data_dir.join("community_media");
                 if self.community.new_post_is_markdown && self.community.new_post_split_preview {
-                    let mut left_w = (total_w * self.community.blog_editor_ratio)
-                        .clamp(220.0, (total_w - 220.0).max(220.0));
-                    let right_w = (total_w - left_w - 16.0).max(180.0);
+                    let min_pane = (total_w * 0.30).clamp(140.0, 210.0);
+                    let max_left = (total_w - min_pane - 16.0).max(min_pane);
+                    let mut left_w =
+                        (total_w * self.community.blog_editor_ratio).clamp(min_pane, max_left);
+                    let right_w = (total_w - left_w - 16.0).max(120.0);
                     ui.horizontal_top(|ui| {
                         ui.allocate_ui(egui::vec2(left_w, body_h + 36.0), |ui| {
                             ui.vertical(|ui| {
@@ -1909,13 +2025,13 @@ impl PaperApp {
                             "blog_compose_vsplit",
                             p,
                             &mut left_w,
-                            220.0,
-                            (total_w - 220.0).max(220.0),
+                            min_pane,
+                            max_left,
                             body_h + 36.0,
                         );
                         if sp.dragged() {
                             self.community.blog_editor_ratio =
-                                (left_w / total_w.max(1.0)).clamp(0.25, 0.78);
+                                (left_w / total_w.max(1.0)).clamp(0.25, 0.75);
                         }
                         if sp.drag_stopped() {
                             self.community.save_layout_prefs();
@@ -1936,6 +2052,27 @@ impl PaperApp {
                                             &body_snap,
                                             Some(&mut self.community.media_cache),
                                         );
+                                        // D02: Also preview existing/loaded attachments inline in Live Preview
+                                        let atts = self.community.new_post_attachments.clone();
+                                        if !atts.is_empty() {
+                                            ui.add_space(8.0);
+                                            for att in atts {
+                                                if is_image_attachment(&att) {
+                                                    let max_w =
+                                                        ui.available_width().clamp(120.0, 420.0);
+                                                    self.community.media_cache.paint_media(
+                                                        ctx, ui, &att, max_w, 260.0,
+                                                    );
+                                                    ui.add_space(4.0);
+                                                } else {
+                                                    let name = Path::new(&att)
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or(&att);
+                                                    let _ = compact_button(ui, p, name);
+                                                }
+                                            }
+                                        }
                                     });
                                 });
                         });
@@ -1953,30 +2090,6 @@ impl PaperApp {
                         body_h,
                     );
                 }
-                ui.add_space(8.0);
-                crate::theme::row_centered(ui, 30.0, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary_button(ui, p, "发布…").clicked() {
-                            if self.community.new_post_title.trim().is_empty()
-                                || self.community.new_post_body.trim().is_empty()
-                            {
-                                self.community.set_feedback(false, "请先填写标题和正文");
-                            } else {
-                                self.community.show_publish_modal = true;
-                            }
-                        }
-                        if secondary_button(ui, p, "存草稿").clicked() {
-                            self.community.new_post_visibility = "draft".into();
-                            let uid = self.identity.user_id.clone();
-                            let uname = self.identity.user_name.clone();
-                            self.community.publish_post(&uid, &uname);
-                        }
-                        if secondary_button(ui, p, "取消").clicked() {
-                            self.community.editing_post_id = None;
-                            self.community.blog_sub_tab = BlogSubTab::Plaza;
-                        }
-                    });
-                });
             });
             return;
         }
@@ -2280,35 +2393,7 @@ impl PaperApp {
                                                 .on_hover_text("编辑博客")
                                                 .clicked()
                                                 {
-                                                    self.community.editing_post_id =
-                                                        Some(post.id.clone());
-                                                    self.community.new_post_title =
-                                                        post.title.clone();
-                                                    self.community.new_post_body =
-                                                        post.content_md.clone();
-                                                    self.community
-                                                        .blog_editor_state
-                                                        .reset(&post.content_md);
-                                                    self.community.new_post_tags =
-                                                        post.tags.clone();
-                                                    self.community.new_post_summary =
-                                                        post.summary.clone();
-                                                    self.community.new_post_visibility =
-                                                        post.visibility.clone();
-                                                    self.community.new_post_category =
-                                                        post.category.clone();
-                                                    self.community.new_post_pool_id =
-                                                        post.pool_id.clone();
-                                                    self.community.new_post_folder_id =
-                                                        post.folder_id.clone();
-                                                    self.community.new_post_folder_name =
-                                                        post.folder_name.clone();
-                                                    self.community.new_post_ref_paper_title =
-                                                        post.ref_paper_title.clone();
-                                                    self.community.new_post_is_markdown =
-                                                        post.is_markdown;
-                                                    self.community.blog_sub_tab =
-                                                        BlogSubTab::Compose;
+                                                    self.community.begin_edit_post(&post);
                                                 }
                                             }
                                         },

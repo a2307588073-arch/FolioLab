@@ -1031,6 +1031,9 @@ impl PaperApp {
         c.tab = CommunityTab::Blog;
         c.blog_sub_tab = BlogSubTab::Compose;
         c.editing_post_id = None;
+        c.editing_post_base_version = None;
+        c.editing_post_attachments_loaded = true;
+        c.editing_post_conflict = None;
         c.new_post_title = format!("《{}》阅读笔记", paper.title);
         c.new_post_pool_id = Some(paper.pool_id.clone());
         c.new_post_folder_id = paper

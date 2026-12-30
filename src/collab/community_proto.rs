@@ -472,7 +472,13 @@ pub(crate) struct BlogPost {
     #[serde(default)]
     pub bookmarked_by_me: bool,
     pub comment_count: usize,
+    #[serde(default = "default_one")]
+    pub version: i64,
     pub created_at: String,
+}
+
+fn default_one() -> i64 {
+    1
 }
 
 fn default_true() -> bool {
@@ -490,8 +496,26 @@ fn default_normal_category() -> String {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct CreateBlogPostRequest {
     pub pool_id: Option<String>,
+    #[serde(default)]
+    pub folder_id: Option<String>,
+    #[serde(default)]
+    pub folder_name: String,
+    #[serde(default)]
+    pub ref_paper_title: String,
     pub title: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub visibility: Option<String>,
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
     pub content_md: String,
+    #[serde(default)]
+    pub is_markdown: Option<bool>,
+    #[serde(default)]
+    pub attachments: String,
     pub tags: String,
 }
 

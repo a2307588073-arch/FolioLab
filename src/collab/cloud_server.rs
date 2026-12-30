@@ -172,14 +172,25 @@ fn init_accounts_db(path: &std::path::Path) -> Result<Connection, String> {
          CREATE TABLE IF NOT EXISTS blog_posts (
              id TEXT PRIMARY KEY,
              pool_id TEXT,
+             folder_id TEXT,
+             folder_name TEXT NOT NULL DEFAULT '',
+             ref_paper_title TEXT NOT NULL DEFAULT '',
              title TEXT NOT NULL,
+             summary TEXT NOT NULL DEFAULT '',
+             visibility TEXT NOT NULL DEFAULT 'public',
+             category TEXT NOT NULL DEFAULT 'normal',
+             expires_at TEXT,
              content_md TEXT NOT NULL,
+             is_markdown INTEGER NOT NULL DEFAULT 1,
+             attachments TEXT NOT NULL DEFAULT '',
              tags TEXT NOT NULL DEFAULT '',
              author_id TEXT NOT NULL,
              author_name TEXT NOT NULL,
              author_university TEXT NOT NULL DEFAULT '',
              author_edu_verified INTEGER NOT NULL DEFAULT 0,
              author_endorsed INTEGER NOT NULL DEFAULT 0,
+             author_role TEXT NOT NULL DEFAULT '',
+             version INTEGER NOT NULL DEFAULT 1,
              created_at TEXT NOT NULL
          );
          CREATE TABLE IF NOT EXISTS blog_comments (
@@ -1506,9 +1517,36 @@ async fn handle_list_posts(State(cloud): State<CloudState>, headers: HeaderMap) 
     let viewer_id = account_by_token(&inner.accounts_db, &headers)
         .map(|(_, a)| a.user_id)
         .unwrap_or_default();
+    let viewer_prof = if viewer_id.is_empty() {
+        VerificationProfile::default()
+    } else {
+        load_verification_profile(&inner.accounts_db, &viewer_id)
+    };
+    let now_utc = chrono::Utc::now();
+    // Safe forward migrations for existing cloud DBs
+    for sql in [
+        "ALTER TABLE blog_posts ADD COLUMN folder_id TEXT",
+        "ALTER TABLE blog_posts ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN ref_paper_title TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN summary TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'",
+        "ALTER TABLE blog_posts ADD COLUMN category TEXT NOT NULL DEFAULT 'normal'",
+        "ALTER TABLE blog_posts ADD COLUMN expires_at TEXT",
+        "ALTER TABLE blog_posts ADD COLUMN is_markdown INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE blog_posts ADD COLUMN attachments TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+    ] {
+        let _ = inner.accounts_db.execute(sql, []);
+    }
     let mut stmt = match inner.accounts_db.prepare(
-        "SELECT p.id, p.pool_id, p.title, p.content_md, p.tags, p.author_id, p.author_name,
-                p.author_university, p.author_edu_verified, p.author_endorsed, p.created_at,
+        "SELECT p.id, p.pool_id, p.folder_id, COALESCE(p.folder_name, ''),
+                COALESCE(p.ref_paper_title, ''), p.title, COALESCE(p.summary, ''),
+                COALESCE(p.visibility, 'public'), COALESCE(p.category, 'normal'), p.expires_at,
+                p.content_md, COALESCE(p.is_markdown, 1), COALESCE(p.attachments, ''),
+                p.tags, p.author_id, p.author_name, p.author_university,
+                p.author_edu_verified, p.author_endorsed, COALESCE(p.author_role, ''),
+                COALESCE(p.version, 1), p.created_at,
                 (SELECT COUNT(*) FROM blog_likes l WHERE l.post_id = p.id),
                 (SELECT EXISTS(SELECT 1 FROM blog_likes l WHERE l.post_id = p.id AND l.user_id = ?1)),
                 (SELECT COUNT(*) FROM blog_comments c WHERE c.post_id = p.id)
@@ -1522,33 +1560,60 @@ async fn handle_list_posts(State(cloud): State<CloudState>, headers: HeaderMap) 
             Ok(BlogPost {
                 id: r.get(0)?,
                 pool_id: r.get(1)?,
-                folder_id: None,
-                folder_name: String::new(),
-                ref_paper_title: String::new(),
-                title: r.get(2)?,
-                summary: String::new(),
-                visibility: "public".into(),
-                category: "normal".into(),
-                expires_at: None,
-                content_md: r.get(3)?,
-                is_markdown: true,
-                attachments: String::new(),
-                tags: r.get(4)?,
-                author_id: r.get(5)?,
-                author_name: r.get(6)?,
-                author_university: r.get(7)?,
-                author_edu_verified: r.get::<_, i64>(8)? != 0,
-                author_endorsed: r.get::<_, i64>(9)? != 0,
-                author_role: String::new(),
-                created_at: r.get(10)?,
-                likes_count: r.get::<_, i64>(11)?.max(0) as usize,
-                liked_by_me: r.get::<_, i64>(12)? != 0,
+                folder_id: r.get(2)?,
+                folder_name: r.get(3)?,
+                ref_paper_title: r.get(4)?,
+                title: r.get(5)?,
+                summary: r.get(6)?,
+                visibility: r.get(7)?,
+                category: r.get(8)?,
+                expires_at: r.get(9)?,
+                content_md: r.get(10)?,
+                is_markdown: r.get::<_, i64>(11)? != 0,
+                attachments: r.get(12)?,
+                tags: r.get(13)?,
+                author_id: r.get(14)?,
+                author_name: r.get(15)?,
+                author_university: r.get(16)?,
+                author_edu_verified: r.get::<_, i64>(17)? != 0,
+                author_endorsed: r.get::<_, i64>(18)? != 0,
+                author_role: r.get(19)?,
+                version: r.get(20)?,
+                created_at: r.get(21)?,
+                likes_count: r.get::<_, i64>(22)?.max(0) as usize,
+                liked_by_me: r.get::<_, i64>(23)? != 0,
                 bookmarked_by_me: false,
-                comment_count: r.get::<_, i64>(13)?.max(0) as usize,
+                comment_count: r.get::<_, i64>(24)?.max(0) as usize,
             })
         })
         .ok()
-        .map(|rows| rows.flatten().collect())
+        .map(|rows| {
+            rows.flatten()
+                .filter(|post| {
+                    // Enforce strict visibility isolation (drafts NEVER leak to other accounts!)
+                    match post.visibility.as_str() {
+                        "draft" => !viewer_id.is_empty() && post.author_id == viewer_id,
+                        "campus" => {
+                            (!viewer_id.is_empty() && post.author_id == viewer_id)
+                                || (viewer_prof.edu_verified
+                                    && !post.author_university.is_empty()
+                                    && viewer_prof.edu_university == post.author_university)
+                        }
+                        _ => true,
+                    }
+                })
+                .filter(|post| {
+                    if post.category != "urgent" || post.visibility == "draft" {
+                        return true;
+                    }
+                    !post
+                        .expires_at
+                        .as_deref()
+                        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                        .is_some_and(|dt| now_utc >= dt.with_timezone(&chrono::Utc))
+                })
+                .collect()
+        })
         .unwrap_or_default();
     Json(posts).into_response()
 }
@@ -1563,28 +1628,126 @@ async fn handle_create_post(
     if title.is_empty() || content_md.is_empty() {
         return (StatusCode::BAD_REQUEST, "博客标题和正文不能为空。").into_response();
     }
+    let visibility = match req.visibility.as_deref().map(str::trim) {
+        None | Some("") => "public".to_owned(),
+        Some(v @ ("public" | "campus" | "draft")) => v.to_owned(),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("不支持的可见范围：{other}"),
+            )
+                .into_response()
+        }
+    };
+    let category = match req.category.as_deref().map(str::trim) {
+        None | Some("") => "normal".to_owned(),
+        Some(c @ ("normal" | "reading" | "help" | "urgent")) => c.to_owned(),
+        Some(other) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("不支持的博客属性：{other}"),
+            )
+                .into_response()
+        }
+    };
+    let expires_at = req
+        .expires_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if category == "urgent" && visibility != "draft" {
+        let Some(ref exp_str) = expires_at else {
+            return (StatusCode::BAD_REQUEST, "加急博客必须提供有效的截止时间。").into_response();
+        };
+        let Ok(exp_dt) = chrono::DateTime::parse_from_rfc3339(exp_str) else {
+            return (StatusCode::BAD_REQUEST, "截止时间格式无效，须为 RFC3339。").into_response();
+        };
+        let secs = (exp_dt.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds();
+        if secs <= 0 || secs > 15 * 86400 + 60 {
+            return (
+                StatusCode::BAD_REQUEST,
+                "加急博客截止时间必须在未来且最长不超过 15 天。",
+            )
+                .into_response();
+        }
+    }
+    let is_markdown = req.is_markdown.unwrap_or(true);
+    let pool_id = req
+        .pool_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let folder_id = if pool_id.is_some() {
+        req.folder_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    } else {
+        None
+    };
+    let folder_name = if folder_id.is_some() {
+        req.folder_name.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let ref_paper_title = if pool_id.is_some() {
+        req.ref_paper_title.trim().to_owned()
+    } else {
+        String::new()
+    };
+    let summary = req.summary.trim().to_owned();
+    let attachments = req.attachments.trim().to_owned();
+
     let inner = cloud.inner.lock().unwrap();
     let Some((_, acc)) = account_by_token(&inner.accounts_db, &headers) else {
         return (StatusCode::UNAUTHORIZED, "请先登录云端账号。").into_response();
     };
+    for sql in [
+        "ALTER TABLE blog_posts ADD COLUMN folder_id TEXT",
+        "ALTER TABLE blog_posts ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN ref_paper_title TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN summary TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN visibility TEXT NOT NULL DEFAULT 'public'",
+        "ALTER TABLE blog_posts ADD COLUMN category TEXT NOT NULL DEFAULT 'normal'",
+        "ALTER TABLE blog_posts ADD COLUMN expires_at TEXT",
+        "ALTER TABLE blog_posts ADD COLUMN is_markdown INTEGER NOT NULL DEFAULT 1",
+        "ALTER TABLE blog_posts ADD COLUMN attachments TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN author_role TEXT NOT NULL DEFAULT ''",
+        "ALTER TABLE blog_posts ADD COLUMN version INTEGER NOT NULL DEFAULT 1",
+    ] {
+        let _ = inner.accounts_db.execute(sql, []);
+    }
     let prof = load_verification_profile(&inner.accounts_db, &acc.user_id);
     let id = Uuid::new_v4().to_string();
     let ts = now();
     let uni = prof.display_university().to_owned();
     if let Err(err) = inner.accounts_db.execute(
-        "INSERT INTO blog_posts(id, pool_id, title, content_md, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, created_at)
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        "INSERT INTO blog_posts(id, pool_id, folder_id, folder_name, ref_paper_title, title, summary, visibility, category, expires_at, content_md, is_markdown, attachments, tags, author_id, author_name, author_university, author_edu_verified, author_endorsed, author_role, version, created_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, 1, ?21)",
         params![
             id,
-            req.pool_id,
+            pool_id,
+            folder_id,
+            folder_name,
+            ref_paper_title,
             title,
+            summary,
+            visibility,
+            category,
+            expires_at,
             content_md,
+            if is_markdown { 1 } else { 0 },
+            attachments,
             req.tags.trim(),
             acc.user_id,
             acc.display_name,
             uni,
             if prof.edu_verified { 1 } else { 0 },
             if prof.endorsed { 1 } else { 0 },
+            prof.academic_role,
             ts
         ],
     ) {
@@ -1592,29 +1755,30 @@ async fn handle_create_post(
     }
     Json(BlogPost {
         id,
-        pool_id: req.pool_id,
-        folder_id: None,
-        folder_name: String::new(),
-        ref_paper_title: String::new(),
+        pool_id,
+        folder_id,
+        folder_name,
+        ref_paper_title,
         title,
-        summary: String::new(),
-        visibility: "public".into(),
-        category: "normal".into(),
-        expires_at: None,
+        summary,
+        visibility,
+        category,
+        expires_at,
         content_md,
-        is_markdown: true,
-        attachments: String::new(),
+        is_markdown,
+        attachments,
         tags: req.tags.trim().to_owned(),
         author_id: acc.user_id,
         author_name: acc.display_name,
         author_university: uni,
         author_edu_verified: prof.edu_verified,
         author_endorsed: prof.endorsed,
-        author_role: String::new(),
+        author_role: prof.academic_role,
         likes_count: 0,
         liked_by_me: false,
         bookmarked_by_me: false,
         comment_count: 0,
+        version: 1,
         created_at: ts,
     })
     .into_response()

@@ -166,6 +166,33 @@ impl MarkdownEditorState {
         new_pos
     }
 
+    /// Apply Tab (indent +4 spaces) or Shift+Tab (unindent up to 4 leading spaces on current line).
+    /// Extracted for deterministic testing (fixes D03 where Shift+Tab added spaces).
+    pub fn apply_tab_indent(&mut self, text: &mut String, unindent: bool) -> Option<usize> {
+        if !unindent {
+            return Some(self.replace_selection(text, "    "));
+        }
+        self.sync_external(text);
+        let total = text.chars().count();
+        let cur = self.last_cursor.0.min(self.last_cursor.1).min(total);
+        let byte_cur = char_to_byte(text, cur);
+        let line_start = text[..byte_cur].rfind('\n').map_or(0, |idx| idx + 1);
+        let removable = text[line_start..]
+            .bytes()
+            .take(4)
+            .take_while(|&b| b == b' ')
+            .count();
+        if removable == 0 {
+            return None;
+        }
+        self.push_undo(text, cur);
+        text.replace_range(line_start..line_start + removable, "");
+        let new_pos = cur.saturating_sub(removable);
+        self.last_cursor = (new_pos, new_pos);
+        self.last_observed = text.clone();
+        Some(new_pos)
+    }
+
     /// Insert a media/file Markdown snippet at the exact cursor position.
     pub fn insert_media_at_cursor(&mut self, text: &mut String, path: &Path) -> usize {
         let name = path
@@ -265,10 +292,12 @@ pub(crate) fn show_markdown_editor(
     };
     let mut pending_cursor: Option<(usize, usize)> = None;
 
-    // 1. Sleek Word/Markdown formatting toolbar (pixel-centered 28px row)
+    // 1. Responsive Word/Markdown toolbar (folds formatting into compact menu in narrow split panes — fixes D12!)
+    let toolbar_avail = ui.available_width();
+    let narrow = toolbar_avail < 470.0;
     row_centered(ui, 28.0, |ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        if is_markdown {
+        if is_markdown && !narrow {
             if compact_button(ui, p, "B")
                 .on_hover_text("加粗 (Ctrl+B)")
                 .clicked()
@@ -321,8 +350,57 @@ pub(crate) fn show_markdown_editor(
                 pending_cursor = Some(state.wrap_selection(text, "[", "](https://)", "链接文字"));
                 res.changed = true;
             }
+        } else if is_markdown {
+            crate::theme::aligned_dropdown(
+                ui,
+                p,
+                ("md_fmt_menu", id_salt),
+                74.0,
+                "格式",
+                |ui| {
+                    if ctx_menu_item(ui, p, "加粗", Some("Ctrl+B"), true).clicked() {
+                        pending_cursor = Some(state.wrap_selection(text, "**", "**", "加粗文本"));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "斜体", Some("Ctrl+I"), true).clicked() {
+                        pending_cursor = Some(state.wrap_selection(text, "*", "*", "斜体文本"));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "二级标题", Some("Ctrl+2"), true).clicked() {
+                        let pos = state.insert_line_prefix(text, "## ");
+                        pending_cursor = Some((pos, pos));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "引用块", None, true).clicked() {
+                        let pos = state.insert_line_prefix(text, "> ");
+                        pending_cursor = Some((pos, pos));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "行内代码", Some("Ctrl+`"), true).clicked() {
+                        pending_cursor = Some(state.wrap_selection(text, "`", "`", "code"));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "无序列表", None, true).clicked() {
+                        let pos = state.insert_line_prefix(text, "- ");
+                        pending_cursor = Some((pos, pos));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                    if ctx_menu_item(ui, p, "插入链接", Some("Ctrl+K"), true).clicked() {
+                        pending_cursor =
+                            Some(state.wrap_selection(text, "[", "](https://)", "链接文字"));
+                        res.changed = true;
+                        ui.memory_mut(|m| m.close_popup());
+                    }
+                },
+            );
         }
-        if compact_button(ui, p, "插图/GIF")
+        if compact_button(ui, p, if narrow { "插图" } else { "插图/GIF" })
             .on_hover_text("在光标位置插入图片或 GIF 动图（也支持 Ctrl+V 直接粘贴截图）")
             .clicked()
         {
@@ -339,7 +417,7 @@ pub(crate) fn show_markdown_editor(
                 }
             }
         }
-        if compact_button(ui, p, "插附件")
+        if compact_button(ui, p, if narrow { "附件" } else { "插附件" })
             .on_hover_text("在光标位置插入 PDF / 文档 / 代码附件")
             .clicked()
         {
@@ -371,15 +449,6 @@ pub(crate) fn show_markdown_editor(
                 res.changed = true;
             }
         }
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let chars = text.chars().count();
-            let lines = text.lines().count().max(1);
-            ui.label(
-                egui::RichText::new(format!("{chars} 字 · {lines} 行"))
-                    .size(TEXT_XS)
-                    .color(p.muted_soft),
-            );
-        });
     });
 
     ui.add_space(4.0);
@@ -431,10 +500,12 @@ pub(crate) fn show_markdown_editor(
             } else if is_markdown && cmd && i.consume_key(egui::Modifiers::COMMAND, egui::Key::Num3)
             {
                 do_h = 3;
-            } else if !cmd && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
-                do_tab = 1;
-            } else if !cmd && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
+            // CRITICAL (D03 fix): check Shift+Tab strictly BEFORE plain Tab because egui's
+            // Modifiers::NONE matches Shift loosely on non-alpha keys!
+            } else if !cmd && shift && i.consume_key(egui::Modifiers::SHIFT, egui::Key::Tab) {
                 do_tab = -1;
+            } else if !cmd && !shift && i.consume_key(egui::Modifiers::NONE, egui::Key::Tab) {
+                do_tab = 1;
             }
 
             // Detect Ctrl+V with OS clipboard image (screenshot paste)
@@ -489,26 +560,13 @@ pub(crate) fn show_markdown_editor(
             pending_cursor = Some((pos, pos));
             res.changed = true;
         } else if do_tab == 1 {
-            let pos = state.replace_selection(text, "    ");
-            pending_cursor = Some((pos, pos));
-            res.changed = true;
+            if let Some(pos) = state.apply_tab_indent(text, false) {
+                pending_cursor = Some((pos, pos));
+                res.changed = true;
+            }
         } else if do_tab == -1 {
-            let total = text.chars().count();
-            let cur = state.last_cursor.0.min(state.last_cursor.1).min(total);
-            let byte_cur = char_to_byte(text, cur);
-            let line_start = text[..byte_cur].rfind('\n').map_or(0, |idx| idx + 1);
-            let removable = text[line_start..]
-                .bytes()
-                .take(4)
-                .take_while(|&b| b == b' ')
-                .count();
-            if removable > 0 {
-                state.push_undo(text, cur);
-                text.replace_range(line_start..line_start + removable, "");
-                let new_pos = cur.saturating_sub(removable);
-                state.last_cursor = (new_pos, new_pos);
-                state.last_observed = text.clone();
-                pending_cursor = Some((new_pos, new_pos));
+            if let Some(pos) = state.apply_tab_indent(text, true) {
+                pending_cursor = Some((pos, pos));
                 res.changed = true;
             }
         }
@@ -533,22 +591,34 @@ pub(crate) fn show_markdown_editor(
         }
     }
 
-    // 4. Multiline TextEdit inside ScrollArea with fixed persistent Id
+    // 4. Multiline TextEdit inside ScrollArea with fixed persistent Id + non-overlapping footer counter
+    let editor_box_h = (min_height - 20.0).max(120.0);
     let before = text.clone();
     let out = egui::ScrollArea::vertical()
         .id_salt(("md_editor_scroll", id_salt))
         .auto_shrink([false, false])
-        .max_height(min_height.max(160.0))
+        .max_height(editor_box_h)
         .show(ui, |ui| {
             egui::TextEdit::multiline(text)
                 .id(edit_id)
                 .desired_width(f32::INFINITY)
-                .min_size(egui::vec2(120.0, min_height.max(160.0)))
+                .min_size(egui::vec2(100.0, editor_box_h))
                 .font(egui::FontId::proportional(TEXT_BASE))
                 .lock_focus(true)
                 .show(ui)
         })
         .inner;
+    row_centered(ui, 18.0, |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let chars = text.chars().count();
+            let lines = text.lines().count().max(1);
+            ui.label(
+                egui::RichText::new(format!("{chars} 字 · {lines} 行"))
+                    .size(TEXT_XS)
+                    .color(p.muted_soft),
+            );
+        });
+    });
 
     if out.response.changed() && *text != before {
         state.push_undo(&before, state.last_cursor.1);
@@ -672,5 +742,24 @@ mod tests {
         let (s0, s1) = st.wrap_selection(&mut doc, "**", "**", "bold");
         assert!(doc.starts_with("**你好**"));
         assert_eq!((s0, s1), (2, 4));
+    }
+
+    #[test]
+    fn tab_and_shift_tab_roundtrip_restores_text_and_cursor() {
+        let mut st = MarkdownEditorState::default();
+        let mut doc = String::new();
+        st.reset(&doc);
+
+        assert_eq!(st.apply_tab_indent(&mut doc, false), Some(4));
+        assert_eq!(doc, "    ");
+        assert_eq!(st.last_cursor, (4, 4));
+
+        assert_eq!(st.apply_tab_indent(&mut doc, true), Some(0));
+        assert_eq!(doc, "");
+        assert_eq!(st.last_cursor, (0, 0));
+
+        // Second Shift+Tab on empty line is a clean no-op
+        assert_eq!(st.apply_tab_indent(&mut doc, true), None);
+        assert_eq!(doc, "");
     }
 }
