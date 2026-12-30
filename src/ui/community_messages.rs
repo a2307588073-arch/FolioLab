@@ -799,7 +799,22 @@ impl PaperApp {
                         &mut self.community.msg_settings.allow_stranger_dm,
                     );
                     for (k, v) in toggled {
-                        self.community.save_message_setting_key(k, v);
+                        let _ = self.community.save_message_setting_key(k, v);
+                    }
+                    if let Some((false, err_msg)) = &self.community.feedback {
+                        ui.add_space(6.0);
+                        egui::Frame::NONE
+                            .fill(p.error_tint)
+                            .stroke(egui::Stroke::new(1.0_f32, p.error))
+                            .corner_radius(egui::CornerRadius::same(RADIUS_MD))
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(err_msg)
+                                        .size(TEXT_SM)
+                                        .color(p.error),
+                                );
+                            });
                     }
                 });
             });

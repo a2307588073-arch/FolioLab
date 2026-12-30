@@ -1072,6 +1072,10 @@ pub(crate) struct CommunityState {
     pub editing_post_base_version: Option<i64>,
     pub editing_post_attachments_loaded: bool,
     pub editing_post_conflict: Option<(i64, String, String)>, // (remote_ver, remote_title, remote_body)
+    /// Original non-pool/folder content snapshot captured by `begin_edit_post` to distinguish
+    /// pool/folder unbind version bumps (D10) from true concurrent text edits (D09).
+    pub editing_post_orig_content:
+        Option<(String, String, String, String, String, String, String)>,
     pub last_urgent_poll: Option<Instant>,
     pub new_post_title: String,
     pub new_post_tags: String,
@@ -1266,6 +1270,7 @@ impl CommunityState {
             editing_post_base_version: None,
             editing_post_attachments_loaded: false,
             editing_post_conflict: None,
+            editing_post_orig_content: None,
             last_urgent_poll: None,
             new_post_title: String::new(),
             new_post_tags: String::new(),
@@ -1319,6 +1324,15 @@ impl CommunityState {
         self.editing_post_base_version = Some(post.version);
         self.editing_post_attachments_loaded = true;
         self.editing_post_conflict = None;
+        self.editing_post_orig_content = Some((
+            post.title.clone(),
+            post.summary.clone(),
+            post.visibility.clone(),
+            post.category.clone(),
+            post.content_md.clone(),
+            post.tags.clone(),
+            post.attachments.clone(),
+        ));
         self.new_post_title = post.title.clone();
         self.new_post_body = post.content_md.clone();
         self.blog_editor_state.reset(&post.content_md);
@@ -1619,13 +1633,80 @@ impl CommunityState {
         Ok(())
     }
 
-    /// Save one message setting key independently so concurrent toggles never clobber each other (R16).
-    pub fn save_message_setting_key(&mut self, key: &str, value: bool) {
-        let Some(db) = &self.db else { return };
-        let _ = db.execute(
-            "INSERT OR REPLACE INTO community_prefs(key, value) VALUES(?1, ?2)",
-            params![key, if value { "1" } else { "0" }],
-        );
+    fn set_msg_setting_field(&mut self, key: &str, value: bool) {
+        match key {
+            "msg_notify_reply" => self.msg_settings.notify_reply = value,
+            "msg_notify_mention" => self.msg_settings.notify_mention = value,
+            "msg_notify_like" => self.msg_settings.notify_like = value,
+            "msg_notify_urgent_broadcast" => self.msg_settings.notify_urgent_broadcast = value,
+            "msg_allow_stranger_dm" => self.msg_settings.allow_stranger_dm = value,
+            _ => {}
+        }
+    }
+
+    fn default_msg_setting_field(key: &str) -> bool {
+        let def = MessageSettings::default();
+        match key {
+            "msg_notify_reply" => def.notify_reply,
+            "msg_notify_mention" => def.notify_mention,
+            "msg_notify_like" => def.notify_like,
+            "msg_notify_urgent_broadcast" => def.notify_urgent_broadcast,
+            "msg_allow_stranger_dm" => def.allow_stranger_dm,
+            _ => true,
+        }
+    }
+
+    /// Save one message setting key independently so concurrent toggles never clobber each other (R16),
+    /// and strictly verify SQLite persistence — reverting UI state & surfacing an error on lock/failure (D14).
+    pub fn save_message_setting_key(&mut self, key: &str, value: bool) -> Result<(), String> {
+        let write_res: Result<usize, String> = match &self.db {
+            Some(db) => db
+                .execute(
+                    "INSERT OR REPLACE INTO community_prefs(key, value) VALUES(?1, ?2)",
+                    params![key, if value { "1" } else { "0" }],
+                )
+                .map_err(|e| e.to_string()),
+            None => Err("社区数据库未打开".into()),
+        };
+        match write_res {
+            Ok(affected) if affected >= 1 => {
+                self.set_msg_setting_field(key, value);
+                self.set_feedback(true, "已保存消息通知设置");
+                Ok(())
+            }
+            Ok(_) => {
+                let persisted = self.read_persisted_msg_setting(key, !value);
+                self.set_msg_setting_field(key, persisted);
+                let msg = "保存消息通知设置失败（未写入记录），已恢复原状态，请稍后重试".to_owned();
+                self.set_feedback(false, &msg);
+                Err(msg)
+            }
+            Err(err) => {
+                let persisted = self.read_persisted_msg_setting(key, !value);
+                self.set_msg_setting_field(key, persisted);
+                let msg = format!("保存消息通知设置失败（数据库正忙或被锁定），已恢复原状态，请稍后重试：{err}");
+                self.set_feedback(false, &msg);
+                Err(msg)
+            }
+        }
+    }
+
+    fn read_persisted_msg_setting(&self, key: &str, fallback: bool) -> bool {
+        let Some(db) = &self.db else {
+            return fallback;
+        };
+        match db
+            .query_row(
+                "SELECT value FROM community_prefs WHERE key = ?1",
+                [key],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+        {
+            Ok(Some(v)) => v == "1" || v.eq_ignore_ascii_case("true"),
+            Ok(None) => Self::default_msg_setting_field(key),
+            Err(_) => fallback,
+        }
     }
 
     /// Save persistent resizable splitter widths/heights.
@@ -3103,7 +3184,9 @@ impl CommunityState {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("删除文库池失败：{e}"))?;
             tx.execute(
-                "UPDATE blog_posts SET pool_id = NULL, folder_id = NULL, folder_name = '' WHERE pool_id = ?1",
+                "UPDATE blog_posts
+                 SET pool_id = NULL, folder_id = NULL, folder_name = '', version = COALESCE(version, 1) + 1
+                 WHERE pool_id = ?1",
                 [pool_id],
             )
             .map_err(|e| format!("解绑关联博客失败：{e}"))?;
@@ -3128,6 +3211,11 @@ impl CommunityState {
             self.pool_papers.clear();
             self.pool_folders.clear();
             self.pool_comments.clear();
+        }
+        if self.new_post_pool_id.as_deref() == Some(pool_id) {
+            self.new_post_pool_id = None;
+            self.new_post_folder_id = None;
+            self.new_post_folder_name.clear();
         }
         self.reload_local(user_id);
         self.set_feedback(true, "已删除文库池");
@@ -3196,7 +3284,9 @@ impl CommunityState {
                 )
                 .map_err(|e| format!("迁移目录内文献失败，已回滚：{e}"))?;
                 tx.execute(
-                    "UPDATE blog_posts SET folder_id = NULL, folder_name = '' WHERE folder_id = ?1",
+                    "UPDATE blog_posts
+                     SET folder_id = NULL, folder_name = '', version = COALESCE(version, 1) + 1
+                     WHERE folder_id = ?1",
                     [fid],
                 )
                 .map_err(|e| format!("迁移关联博客失败，已回滚：{e}"))?;
@@ -3891,6 +3981,8 @@ impl CommunityState {
         let ts = now();
 
         let mut conflict_payload: Option<(i64, String, String)> = None;
+        let mut synced_unbind_ver: Option<i64> = None;
+        let orig_content_ref = self.editing_post_orig_content.clone();
 
         let tx_result: Result<String, String> = (|| {
             let Some(db) = &mut self.db else {
@@ -3900,7 +3992,81 @@ impl CommunityState {
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(|e| format!("数据库正忙或被锁定：{e}"))?;
 
-            // D10: Validate pool & subfolder ownership inside the live transaction
+            // Helper: when a stale edit fails ONLY because its pool/folder was unbound by deletion,
+            // check if DB content is unchanged so re-selecting a valid target succeeds in one retry
+            // while still preserving full D09 conflict detection if another writer edited text.
+            let check_unbind_only_version =
+                |tx: &rusqlite::Transaction<'_>, expect_pool_unbound: bool| -> Option<i64> {
+                    let edit_id = editing_id.as_deref()?;
+                    let row: (i64, Option<String>, Option<String>, String, String, String, String, String, String, String) = tx
+                        .query_row(
+                            "SELECT COALESCE(version, 1), pool_id, folder_id, title,
+                                    COALESCE(summary, ''), COALESCE(visibility, 'public'),
+                                    COALESCE(category, 'normal'), content_md,
+                                    COALESCE(tags, ''), COALESCE(attachments, '')
+                             FROM blog_posts WHERE id = ?1",
+                            [edit_id],
+                            |r| {
+                                Ok((
+                                    r.get(0)?,
+                                    r.get(1)?,
+                                    r.get(2)?,
+                                    r.get(3)?,
+                                    r.get(4)?,
+                                    r.get(5)?,
+                                    r.get(6)?,
+                                    r.get(7)?,
+                                    r.get(8)?,
+                                    r.get(9)?,
+                                ))
+                            },
+                        )
+                        .optional()
+                        .ok()
+                        .flatten()?;
+                    let (db_ver, db_pid, db_fid, dt, ds, dv, dc, db_body, dtags, datt) = row;
+                    let unbound_matches = if expect_pool_unbound {
+                        db_pid.is_none()
+                    } else {
+                        db_fid.is_none()
+                    };
+                    if !unbound_matches {
+                        return None;
+                    }
+                    let orig = orig_content_ref.as_ref().cloned().or_else(|| {
+                        self.posts.iter().find(|p| p.id == edit_id).map(|p| {
+                            (
+                                p.title.clone(),
+                                p.summary.clone(),
+                                p.visibility.clone(),
+                                p.category.clone(),
+                                p.content_md.clone(),
+                                p.tags.clone(),
+                                p.attachments.clone(),
+                            )
+                        })
+                    })?;
+                    if (dt, ds, dv, dc, db_body, dtags, datt) == orig {
+                        Some(db_ver)
+                    } else {
+                        None
+                    }
+                };
+
+            // D10: Validate pool existence FIRST (even when folder_id is None!), then subfolder ownership
+            if let Some(pid) = &pool_id {
+                let pool_exists: bool = tx
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM public_pools WHERE id = ?1)",
+                        [pid],
+                        |r| r.get::<_, i64>(0).map(|v| v != 0),
+                    )
+                    .map_err(|e| format!("校验关联文库失败：{e}"))?;
+                if !pool_exists {
+                    synced_unbind_ver = check_unbind_only_version(&tx, true);
+                    return Err("关联的文库池已被删除，请重新选择文库或取消关联后再保存".into());
+                }
+            }
             let resolved_folder_name = if let (Some(pid), Some(fid)) = (&pool_id, &folder_id) {
                 let row: Option<String> = tx
                     .query_row(
@@ -3913,6 +4079,7 @@ impl CommunityState {
                 match row {
                     Some(name) => name,
                     None => {
+                        synced_unbind_ver = check_unbind_only_version(&tx, false);
                         return Err(
                             "关联的子目录已被删除或不属于当前文库，请重新选择目录后再保存".into(),
                         );
@@ -4125,6 +4292,7 @@ impl CommunityState {
                 self.editing_post_base_version = None;
                 self.editing_post_attachments_loaded = false;
                 self.editing_post_conflict = None;
+                self.editing_post_orig_content = None;
                 self.new_post_notify_user = None;
                 self.new_post_title.clear();
                 self.new_post_tags.clear();
@@ -4162,6 +4330,9 @@ impl CommunityState {
             Err(err) => {
                 if let Some(conflict) = conflict_payload {
                     self.editing_post_conflict = Some(conflict);
+                }
+                if let Some(v) = synced_unbind_ver {
+                    self.editing_post_base_version = Some(v);
                 }
                 // Preserve ALL composer fields and `editing_post_id` intact for immediate retry!
                 self.set_feedback(false, &err);
@@ -5647,9 +5818,11 @@ mod tests {
         // R16: Concurrent per-key message settings never clobber each other
         let mut st2 = CommunityState::open_store(&dir, "u1");
         st.msg_settings.notify_reply = false;
-        st.save_message_setting_key("msg_notify_reply", false);
+        st.save_message_setting_key("msg_notify_reply", false)
+            .unwrap();
         st2.msg_settings.notify_urgent_broadcast = false;
-        st2.save_message_setting_key("msg_notify_urgent_broadcast", false);
+        st2.save_message_setting_key("msg_notify_urgent_broadcast", false)
+            .unwrap();
 
         let st3 = CommunityState::open_store(&dir, "u1");
         assert!(!st3.msg_settings.notify_reply);
@@ -5659,6 +5832,157 @@ mod tests {
         drop(st);
         drop(st2);
         drop(st3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r3_d10_delete_pool_rejects_stale_new_and_edit_and_allows_single_reselect_save() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_r3_d10_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st_main = CommunityState::open_store(&dir, "u1");
+
+        st_main.new_pool_title = "待删文库".into();
+        st_main.create_pool("u1", "Alice");
+        let pool_del = st_main.pools[0].id.clone();
+        st_main.new_pool_title = "保留文库".into();
+        st_main.create_pool("u1", "Alice");
+        let pool_keep = st_main
+            .pools
+            .iter()
+            .find(|p| p.title == "保留文库")
+            .unwrap()
+            .id
+            .clone();
+
+        // Publish a post bound directly to pool_del (folder_id = None!)
+        st_main.new_post_title = "库根博客".into();
+        st_main.new_post_body = "原始内容".into();
+        st_main.new_post_pool_id = Some(pool_del.clone());
+        st_main.new_post_folder_id = None;
+        let post_id = st_main.publish_post_checked("u1", "Alice").unwrap();
+
+        // Open stale instance caching post at v1 + pool_del
+        let mut st_old = CommunityState::open_store(&dir, "u1");
+        let cached_post = st_old
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .unwrap()
+            .clone();
+        assert_eq!(cached_post.version, 1);
+
+        // Main instance deletes pool_del -> post unbound AND version incremented to 2
+        st_main.delete_pool(&pool_del, "u1");
+        let after_del = st_main
+            .posts
+            .iter()
+            .find(|p| p.id == post_id)
+            .unwrap();
+        assert!(after_del.pool_id.is_none());
+        assert!(after_del.folder_id.is_none());
+        assert_eq!(after_del.version, 2);
+
+        // 1. Stale instance attempts NEW post pointing at deleted pool_del (folder_id = None) -> REJECTED!
+        st_old.new_post_title = "在途新建".into();
+        st_old.new_post_body = "新建正文不丢失".into();
+        st_old.new_post_pool_id = Some(pool_del.clone());
+        st_old.new_post_folder_id = None;
+        assert!(st_old.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st_old.feedback.as_ref().unwrap().0);
+        assert_eq!(st_old.new_post_title, "在途新建");
+        assert_eq!(st_old.new_post_body, "新建正文不丢失");
+        // Re-select valid pool_keep -> succeeds in ONE click
+        st_old.new_post_pool_id = Some(pool_keep.clone());
+        let new_id = st_old.publish_post_checked("u1", "Alice").unwrap();
+        assert_ne!(new_id, post_id);
+
+        // 2. Stale instance edits cached_post (v1) still pointing at deleted pool_del -> REJECTED!
+        st_old.begin_edit_post(&cached_post);
+        st_old.new_post_body = "编辑正文不丢失".into();
+        assert!(st_old.publish_post_checked("u1", "Alice").is_err());
+        assert!(!st_old.feedback.as_ref().unwrap().0);
+        assert_eq!(st_old.editing_post_id.as_deref(), Some(post_id.as_str()));
+        assert_eq!(st_old.new_post_body, "编辑正文不丢失");
+
+        // Re-select pool_keep -> succeeds in ONE click, updates original row to v3 without duplicates
+        st_old.new_post_pool_id = Some(pool_keep.clone());
+        let saved_id = st_old.publish_post_checked("u1", "Alice").unwrap();
+        assert_eq!(saved_id, post_id);
+        let updated = st_old.posts.iter().find(|p| p.id == post_id).unwrap();
+        assert_eq!(updated.version, 3);
+        assert_eq!(updated.pool_id.as_deref(), Some(pool_keep.as_str()));
+        assert_eq!(updated.content_md, "编辑正文不丢失");
+
+        // 3. Reopen cleanly and verify ZERO dangling pool_id or folder_id rows in SQLite
+        let st_reopen = CommunityState::open_store(&dir, "u1");
+        let dangling: i64 = st_reopen
+            .db
+            .as_ref()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM blog_posts
+                 WHERE (pool_id IS NOT NULL AND pool_id NOT IN (SELECT id FROM public_pools))
+                    OR (folder_id IS NOT NULL AND folder_id NOT IN (SELECT id FROM pool_folders))",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(dangling, 0, "must have ZERO dangling pool or folder references after reopen");
+        assert_eq!(st_reopen.posts.len(), 2);
+
+        drop(st_main);
+        drop(st_old);
+        drop(st_reopen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn qa_r3_d14_message_setting_lock_reports_failure_reverts_and_retries_cleanly() {
+        let dir = std::env::temp_dir().join(format!("foliolab_qa_r3_d14_{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = CommunityState::open_store(&dir, "u1");
+        st.db
+            .as_ref()
+            .unwrap()
+            .busy_timeout(Duration::from_millis(50))
+            .unwrap();
+        assert!(st.msg_settings.notify_urgent_broadcast);
+
+        // Hold SQLite write lock -> disabling urgent broadcast MUST fail, report error, and revert UI bool!
+        let lock_conn = Connection::open(dir.join("community.sqlite3")).unwrap();
+        lock_conn.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+        st.msg_settings.notify_urgent_broadcast = false;
+        assert!(st
+            .save_message_setting_key("msg_notify_urgent_broadcast", false)
+            .is_err());
+        assert!(!st.feedback.as_ref().unwrap().0);
+        assert!(
+            st.msg_settings.notify_urgent_broadcast,
+            "failed toggle under lock must revert in-memory switch to persisted value (true)"
+        );
+
+        // Release lock -> retry succeeds, persists false, and survives concurrent other-key write & reopen
+        lock_conn.execute_batch("ROLLBACK;").unwrap();
+        st.save_message_setting_key("msg_notify_urgent_broadcast", false)
+            .unwrap();
+        assert!(st.feedback.as_ref().unwrap().0);
+        assert!(!st.msg_settings.notify_urgent_broadcast);
+
+        let mut st_other = CommunityState::open_store(&dir, "u1");
+        st_other
+            .save_message_setting_key("msg_notify_reply", false)
+            .unwrap();
+
+        let st_reopen = CommunityState::open_store(&dir, "u1");
+        assert!(!st_reopen.msg_settings.notify_urgent_broadcast);
+        assert!(!st_reopen.msg_settings.notify_reply);
+        assert!(st_reopen.msg_settings.notify_mention);
+
+        drop(lock_conn);
+        drop(st);
+        drop(st_other);
+        drop(st_reopen);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

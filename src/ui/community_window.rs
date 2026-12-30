@@ -1863,6 +1863,7 @@ impl PaperApp {
                                 self.community.editing_post_base_version = None;
                                 self.community.editing_post_attachments_loaded = false;
                                 self.community.editing_post_conflict = None;
+                                self.community.editing_post_orig_content = None;
                                 self.community.blog_sub_tab = BlogSubTab::Plaza;
                             }
                         });
