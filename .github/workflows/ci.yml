@@ -1,0 +1,26 @@
+name: Rust tests
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run application tests
+        run: cargo test --locked -- --test-threads=4
+
+      - name: Run server tests
+        run: cargo test --manifest-path server/Cargo.toml --locked
