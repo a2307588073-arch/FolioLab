@@ -51,7 +51,7 @@ jobs:
           }
 
       - name: Run application tests
-        run: cargo test --locked -- --test-threads=4
+        run: cargo test --locked -- --test-threads=2
 
       - name: Run server tests
         if: ${{ !cancelled() }}

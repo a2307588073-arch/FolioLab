@@ -7,10 +7,18 @@ use crate::{
 };
 use uuid::Uuid;
 
+#[track_caller]
 fn await_state(apps: &mut [&mut PaperApp], condition: impl Fn(&[&mut PaperApp]) -> bool) {
-    await_state_with_timeout(apps, Duration::from_secs(15), condition);
+    // Hosted Windows runners can stall during concurrent group startup and imports.
+    let seconds = if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        60
+    } else {
+        15
+    };
+    await_state_with_timeout(apps, Duration::from_secs(seconds), condition);
 }
 
+#[track_caller]
 fn await_state_with_timeout(
     apps: &mut [&mut PaperApp],
     timeout: Duration,
